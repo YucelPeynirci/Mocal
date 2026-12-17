@@ -1,10 +1,11 @@
 #!/bin/sh
 # Assemble Mocal.app from already-built components (developer/release machine only).
-# Usage: scripts/package-app.sh <out-dir> <zerostack-bin> <oxil-server-bin> <mlx-lib-dir>
+# Usage: scripts/package-app.sh <out-dir> <zerostack-bin> <oxil-server-bin> <mlx-lib-dir> <RUST_NOTICES.txt>
+# (make the notices with scripts/collect-notices.py)
 # SIGN_IDENTITY: codesigning identity (default "-" = ad-hoc). Release builds need a
 # Developer ID identity plus notarization (see docs/RELEASE.md); this script does not notarize.
 set -eu
-OUT=${1:?out dir}; ZS=${2:?zerostack}; OX=${3:?oxil-server}; MLX=${4:?mlx lib dir}
+OUT=${1:?out dir}; ZS=${2:?zerostack}; OX=${3:?oxil-server}; MLX=${4:?mlx lib dir}; NOTICES=${5:?RUST_NOTICES.txt}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 ID=${SIGN_IDENTITY:--}
 # Hardened runtime (library validation) needs one Team ID across all binaries, i.e. a real identity.
@@ -45,7 +46,7 @@ fi
 cp "$ROOT/release/model-manifest.json" "$APP/Contents/Resources/manifest.json"
 cp "$ROOT/LICENSE" "$APP/Contents/Resources/licenses/Mocal-GPL-3.0.txt"
 cp "$ROOT/docs/THIRD_PARTY.md" "$APP/Contents/Resources/licenses/THIRD_PARTY.md"
-cp "$ROOT/docs/dependency-licenses.tsv" "$APP/Contents/Resources/licenses/"
+cp "$ROOT/docs/dependency-licenses.tsv" "$ROOT/docs/SOURCE.md" "$ROOT"/docs/licenses/* "$NOTICES" "$APP/Contents/Resources/licenses/"
 cp "$MLX/../LICENSE" "$APP/Contents/Resources/licenses/MLX-MIT.txt"
 cp "$MLX/../include/metal_cpp/LICENSE.txt" "$APP/Contents/Resources/licenses/metal-cpp-Apache-2.0.txt"
 cat > "$APP/Contents/Info.plist" <<PLIST

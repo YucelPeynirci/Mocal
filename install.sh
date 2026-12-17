@@ -21,10 +21,12 @@ if [ "$#" -eq 0 ] && [ -n "$DEFAULT_URL" ] && [ -n "$DEFAULT_SHA256" ]; then set
 MODE=release
 case "${HOME:-}" in /*) ;; *) die "A user home directory is required." ;; esac
 DEST="$HOME/Applications"
+BIN="$HOME/.local/bin"
 if [ "$1" = --local-test ]; then
     MODE=fixture
     case "$2" in /*) BASE=$2 ;; *) die "Use an absolute fixture archive directory." ;; esac
     DEST="$DEST/Mocal Test"
+    BIN="$DEST/bin"
 else
     case "$1" in https://?*) URL=$1 ;; *) die "The release URL must use HTTPS." ;; esac
     EXPECTED=$2
@@ -103,9 +105,19 @@ awk -v have="$INSTALLED" -v need="$REQUIRED" 'BEGIN {
         if (h[i]+0 < n[i]+0) exit 1
     }
 }' || die "The package requires macOS $REQUIRED."
-if [ "$MODE" = release ]; then
-    syspolicy_check distribution "$NEW" || die "macOS rejected the app for distribution."
-fi
+# Gatekeeper only assesses files that carry com.apple.quarantine, which browsers and
+# other quarantine-aware apps add and curl does not. This installer never adds or
+# removes that attribute. If the archive or the app does carry it, macOS would apply
+# Gatekeeper, so require a Developer ID notarized build instead of installing something
+# the system would reject. Otherwise the ad-hoc signature (valid, but unnotarized) is
+# what the app has: it is open source and the SHA-256 above pins its exact bytes.
+for item in "$ZIP" "$NEW"; do
+    if xattr -p com.apple.quarantine "$item" >/dev/null 2>&1; then
+        syspolicy_check distribution "$NEW" >/dev/null 2>&1 \
+            || die "This download is quarantined and not notarized, so macOS would block it. Install with the one-line command from the README instead of a browser download."
+        break
+    fi
+done
 
 # Each rename is on the destination filesystem. Retain the old app until the
 # verified replacement is in place. The exit trap restores it on failure.
@@ -113,4 +125,14 @@ if [ -d "$APP" ]; then mv "$APP" "$BACKUP"; fi
 mv "$NEW" "$APP"
 if [ -d "$BACKUP" ]; then rm -rf "$BACKUP"; fi
 echo "Installed $APP"
-if [ "$MODE" = release ]; then open "$APP"; fi
+LAUNCHER="$BIN/mocal"
+case "$APP" in *"'"*) APP_QUOTABLE=no ;; *) APP_QUOTABLE=yes ;; esac
+if [ "$APP_QUOTABLE" = yes ] && [ ! -L "$BIN" ] && mkdir -p "$BIN" && [ -O "$BIN" ] && [ ! -L "$LAUNCHER" ]; then
+    printf '#!/bin/sh\n# Opens Mocal. Installed by install.sh; safe to delete.\nexec /usr/bin/open %s\n' "'$APP'" > "$LAUNCHER.new" \
+        && chmod 755 "$LAUNCHER.new" && mv -f "$LAUNCHER.new" "$LAUNCHER"
+fi
+echo
+echo "Start Mocal when you are ready:"
+echo "    open \"$APP\"      (or run $LAUNCHER)"
+echo "Mocal is open source and not notarized by Apple. If macOS shows a warning, read it; you can"
+echo "approve the app yourself in System Settings > Privacy & Security. Nothing is approved for you."
