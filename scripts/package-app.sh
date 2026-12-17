@@ -22,13 +22,32 @@ OLD=$(otool -L "$APP/Contents/Helpers/oxil-server" | awk '/libmlx.dylib/{print $
 install_name_tool -change "$OLD" "@loader_path/../Resources/mlx/libmlx.dylib" "$APP/Contents/Helpers/oxil-server"
 install_name_tool -id "@rpath/libmlx.dylib" "$APP/Contents/Resources/mlx/libmlx.dylib"
 install_name_tool -id "@rpath/libjaccl.dylib" "$APP/Contents/Resources/mlx/libjaccl.dylib"
-install_name_tool -add_rpath "@loader_path" "$APP/Contents/Resources/mlx/libmlx.dylib" 2>/dev/null || true
-for f in "$APP"/Contents/Helpers/oxil-server "$APP"/Contents/Resources/mlx/*.dylib; do
-  if otool -L "$f" | grep -q /opt/homebrew; then echo "unbundled dependency in $f" >&2; exit 1; fi
+for f in "$APP"/Contents/MacOS/* "$APP"/Contents/Helpers/* "$APP"/Contents/Resources/mlx/*.dylib; do
+  otool -l "$f" | awk '/cmd LC_RPATH/ {r=1;next} r && / path / {sub(/^.*path /,""); sub(/ \(offset.*$/,""); print; r=0}' |
+    while IFS= read -r rpath; do
+      case "$rpath" in
+        /usr/lib/swift|/usr/lib/*|/System/Library/*) ;;
+        /*|@loader_path/../lib) install_name_tool -delete_rpath "$rpath" "$f" ;;
+      esac
+    done
 done
+MLX_IMAGE="$APP/Contents/Resources/mlx/libmlx.dylib"
+if ! otool -l "$MLX_IMAGE" | awk '/path @loader_path \(offset/ {found=1} END {exit !found}'; then
+  install_name_tool -add_rpath "@loader_path" "$MLX_IMAGE"
+fi
+# An ad-hoc local build reports the actual minimum of its dependencies. A
+# distribution build must satisfy the project's macOS 14 deployment target.
+if [ "$ID" = "-" ]; then
+  MINIMUM=$(python3 "$ROOT/scripts/audit-app.py" "$APP" --local)
+else
+  MINIMUM=$(python3 "$ROOT/scripts/audit-app.py" "$APP")
+fi
 cp "$ROOT/release/model-manifest.json" "$APP/Contents/Resources/manifest.json"
 cp "$ROOT/LICENSE" "$APP/Contents/Resources/licenses/SimpleMacAI-GPL-3.0.txt"
 cp "$ROOT/docs/THIRD_PARTY.md" "$APP/Contents/Resources/licenses/THIRD_PARTY.md"
+cp "$ROOT/docs/dependency-licenses.tsv" "$APP/Contents/Resources/licenses/"
+cp "$MLX/../LICENSE" "$APP/Contents/Resources/licenses/MLX-MIT.txt"
+cp "$MLX/../include/metal_cpp/LICENSE.txt" "$APP/Contents/Resources/licenses/metal-cpp-Apache-2.0.txt"
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -39,7 +58,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>0.0.1</string>
 <key>CFBundleVersion</key><string>1</string>
-<key>LSMinimumSystemVersion</key><string>14.0</string>
+<key>LSMinimumSystemVersion</key><string>$MINIMUM</string>
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 PLIST

@@ -1,0 +1,664 @@
+crate	version	license-declared-by-crate	reachable-from
+adler2	2.0.1	0BSD OR MIT OR Apache-2.0	oxil:runtime,zerostack:runtime
+agent-client-protocol	5.6.1	Apache-2.0	zerostack:runtime
+agent-client-protocol-derive	5.6.1	Apache-2.0	zerostack:build
+agent-client-protocol-schema	1.22.0	Apache-2.0	zerostack:runtime
+ahash	0.8.16	MIT OR Apache-2.0	zerostack:runtime
+aho-corasick	1.1.5	Unlicense OR MIT	oxil:runtime,zerostack:build,zerostack:runtime
+aligned	0.4.3	MIT OR Apache-2.0	zerostack:runtime
+aligned-vec	0.6.4	MIT	zerostack:runtime
+alloc-no-stdlib	3.0.0	BSD-3-Clause	zerostack:build,zerostack:runtime
+alloc-stdlib	0.3.0	BSD-3-Clause	zerostack:build,zerostack:runtime
+allocator-api2	0.2.22	MIT OR Apache-2.0	zerostack:runtime
+anstream	1.0.1	MIT OR Apache-2.0	oxil:runtime,zerostack:runtime
+anstyle	1.0.15	MIT OR Apache-2.0	oxil:runtime,zerostack:runtime
+anstyle-parse	1.0.1	MIT OR Apache-2.0	oxil:runtime,zerostack:runtime
+anstyle-query	1.1.6	MIT OR Apache-2.0	oxil:runtime,zerostack:runtime
+anyhow	1.0.105	MIT OR Apache-2.0	zerostack:build,zerostack:runtime
+arc-swap	1.9.5	MIT OR Apache-2.0	zerostack:runtime
+arg_enum_proc_macro	0.3.4	MIT	zerostack:build
+arrayref	0.3.9	BSD-2-Clause	zerostack:runtime
+arrayvec	0.7.9	MIT OR Apache-2.0	oxil:runtime,zerostack:runtime
+arrow	58.4.2	Apache-2.0	zerostack:runtime
+arrow-arith	58.4.2	Apache-2.0	zerostack:runtime
+arrow-array	58.4.2	Apache-2.0 AND MIT	zerostack:runtime
+arrow-buffer	58.4.2	Apache-2.0	zerostack:runtime
+arrow-cast	58.4.2	Apache-2.0	zerostack:runtime
+arrow-csv	58.4.2	Apache-2.0	zerostack:runtime
+arrow-data	58.4.2	Apache-2.0	zerostack:runtime
+arrow-ipc	58.4.2	Apache-2.0	zerostack:runtime
+arrow-json	58.4.2	Apache-2.0	zerostack:runtime
+arrow-ord	58.4.2	Apache-2.0	zerostack:runtime
+arrow-row	58.4.2	Apache-2.0	zerostack:runtime
+arrow-schema	58.4.2	Apache-2.0	zerostack:runtime
+arrow-select	58.4.2	Apache-2.0	zerostack:runtime
+arrow-string	58.4.2	Apache-2.0	zerostack:runtime
+as-slice	0.2.1	MIT OR Apache-2.0	zerostack:runtime
+async-channel	2.5.0	Apache-2.0 OR MIT	zerostack:runtime
+async-compression	0.4.54	MIT OR Apache-2.0	zerostack:runtime
+async-lock	3.5.0	Apache-2.0 OR MIT	zerostack:runtime
+async-recursion	1.2.0	MIT OR Apache-2.0	zerostack:build
+async-stream	0.3.6	MIT	zerostack:runtime
+async-stream-impl	0.3.6	MIT	zerostack:build
+async-task	4.8.0	Apache-2.0 OR MIT	zerostack:runtime
+async-trait	0.1.92	MIT OR Apache-2.0	zerostack:build
+async_cell	0.2.3	MIT	zerostack:runtime
+atoi	2.0.0	MIT	zerostack:runtime
+atomic-waker	1.1.2	Apache-2.0 OR MIT	oxil:runtime,zerostack:runtime
+autocfg	1.5.1	Apache-2.0 OR MIT	oxil:build,zerostack:build
+av-scenechange	0.14.1	MIT	zerostack:runtime
+av1-grain	0.2.5	BSD-2-Clause	zerostack:runtime
+avif-serialize	0.8.9	BSD-3-Clause	zerostack:runtime
+aws-lc-rs	1.19.0	ISC AND (Apache-2.0 OR ISC)	zerostack:runtime
+aws-lc-sys	0.47.0	ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0)	zerostack:runtime
+axum	0.8.9	MIT	oxil:runtime
+axum-core	0.5.6	MIT	oxil:runtime
+base64	0.13.1	MIT/Apache-2.0	zerostack:runtime
+base64	0.22.1	MIT OR Apache-2.0	zerostack:runtime
+base64	0.23.1	MIT OR Apache-2.0	zerostack:runtime
+bigdecimal	0.4.11	MIT/Apache-2.0	zerostack:runtime
+bit_field	0.10.4	MIT OR Apache-2.0	zerostack:runtime
+bitflags	1.3.2	MIT/Apache-2.0	zerostack:runtime
+bitflags	2.13.2	MIT OR Apache-2.0	oxil:runtime,zerostack:build,zerostack:runtime
+bitpacking	0.9.3	MIT	zerostack:runtime
+bitstream-io	4.10.0	MIT/Apache-2.0	zerostack:runtime
+bitvec	1.1.1	MIT	zerostack:runtime
+blake2	0.10.6	MIT OR Apache-2.0	zerostack:runtime
+blake3	1.8.9	CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception	oxil:runtime,zerostack:runtime
+block-buffer	0.10.4	MIT OR Apache-2.0	zerostack:runtime
+block-buffer	0.12.1	MIT OR Apache-2.0	zerostack:runtime
+blocking	1.7.0	Apache-2.0 OR MIT	zerostack:runtime
+brotli	9.1.5	BSD-3-Clause AND MIT	zerostack:build,zerostack:runtime
+brotli-decompressor	6.4.2	BSD-3-Clause/MIT	zerostack:build,zerostack:runtime
+bs58	0.5.1	MIT/Apache-2.0	zerostack:runtime
+bstr	1.14.0	MIT OR Apache-2.0	zerostack:runtime
+built	0.8.1	MIT	zerostack:build
+bumpalo	3.20.4	MIT OR Apache-2.0	zerostack:build
+bytecheck	0.8.3	MIT	zerostack:runtime
+bytecheck_derive	0.8.3	MIT	zerostack:build
+bytemuck	1.25.2	Zlib OR Apache-2.0 OR MIT	oxil:runtime,zerostack:runtime
+byteorder	1.5.1	Unlicense OR MIT	zerostack:runtime
+byteorder-lite	0.1.0	Unlicense OR MIT	oxil:runtime,zerostack:runtime
+bytes	1.12.2	MIT	oxil:runtime,zerostack:build,zerostack:runtime
+castaway	0.2.4	MIT	zerostack:runtime
+cc	1.13.0	MIT OR Apache-2.0	oxil:build,zerostack:build
+cedarwood	0.4.6	BSD-2-Clause	zerostack:runtime
+cfg-if	1.0.5	MIT OR Apache-2.0	oxil:runtime,zerostack:build,zerostack:runtime
+cfg_aliases	0.2.2	MIT	zerostack:build
+chacha20	0.10.2	MIT OR Apache-2.0	zerostack:runtime
+chrono	0.4.45	MIT OR Apache-2.0	zerostack:runtime
+chrono-tz	0.10.4	MIT OR Apache-2.0	zerostack:runtime
+clap	4.6.10	MIT OR Apache-2.0	oxil:runtime,zerostack:runtime
+clap_builder	4.6.10	MIT OR Apache-2.0	oxil:runtime,zerostack:runtime
+clap_derive	4.6.9	MIT OR Apache-2.0	oxil:build,zerostack:build
+clap_lex	1.1.2	MIT OR Apache-2.0	oxil:runtime,zerostack:runtime
+cmake	0.1.58	MIT OR Apache-2.0	zerostack:build
+codespan-reporting	0.13.1	Apache-2.0	oxil:build
+color_quant	1.1.0	MIT	zerostack:runtime
+colorchoice	1.0.6	MIT OR Apache-2.0	oxil:runtime,zerostack:runtime
+comfy-table	7.2.2	MIT	zerostack:runtime
+compact_str	0.10.0	MIT	zerostack:runtime
+compact_str	0.9.1	MIT	zerostack:runtime
+compression-codecs	0.4.49	MIT OR Apache-2.0	zerostack:runtime
+compression-core	0.4.34	MIT OR Apache-2.0	zerostack:runtime
+concurrent-queue	2.5.0	Apache-2.0 OR MIT	zerostack:runtime
+console	0.15.11	MIT	zerostack:runtime
+const-oid	0.10.3	Apache-2.0 OR MIT	zerostack:runtime
+const-random	0.1.20	MIT OR Apache-2.0	zerostack:runtime
+const-random-macro	0.1.18	MIT OR Apache-2.0	zerostack:build
+constant_time_eq	0.6.2	CC0-1.0 OR MIT-0 OR Apache-2.0	oxil:runtime,zerostack:runtime
+convert_case	0.10.0	MIT	zerostack:build
+convert_case	0.11.0	MIT	zerostack:build
+core-foundation	0.10.1	MIT OR Apache-2.0	zerostack:runtime
+core-foundation	0.9.4	MIT OR Apache-2.0	zerostack:runtime
+core-foundation-sys	0.8.7	MIT OR Apache-2.0	zerostack:runtime
+cpufeatures	0.2.17	MIT OR Apache-2.0	zerostack:runtime
+cpufeatures	0.3.1	MIT OR Apache-2.0	zerostack:runtime
+crc32fast	1.5.2	MIT OR Apache-2.0	oxil:runtime
+crc32fast	1.5.6	MIT OR Apache-2.0	zerostack:runtime
+crossbeam-channel	0.5.17	MIT OR Apache-2.0	zerostack:runtime
+crossbeam-deque	0.8.8	MIT OR Apache-2.0	zerostack:runtime
+crossbeam-epoch	0.9.21	MIT OR Apache-2.0	zerostack:runtime
+crossbeam-queue	0.3.14	MIT OR Apache-2.0	zerostack:runtime
+crossbeam-skiplist	0.1.3	MIT OR Apache-2.0	zerostack:runtime
+crossbeam-utils	0.8.23	MIT OR Apache-2.0	zerostack:runtime
+crossterm	0.29.0	MIT	zerostack:runtime
+crunchy	0.2.4	MIT	zerostack:build,zerostack:runtime
+crypto-common	0.1.7	MIT OR Apache-2.0	zerostack:runtime
+crypto-common	0.2.2	MIT OR Apache-2.0	zerostack:runtime
+csv	1.4.0	Unlicense/MIT	zerostack:runtime
+csv-core	0.1.13	Unlicense/MIT	zerostack:runtime
+cxx	1.0.198	MIT OR Apache-2.0	oxil:runtime
+cxx-build	1.0.198	MIT OR Apache-2.0	oxil:build
+cxxbridge-flags	1.0.198	MIT OR Apache-2.0	oxil:build
+cxxbridge-macro	1.0.198	MIT OR Apache-2.0	oxil:build
+daachorse	2.1.1	MIT OR Apache-2.0	zerostack:runtime
+darling	0.20.11	MIT	zerostack:build
+darling	0.24.1	MIT	zerostack:build
+darling_core	0.20.11	MIT	zerostack:build
+darling_core	0.24.1	MIT	zerostack:build
+darling_macro	0.20.11	MIT	zerostack:build
+darling_macro	0.24.1	MIT	zerostack:build
+dary_heap	0.3.9	MIT OR Apache-2.0	zerostack:runtime
+dashmap	6.2.1	MIT	zerostack:runtime
+data-encoding	2.11.1	MIT	zerostack:runtime
+datafusion	53.1.0	Apache-2.0	zerostack:runtime
+datafusion-catalog	53.1.0	Apache-2.0	zerostack:runtime
+datafusion-catalog-listing	53.1.0	Apache-2.0	zerostack:runtime
+datafusion-common	53.1.0	Apache-2.0	zerostack:runtime
+datafusion-common-runtime	53.1.0	Apache-2.0	zerostack:runtime
+datafusion-datasource	53.1.0	Apache-2.0	zerostack:runtime
+datafusion-datasource-arrow	53.1.0	Apache-2.0	zerostack:runtime
+datafusion-datasource-csv	53.1.0	Apache-2.0	zerostack:runtime
+datafusion-datasource-json	53.1.0	Apache-2.0	zerostack:runtime
+datafusion-doc	53.1.0	Apache-2.0	zerostack:build,zerostack:runtime
+datafusion-execution	53.1.0	Apache-2.0	zerostack:runtime
+datafusion-expr	53.1.0	Apache-2.0	zerostack:runtime
+datafusion-expr-common	53.1.0	Apache-2.0	zerostack:runtime
+datafusion-functions	53.1.0	Apache-2.0	zerostack:runtime
+datafusion-functions-aggregate	53.1.0	Apache-2.0	zerostack:runtime
+datafusion-functions-aggregate-common	53.1.0	Apache-2.0	zerostack:runtime
+datafusion-functions-nested	53.1.0	Apache-2.0	zerostack:runtime
+datafusion-functions-table	53.1.0	Apache-2.0	zerostack:runtime
+datafusion-functions-window	53.1.0	Apache-2.0	zerostack:runtime
+datafusion-functions-window-common	53.1.0	Apache-2.0	zerostack:runtime
+datafusion-macros	53.1.0	Apache-2.0	zerostack:build
+datafusion-optimizer	53.1.0	Apache-2.0	zerostack:runtime
+datafusion-physical-expr	53.1.0	Apache-2.0	zerostack:runtime
+datafusion-physical-expr-adapter	53.1.0	Apache-2.0	zerostack:runtime
+datafusion-physical-expr-common	53.1.0	Apache-2.0	zerostack:runtime
+datafusion-physical-optimizer	53.1.0	Apache-2.0	zerostack:runtime
+datafusion-physical-plan	53.1.0	Apache-2.0	zerostack:runtime
+datafusion-pruning	53.1.0	Apache-2.0	zerostack:runtime
+datafusion-session	53.1.0	Apache-2.0	zerostack:runtime
+datafusion-sql	53.1.0	Apache-2.0	zerostack:runtime
+deepsize	0.2.0	MIT	zerostack:runtime
+deepsize_derive	0.1.2	MIT	zerostack:build
+deranged	0.5.9	MIT OR Apache-2.0	zerostack:runtime
+derive_builder	0.20.2	MIT OR Apache-2.0	zerostack:runtime
+derive_builder_core	0.20.2	MIT OR Apache-2.0	zerostack:build
+derive_builder_macro	0.20.2	MIT OR Apache-2.0	zerostack:build
+derive_more	2.1.1	MIT	zerostack:runtime
+derive_more-impl	2.1.1	MIT	zerostack:build
+digest	0.10.7	MIT OR Apache-2.0	zerostack:runtime
+digest	0.11.3	MIT OR Apache-2.0	zerostack:runtime
+dirs	6.0.0	MIT OR Apache-2.0	zerostack:runtime
+dirs	7.0.0	MIT OR Apache-2.0	zerostack:runtime
+dirs-sys	0.5.0	MIT OR Apache-2.0	zerostack:runtime
+displaydoc	0.2.7	MIT OR Apache-2.0	zerostack:build
+document-features	0.2.12	MIT OR Apache-2.0	zerostack:build
+dunce	1.0.5	CC0-1.0 OR MIT-0 OR Apache-2.0	zerostack:build
+dyn-clone	1.0.20	MIT OR Apache-2.0	zerostack:runtime
+either	1.19.0	MIT OR Apache-2.0	zerostack:build,zerostack:runtime
+encoding_rs	0.8.44	(Apache-2.0 OR MIT) AND BSD-3-Clause	zerostack:runtime
+encoding_rs_io	0.1.8	MIT OR Apache-2.0	zerostack:runtime
+equator	0.4.2	MIT	zerostack:runtime
+equator-macro	0.4.2	MIT	zerostack:build
+equivalent	1.0.3	Apache-2.0 OR MIT	oxil:build,oxil:runtime,zerostack:build,zerostack:runtime
+errno	0.3.15	MIT OR Apache-2.0	oxil:runtime,zerostack:build,zerostack:runtime
+esaxx-rs	0.1.10	Apache-2.0	zerostack:runtime
+ethnum	1.5.3	MIT OR Apache-2.0	zerostack:runtime
+event-listener	5.4.2	Apache-2.0 OR MIT	zerostack:runtime
+event-listener-strategy	0.5.4	Apache-2.0 OR MIT	zerostack:runtime
+exr	1.74.3	BSD-3-Clause	zerostack:runtime
+fast-float2	0.2.4	MIT OR Apache-2.0	zerostack:runtime
+fastembed	4.9.1	Apache-2.0	zerostack:runtime
+fastrand	2.5.0	Apache-2.0 OR MIT	zerostack:build,zerostack:runtime
+fax	0.2.7	MIT	zerostack:runtime
+fdeflate	0.3.7	MIT OR Apache-2.0	oxil:runtime,zerostack:runtime
+find-msvc-tools	0.1.17	MIT OR Apache-2.0	oxil:build,zerostack:build
+fixedbitset	0.5.9	MIT OR Apache-2.0	zerostack:build,zerostack:runtime
+flatbuffers	25.12.19	Apache-2.0	zerostack:runtime
+flate2	1.1.10	MIT OR Apache-2.0	oxil:runtime
+flate2	1.1.11	MIT OR Apache-2.0	zerostack:runtime
+fnv	1.0.7	Apache-2.0 / MIT	zerostack:build,zerostack:runtime
+foldhash	0.1.5	Zlib	zerostack:build,zerostack:runtime
+foldhash	0.2.0	Zlib	oxil:runtime,zerostack:runtime
+form_urlencoded	1.2.3	MIT OR Apache-2.0	oxil:runtime,zerostack:runtime
+fs_extra	1.3.0	MIT	zerostack:build
+fsst	7.0.0	Apache-2.0	zerostack:runtime
+fst	0.4.7	Unlicense/MIT	zerostack:runtime
+funty	2.0.0	MIT	zerostack:runtime
+futures	0.3.34	MIT OR Apache-2.0	zerostack:runtime
+futures-channel	0.3.34	MIT OR Apache-2.0	zerostack:runtime
+futures-concurrency	7.7.1	MIT OR Apache-2.0	zerostack:runtime
+futures-core	0.3.34	MIT OR Apache-2.0	oxil:runtime,zerostack:runtime
+futures-executor	0.3.34	MIT OR Apache-2.0	zerostack:runtime
+futures-io	0.3.34	MIT OR Apache-2.0	zerostack:runtime
+futures-lite	2.7.0	Apache-2.0 OR MIT	zerostack:runtime
+futures-macro	0.3.34	MIT OR Apache-2.0	zerostack:build
+futures-sink	0.3.34	MIT OR Apache-2.0	oxil:runtime,zerostack:runtime
+futures-task	0.3.34	MIT OR Apache-2.0	oxil:runtime,zerostack:runtime
+futures-timer	3.0.4	MIT/Apache-2.0	zerostack:runtime
+futures-util	0.3.34	MIT OR Apache-2.0	oxil:runtime,zerostack:runtime
+generic-array	0.14.7	MIT	zerostack:runtime
+getopts	0.2.24	MIT OR Apache-2.0	zerostack:runtime
+getrandom	0.2.17	MIT OR Apache-2.0	zerostack:runtime
+getrandom	0.3.4	MIT OR Apache-2.0	zerostack:runtime
+getrandom	0.4.3	MIT OR Apache-2.0	zerostack:build,zerostack:runtime
+gif	0.14.2	MIT OR Apache-2.0	zerostack:runtime
+glob	0.3.4	MIT OR Apache-2.0	zerostack:runtime
+globset	0.4.22	Unlicense OR MIT	zerostack:runtime
+h2	0.4.21	MIT	zerostack:runtime
+half	2.7.1	MIT OR Apache-2.0	zerostack:runtime
+hashbrown	0.12.3	MIT OR Apache-2.0	zerostack:runtime
+hashbrown	0.14.5	MIT OR Apache-2.0	zerostack:runtime
+hashbrown	0.15.5	MIT OR Apache-2.0	zerostack:build,zerostack:runtime
+hashbrown	0.16.1	MIT OR Apache-2.0	zerostack:runtime
+hashbrown	0.17.2	MIT OR Apache-2.0	oxil:build,oxil:runtime,zerostack:build,zerostack:runtime
+heck	0.5.0	MIT OR Apache-2.0	oxil:build,zerostack:build
+hex	0.4.3	MIT OR Apache-2.0	zerostack:runtime
+hf-hub	0.4.3	Apache-2.0	zerostack:runtime
+http	1.6.0	MIT OR Apache-2.0	oxil:runtime,zerostack:runtime
+http-body	1.1.0	MIT	oxil:runtime,zerostack:runtime
+http-body-util	0.1.5	MIT	oxil:runtime,zerostack:runtime
+httparse	1.10.1	MIT OR Apache-2.0	oxil:runtime,zerostack:runtime
+httpdate	1.0.3	MIT OR Apache-2.0	oxil:runtime,zerostack:runtime
+humantime	2.4.0	MIT OR Apache-2.0	zerostack:runtime
+hybrid-array	0.4.15	MIT OR Apache-2.0	zerostack:runtime
+hyper	1.13.0	MIT	zerostack:runtime
+hyper	1.13.1	MIT	oxil:runtime
+hyper-rustls	0.27.10	Apache-2.0 OR ISC OR MIT	zerostack:runtime
+hyper-util	0.1.21	MIT	zerostack:runtime
+hyper-util	0.1.22	MIT	oxil:runtime
+hyperloglogplus	0.4.1	MIT	zerostack:runtime
+iana-time-zone	0.1.65	MIT OR Apache-2.0	zerostack:runtime
+icu_collections	2.4.0	Unicode-3.0	zerostack:runtime
+icu_locale_core	2.4.0	Unicode-3.0	zerostack:runtime
+icu_normalizer	2.4.0	Unicode-3.0	zerostack:runtime
+icu_normalizer_data	2.4.0	Unicode-3.0	zerostack:runtime
+icu_properties	2.4.0	Unicode-3.0	zerostack:runtime
+icu_properties_data	2.4.0	Unicode-3.0	zerostack:runtime
+icu_provider	2.4.0	Unicode-3.0	zerostack:runtime
+ident_case	1.0.1	MIT/Apache-2.0	zerostack:build
+idna	1.1.0	MIT OR Apache-2.0	zerostack:runtime
+idna_adapter	1.2.2	Apache-2.0 OR MIT	zerostack:runtime
+ignore	0.4.35	Unlicense OR MIT	zerostack:runtime
+image	0.25.10	MIT OR Apache-2.0	oxil:runtime,zerostack:runtime
+image-webp	0.2.5	MIT OR Apache-2.0	zerostack:runtime
+imgref	1.12.3	CC0-1.0 OR Apache-2.0	zerostack:runtime
+include_dir	0.7.4	MIT	zerostack:runtime
+include_dir_macros	0.7.4	MIT	zerostack:build
+indexmap	1.9.3	Apache-2.0 OR MIT	zerostack:runtime
+indexmap	2.14.2	Apache-2.0 OR MIT	oxil:build,oxil:runtime,zerostack:build,zerostack:runtime
+indicatif	0.17.11	MIT	zerostack:runtime
+ipnet	2.12.3	MIT OR Apache-2.0	zerostack:runtime
+is_terminal_polyfill	1.70.2	MIT OR Apache-2.0	oxil:runtime,zerostack:runtime
+itertools	0.13.0	MIT OR Apache-2.0	zerostack:runtime
+itertools	0.14.0	MIT OR Apache-2.0	zerostack:runtime
+itertools	0.15.0	MIT OR Apache-2.0	zerostack:build
+itoa	1.0.19	MIT OR Apache-2.0	oxil:runtime,zerostack:runtime
+jieba-macros	0.9.0	MIT	zerostack:build
+jieba-rs	0.9.0	MIT	zerostack:runtime
+jiff	0.2.46	Unlicense OR MIT	zerostack:runtime
+jiff	1.1.0	Unlicense OR MIT	zerostack:runtime
+jiff-core	0.1.8	Unlicense OR MIT	zerostack:build,zerostack:runtime
+jiff-core	1.1.0	Unlicense OR MIT	zerostack:runtime
+jiff-static	0.2.46	Unlicense OR MIT	zerostack:build
+jobserver	0.1.35	MIT OR Apache-2.0	zerostack:build
+jsonb	0.5.6	Apache-2.0	zerostack:runtime
+kanaria	0.2.0	MIT	zerostack:runtime
+lance	7.0.0	Apache-2.0	zerostack:runtime
+lance-arrow	7.0.0	Apache-2.0	zerostack:runtime
+lance-bitpacking	7.0.0	Apache-2.0	zerostack:runtime
+lance-core	7.0.0	Apache-2.0	zerostack:runtime
+lance-datafusion	7.0.0	Apache-2.0	zerostack:runtime
+lance-datagen	7.0.0	Apache-2.0	zerostack:runtime
+lance-encoding	7.0.0	Apache-2.0	zerostack:runtime
+lance-file	7.0.0	Apache-2.0	zerostack:runtime
+lance-index	7.0.0	Apache-2.0	zerostack:runtime
+lance-io	7.0.0	Apache-2.0	zerostack:runtime
+lance-linalg	7.0.0	Apache-2.0	zerostack:runtime
+lance-namespace	7.0.0	Apache-2.0	zerostack:runtime
+lance-namespace-impls	7.0.0	Apache-2.0	zerostack:runtime
+lance-namespace-reqwest-client	0.7.7	Apache-2.0	zerostack:runtime
+lance-table	7.0.0	Apache-2.0	zerostack:runtime
+lance-testing	7.0.0	Apache-2.0	zerostack:runtime
+lance-tokenizer	7.0.0	Apache-2.0	zerostack:runtime
+lancedb	0.30.0	Apache-2.0	zerostack:runtime
+lazy_static	1.5.1	MIT OR Apache-2.0	oxil:runtime,zerostack:runtime
+lebe	0.5.3	BSD-3-Clause	zerostack:runtime
+lexical-core	1.0.6	MIT/Apache-2.0	zerostack:runtime
+lexical-parse-float	1.0.6	MIT/Apache-2.0	zerostack:runtime
+lexical-parse-integer	1.0.6	MIT/Apache-2.0	zerostack:runtime
+lexical-util	1.0.7	MIT/Apache-2.0	zerostack:runtime
+lexical-write-float	1.0.6	MIT/Apache-2.0	zerostack:runtime
+lexical-write-integer	1.0.6	MIT/Apache-2.0	zerostack:runtime
+libc	0.2.191	MIT OR Apache-2.0	oxil:runtime,zerostack:build,zerostack:runtime
+libm	0.2.16	MIT	zerostack:runtime
+libmimalloc-sys	0.1.49	MIT	zerostack:runtime
+lindera	3.0.7	MIT	zerostack:runtime
+lindera-dictionary	3.0.7	MIT	zerostack:runtime
+link-cplusplus	1.0.12	MIT OR Apache-2.0	oxil:runtime
+litemap	0.8.3	Unicode-3.0	zerostack:runtime
+litrs	1.1.0	MIT OR Apache-2.0	zerostack:build
+lock_api	0.4.14	MIT OR Apache-2.0	oxil:runtime,zerostack:runtime
+log	0.4.35	MIT OR Apache-2.0	oxil:runtime,zerostack:build,zerostack:runtime
+loop9	0.1.5	MIT	zerostack:runtime
+lru-slab	0.1.3	MIT OR Apache-2.0 OR Zlib	zerostack:runtime
+lz4	1.28.1	MIT	zerostack:runtime
+lz4-sys	1.11.1+lz4-1.10.0	MIT	zerostack:runtime
+lz4_flex	0.13.2	MIT	zerostack:runtime
+macro_rules_attribute	0.2.3	Apache-2.0 OR MIT OR Zlib	zerostack:runtime
+macro_rules_attribute-proc_macro	0.2.3	Apache-2.0 OR MIT OR Zlib	zerostack:build
+matchers	0.2.0	MIT	oxil:runtime,zerostack:runtime
+matchit	0.8.4	MIT AND BSD-3-Clause	oxil:runtime
+matrixmultiply	0.3.11	MIT/Apache-2.0	zerostack:runtime
+maybe-rayon	0.1.1	MIT	zerostack:runtime
+md-5	0.10.6	MIT OR Apache-2.0	zerostack:runtime
+memchr	2.8.4	Unlicense OR MIT	oxil:runtime,zerostack:build,zerostack:runtime
+memmap2	0.9.12	MIT OR Apache-2.0	zerostack:runtime
+mimalloc	0.1.52	MIT	zerostack:runtime
+mime	0.3.18	MIT OR Apache-2.0	oxil:runtime,zerostack:runtime
+mime_guess	2.0.5	MIT	zerostack:runtime
+minimal-lexical	0.2.1	MIT/Apache-2.0	zerostack:runtime
+miniz_oxide	0.8.9	MIT OR Zlib OR Apache-2.0	oxil:runtime,zerostack:runtime
+miniz_oxide	0.9.1	MIT OR Zlib OR Apache-2.0	oxil:runtime,zerostack:runtime
+mio	1.2.5	MIT	oxil:runtime,zerostack:runtime
+moka	0.12.16	(MIT OR Apache-2.0) AND Apache-2.0	zerostack:runtime
+monostate	0.1.18	MIT OR Apache-2.0	zerostack:runtime
+monostate-impl	0.1.18	MIT OR Apache-2.0	zerostack:build
+moxcms	0.8.1	BSD-3-Clause OR Apache-2.0	oxil:runtime,zerostack:runtime
+multimap	0.10.1	MIT OR Apache-2.0	zerostack:build
+multiversion_no_op	1.0.0	Apache-2.0 OR MIT	zerostack:build
+munge	0.4.7	MIT	zerostack:runtime
+munge_macro	0.4.7	MIT	zerostack:build
+ndarray	0.16.1	MIT OR Apache-2.0	zerostack:runtime
+new_debug_unreachable	1.0.6	MIT	zerostack:runtime
+no_std_io2	0.9.4	Apache-2.0 OR MIT	zerostack:runtime
+nom	7.1.3	MIT	zerostack:runtime
+nom	8.0.0	MIT	zerostack:runtime
+noop_proc_macro	0.3.0	MIT	zerostack:build
+nu-ansi-term	0.50.3	MIT	oxil:runtime,zerostack:runtime
+num-bigint	0.4.8	MIT OR Apache-2.0	zerostack:runtime
+num-complex	0.4.6	MIT OR Apache-2.0	zerostack:runtime
+num-conv	0.2.2	MIT OR Apache-2.0	zerostack:build,zerostack:runtime
+num-derive	0.4.2	MIT OR Apache-2.0	zerostack:build
+num-integer	0.1.47	MIT OR Apache-2.0	zerostack:runtime
+num-rational	0.4.2	MIT OR Apache-2.0	zerostack:runtime
+num-traits	0.2.19	MIT OR Apache-2.0	oxil:runtime,zerostack:runtime
+num_cpus	1.17.0	MIT OR Apache-2.0	zerostack:runtime
+number_prefix	0.4.0	MIT	zerostack:runtime
+object_store	0.13.2	MIT/Apache-2.0	zerostack:runtime
+once_cell	1.21.4	MIT OR Apache-2.0	oxil:runtime,zerostack:build,zerostack:runtime
+onig	6.5.3	MIT	zerostack:runtime
+onig_sys	69.9.3	MIT	zerostack:runtime
+option-ext	0.2.0	MPL-2.0	zerostack:runtime
+ordered-float	5.5.1	MIT	zerostack:runtime
+ort	2.0.0-rc.9	MIT OR Apache-2.0	zerostack:runtime
+ort-sys	2.0.0-rc.9	MIT OR Apache-2.0	zerostack:runtime
+oxil-backend	0.1.7	Apache-2.0	oxil:runtime
+oxil-engine	0.1.7	Apache-2.0	oxil:runtime
+oxil-kv	0.1.7	Apache-2.0	oxil:runtime
+oxil-models	0.1.7	Apache-2.0	oxil:runtime
+oxil-server	0.1.7	Apache-2.0	oxil:runtime
+parking	2.2.1	Apache-2.0 OR MIT	zerostack:runtime
+parking_lot	0.12.5	MIT OR Apache-2.0	oxil:runtime,zerostack:runtime
+parking_lot_core	0.9.12	MIT OR Apache-2.0	oxil:runtime,zerostack:runtime
+paste	1.0.15	MIT OR Apache-2.0	zerostack:build
+pastey	0.1.1	MIT OR Apache-2.0	zerostack:build
+pastey	0.2.3	MIT OR Apache-2.0	zerostack:build
+path_abs	0.5.1	MIT OR Apache-2.0	zerostack:runtime
+percent-encoding	2.3.2	MIT OR Apache-2.0	oxil:runtime,zerostack:runtime
+permutation	0.4.1	Apache-2.0/MIT	zerostack:runtime
+petgraph	0.8.3	MIT OR Apache-2.0	zerostack:build,zerostack:runtime
+phf	0.12.1	MIT	zerostack:runtime
+phf	0.13.1	MIT	zerostack:runtime
+phf_codegen	0.13.1	MIT	zerostack:build
+phf_generator	0.13.1	MIT	zerostack:build
+phf_shared	0.12.1	MIT	zerostack:runtime
+phf_shared	0.13.1	MIT	zerostack:build,zerostack:runtime
+pin-project	1.2.0	Apache-2.0 OR MIT	zerostack:runtime
+pin-project-internal	1.2.0	Apache-2.0 OR MIT	zerostack:build
+pin-project-lite	0.2.19	Apache-2.0 OR MIT	oxil:runtime,zerostack:runtime
+piper	0.2.5	MIT OR Apache-2.0	zerostack:runtime
+pkg-config	0.3.34	MIT OR Apache-2.0	zerostack:build
+png	0.18.1	MIT OR Apache-2.0	oxil:runtime,zerostack:runtime
+portable-atomic	1.15.0	Apache-2.0 OR MIT	zerostack:runtime
+potential_utf	0.1.6	Unicode-3.0	zerostack:runtime
+powerfmt	0.2.1	MIT OR Apache-2.0	zerostack:runtime
+ppv-lite86	0.2.21	MIT OR Apache-2.0	zerostack:runtime
+prettyplease	0.3.0	MIT OR Apache-2.0	zerostack:build
+proc-macro-crate	3.5.0	MIT OR Apache-2.0	zerostack:build
+proc-macro2	1.0.107	MIT OR Apache-2.0	oxil:build,zerostack:build
+profiling	1.0.18	MIT OR Apache-2.0	zerostack:runtime
+profiling-procmacros	1.0.18	MIT OR Apache-2.0	zerostack:build
+prost	0.14.6	Apache-2.0	zerostack:build,zerostack:runtime
+prost-build	0.14.6	Apache-2.0	zerostack:build
+prost-derive	0.14.6	Apache-2.0	zerostack:build
+prost-types	0.14.6	Apache-2.0	zerostack:build,zerostack:runtime
+ptr_meta	0.3.2	MIT	zerostack:runtime
+ptr_meta_derive	0.3.2	MIT	zerostack:build
+pulldown-cmark	0.13.6	MIT	zerostack:runtime
+pulldown-cmark-escape	0.11.0	MIT	zerostack:runtime
+pxfm	0.1.30	BSD-3-Clause OR Apache-2.0	oxil:runtime,zerostack:runtime
+qoi	0.4.1	MIT/Apache-2.0	zerostack:runtime
+quick-error	2.0.1	MIT/Apache-2.0	zerostack:runtime
+quinn	0.11.12	MIT OR Apache-2.0	zerostack:runtime
+quinn-proto	0.11.19	MIT OR Apache-2.0	zerostack:runtime
+quinn-udp	0.5.16	MIT OR Apache-2.0	zerostack:runtime
+quote	1.0.47	MIT OR Apache-2.0	oxil:build,zerostack:build
+radium	0.7.0	MIT	zerostack:runtime
+rancor	0.1.3	MIT	zerostack:runtime
+rand	0.10.4	MIT OR Apache-2.0	zerostack:runtime
+rand	0.9.5	MIT OR Apache-2.0	zerostack:runtime
+rand_chacha	0.9.0	MIT OR Apache-2.0	zerostack:runtime
+rand_core	0.10.1	MIT OR Apache-2.0	zerostack:build,zerostack:runtime
+rand_core	0.9.5	MIT OR Apache-2.0	zerostack:runtime
+rand_distr	0.5.1	MIT OR Apache-2.0	zerostack:runtime
+rand_pcg	0.10.3	MIT OR Apache-2.0	zerostack:runtime
+rand_xoshiro	0.7.0	MIT OR Apache-2.0	zerostack:runtime
+random_word	0.5.3	MIT	zerostack:runtime
+rangemap	1.9.0	MIT/Apache-2.0	zerostack:runtime
+rav1e	0.8.1	BSD-2-Clause	zerostack:runtime
+ravif	0.13.0	BSD-3-Clause	zerostack:runtime
+rawpointer	0.2.1	MIT/Apache-2.0	zerostack:runtime
+rayon	1.12.0	MIT OR Apache-2.0	zerostack:runtime
+rayon-cond	0.4.0	Apache-2.0/MIT	zerostack:runtime
+rayon-core	1.13.0	MIT OR Apache-2.0	zerostack:runtime
+ref-cast	1.0.27	MIT OR Apache-2.0	zerostack:runtime
+ref-cast-impl	1.0.27	MIT OR Apache-2.0	zerostack:build
+regex	1.13.2	MIT OR Apache-2.0	zerostack:build,zerostack:runtime
+regex-automata	0.4.19	MIT OR Apache-2.0	oxil:runtime,zerostack:build,zerostack:runtime
+regex-syntax	0.8.12	MIT OR Apache-2.0	oxil:runtime,zerostack:build,zerostack:runtime
+rend	0.5.4	MIT	zerostack:runtime
+reqwest	0.12.28	MIT OR Apache-2.0	zerostack:runtime
+reqwest	0.13.5	MIT OR Apache-2.0	zerostack:runtime
+rgb	0.8.53	MIT	zerostack:runtime
+rig	0.47.2	MIT	zerostack:runtime
+rig-agent	0.47.2	MIT	zerostack:runtime
+rig-cassette	0.47.2	MIT	zerostack:runtime
+rig-cli	0.47.2	MIT	zerostack:runtime
+rig-core	0.47.2	MIT	zerostack:runtime
+rig-derive	0.47.2	MIT	zerostack:build
+rig-fastembed	0.47.2	MIT	zerostack:runtime
+rig-harness-protocol	0.47.2	MIT	zerostack:runtime
+rig-helixdb	0.47.2	MIT	zerostack:runtime
+rig-http	0.47.2	MIT	zerostack:runtime
+rig-lancedb	0.47.2	MIT	zerostack:runtime
+rig-memory	0.47.2	MIT	zerostack:runtime
+rig-milvus	0.47.2	MIT	zerostack:runtime
+rig-reqwest	0.47.2	MIT	zerostack:runtime
+rig-tungstenite	0.47.2	MIT	zerostack:runtime
+rig-typesafeai	0.47.2	MIT	zerostack:runtime
+rig-vectorize	0.47.2	MIT	zerostack:runtime
+ring	0.17.14	Apache-2.0 AND ISC	zerostack:runtime
+rkyv	0.8.18	MIT	zerostack:runtime
+rkyv_derive	0.8.18	MIT	zerostack:build
+roaring	0.11.5	MIT OR Apache-2.0	zerostack:runtime
+rust-stemmers	1.2.0	MIT/BSD-3-Clause	zerostack:runtime
+rustc-hash	2.1.4	Apache-2.0 OR MIT	zerostack:runtime
+rustc_version	0.4.1	MIT OR Apache-2.0	zerostack:build
+rustix	1.1.6	Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT	zerostack:build,zerostack:runtime
+rustls	0.23.48	Apache-2.0 OR ISC OR MIT	zerostack:runtime
+rustls-native-certs	0.8.5	Apache-2.0 OR ISC OR MIT	zerostack:runtime
+rustls-pki-types	1.16.0	MIT OR Apache-2.0	zerostack:runtime
+rustls-platform-verifier	0.7.1	MIT OR Apache-2.0	zerostack:runtime
+rustls-webpki	0.103.17	ISC	zerostack:runtime
+rustversion	1.0.23	MIT OR Apache-2.0	oxil:build,zerostack:build
+ryu	1.0.23	Apache-2.0 OR BSL-1.0	oxil:runtime,zerostack:runtime
+same-file	1.0.6	Unlicense/MIT	zerostack:runtime
+schemars	0.9.0	MIT	zerostack:runtime
+schemars	1.2.3	MIT	zerostack:runtime
+schemars_derive	1.2.3	MIT	zerostack:build
+scopeguard	1.2.0	MIT OR Apache-2.0	oxil:runtime,zerostack:runtime
+scratch	1.0.9	MIT OR Apache-2.0	oxil:build
+security-framework	3.7.0	MIT OR Apache-2.0	zerostack:runtime
+security-framework-sys	2.17.0	MIT OR Apache-2.0	zerostack:runtime
+semver	1.0.28	MIT OR Apache-2.0	zerostack:build,zerostack:runtime
+seq-macro	0.3.6	MIT OR Apache-2.0	zerostack:build
+serde	1.0.229	MIT OR Apache-2.0	zerostack:build,zerostack:runtime
+serde	1.0.230	MIT OR Apache-2.0	oxil:build,oxil:runtime
+serde_core	1.0.229	MIT OR Apache-2.0	zerostack:build,zerostack:runtime
+serde_core	1.0.230	MIT OR Apache-2.0	oxil:build,oxil:runtime
+serde_derive	1.0.229	MIT OR Apache-2.0	zerostack:build
+serde_derive	1.0.230	MIT OR Apache-2.0	oxil:build
+serde_derive_internals	0.30.0	MIT OR Apache-2.0	zerostack:build
+serde_json	1.0.154	MIT OR Apache-2.0	zerostack:runtime
+serde_json	1.0.157	MIT OR Apache-2.0	oxil:runtime
+serde_path_to_error	0.1.20	MIT OR Apache-2.0	oxil:runtime,zerostack:runtime
+serde_repr	0.1.21	MIT OR Apache-2.0	zerostack:build
+serde_spanned	1.1.3	MIT OR Apache-2.0	zerostack:runtime
+serde_urlencoded	0.7.1	MIT/Apache-2.0	oxil:runtime,zerostack:runtime
+serde_with	3.25.0	MIT OR Apache-2.0	zerostack:runtime
+serde_with_macros	3.25.0	MIT OR Apache-2.0	zerostack:build
+serde_yaml_ng	0.10.0	MIT	zerostack:runtime
+sha1	0.10.7	MIT OR Apache-2.0	zerostack:runtime
+sha2	0.10.9	MIT OR Apache-2.0	zerostack:runtime
+sha2	0.11.3	MIT OR Apache-2.0	zerostack:runtime
+sharded-slab	0.1.7	MIT	oxil:runtime,zerostack:runtime
+shell-words	1.1.1	MIT/Apache-2.0	zerostack:runtime
+shlex	2.0.1	MIT OR Apache-2.0	oxil:build,zerostack:build
+signal-hook	0.3.18	Apache-2.0/MIT	zerostack:runtime
+signal-hook-mio	0.2.5	MIT OR Apache-2.0	zerostack:runtime
+signal-hook-registry	1.4.9	MIT OR Apache-2.0	oxil:runtime,zerostack:runtime
+simd-adler32	0.3.10	MIT	oxil:runtime,zerostack:runtime
+simd_helpers	0.1.1	MIT	zerostack:build
+simdutf8	0.1.5	MIT OR Apache-2.0	zerostack:runtime
+siphasher	1.0.4	MIT OR Apache-2.0	zerostack:build,zerostack:runtime
+slab	0.4.12	MIT	oxil:runtime,zerostack:runtime
+smallvec	1.16.6	MIT OR Apache-2.0	oxil:runtime,zerostack:runtime
+snafu	0.8.9	MIT OR Apache-2.0	zerostack:runtime
+snafu	0.9.2	MIT OR Apache-2.0	zerostack:runtime
+snafu-derive	0.8.9	MIT OR Apache-2.0	zerostack:build
+snafu-derive	0.9.2	MIT OR Apache-2.0	zerostack:build
+socket2	0.6.5	MIT OR Apache-2.0	oxil:runtime,zerostack:runtime
+socks	0.3.4	MIT/Apache-2.0	zerostack:runtime
+spm_precompiled	0.1.4	Apache-2.0	zerostack:runtime
+sqlparser	0.61.0	Apache-2.0	zerostack:runtime
+sqlparser_derive	0.5.0	Apache-2.0	zerostack:build
+stable_deref_trait	1.2.1	MIT OR Apache-2.0	zerostack:runtime
+static_assertions	1.1.0	MIT OR Apache-2.0	zerostack:runtime
+std_prelude	0.2.12	MIT	zerostack:runtime
+stfu8	0.2.7	MIT OR Apache-2.0	zerostack:runtime
+strsim	0.11.1	MIT	oxil:runtime,zerostack:build,zerostack:runtime
+strum	0.26.3	MIT	zerostack:runtime
+strum	0.28.0	MIT	zerostack:runtime
+strum_macros	0.26.4	MIT	zerostack:build
+strum_macros	0.28.0	MIT	zerostack:build
+subtle	2.6.1	BSD-3-Clause	zerostack:runtime
+syn	1.0.109	MIT OR Apache-2.0	zerostack:build
+syn	2.0.119	MIT OR Apache-2.0	oxil:build,zerostack:build
+syn	3.0.10	MIT OR Apache-2.0	oxil:build,zerostack:build
+sync_wrapper	1.0.3	Apache-2.0	oxil:runtime,zerostack:runtime
+synstructure	0.14.0	MIT	zerostack:build
+system-configuration	0.7.0	MIT OR Apache-2.0	zerostack:runtime
+system-configuration-sys	0.6.0	MIT OR Apache-2.0	zerostack:runtime
+tagptr	0.2.0	MIT/Apache-2.0	zerostack:runtime
+tap	1.0.1	MIT	zerostack:runtime
+tempfile	3.27.0	MIT OR Apache-2.0	zerostack:build,zerostack:runtime
+termcolor	1.4.1	Unlicense OR MIT	oxil:build
+thiserror	2.0.21	MIT OR Apache-2.0	oxil:runtime,zerostack:runtime
+thiserror-impl	2.0.21	MIT OR Apache-2.0	oxil:build,zerostack:build
+thread-tree	0.3.3	MIT OR Apache-2.0	zerostack:runtime
+thread_local	1.1.10	MIT OR Apache-2.0	oxil:runtime,zerostack:runtime
+tiff	0.11.3	MIT	zerostack:runtime
+time	0.3.55	MIT OR Apache-2.0	zerostack:runtime
+time-core	0.1.9	MIT OR Apache-2.0	zerostack:build,zerostack:runtime
+time-macros	0.2.32	MIT OR Apache-2.0	zerostack:build
+tiny-keccak	2.0.2	CC0-1.0	zerostack:build
+tinystr	0.8.5	Unicode-3.0	zerostack:runtime
+tinyvec	1.13.3	Zlib OR Apache-2.0 OR MIT	zerostack:runtime
+tokenizers	0.21.4	Apache-2.0	zerostack:runtime
+tokio	1.54.1	MIT	oxil:runtime,zerostack:runtime
+tokio-macros	2.7.2	MIT	oxil:build,zerostack:build
+tokio-rustls	0.26.6	MIT OR Apache-2.0	zerostack:runtime
+tokio-stream	0.1.19	MIT	zerostack:runtime
+tokio-tungstenite	0.29.0	MIT	zerostack:runtime
+tokio-util	0.7.20	MIT	oxil:runtime,zerostack:runtime
+toml	1.2.3+spec-1.1.0	MIT OR Apache-2.0	zerostack:runtime
+toml_datetime	1.1.3+spec-1.1.0	MIT OR Apache-2.0	zerostack:build,zerostack:runtime
+toml_edit	0.25.21+spec-1.1.0	MIT OR Apache-2.0	zerostack:build,zerostack:runtime
+toml_parser	1.1.7+spec-1.1.0	MIT OR Apache-2.0	zerostack:build,zerostack:runtime
+toml_writer	1.2.0+spec-1.1.0	MIT OR Apache-2.0	zerostack:build,zerostack:runtime
+tower	0.5.3	MIT	oxil:runtime,zerostack:runtime
+tower-http	0.6.11	MIT	zerostack:runtime
+tower-layer	0.3.3	MIT	oxil:runtime,zerostack:runtime
+tower-service	0.3.3	MIT	oxil:runtime,zerostack:runtime
+tracing	0.1.44	MIT	oxil:runtime,zerostack:runtime
+tracing-attributes	0.1.31	MIT	oxil:build,zerostack:build
+tracing-core	0.1.36	MIT	oxil:runtime,zerostack:runtime
+tracing-futures	0.2.5	MIT	zerostack:runtime
+tracing-log	0.2.0	MIT	oxil:runtime,zerostack:runtime
+tracing-subscriber	0.3.23	MIT	oxil:runtime,zerostack:runtime
+try-lock	0.2.5	MIT	zerostack:runtime
+tungstenite	0.29.0	MIT OR Apache-2.0	zerostack:runtime
+twox-hash	2.1.5	MIT	zerostack:runtime
+typenum	1.20.1	MIT OR Apache-2.0	zerostack:runtime
+unicase	2.10.0	MIT OR Apache-2.0	zerostack:build,zerostack:runtime
+unicode-blocks	0.1.11	MIT	zerostack:runtime
+unicode-ident	1.0.27	(MIT OR Apache-2.0) AND Unicode-3.0	oxil:build,zerostack:build,zerostack:runtime
+unicode-normalization	0.1.26	(MIT OR Apache-2.0) AND Unicode-3.0	zerostack:runtime
+unicode-normalization-alignments	0.1.12	MIT/Apache-2.0	zerostack:runtime
+unicode-segmentation	1.13.3	MIT OR Apache-2.0	zerostack:build,zerostack:runtime
+unicode-width	0.2.3	MIT OR Apache-2.0	oxil:build,zerostack:runtime
+unicode-xid	0.2.6	MIT OR Apache-2.0	zerostack:build
+unicode_categories	0.1.1	MIT OR Apache-2.0	zerostack:runtime
+unsafe-libyaml	0.2.11	MIT	zerostack:runtime
+untrusted	0.9.0	ISC	zerostack:runtime
+ureq	2.12.1	MIT OR Apache-2.0	zerostack:runtime
+url	2.5.9	MIT OR Apache-2.0	zerostack:runtime
+utf8-ranges	1.0.5	Unlicense/MIT	zerostack:runtime
+utf8_iter	1.1.0	Apache-2.0 OR MIT	zerostack:runtime
+utf8parse	0.2.2	Apache-2.0 OR MIT	oxil:runtime,zerostack:runtime
+utf_types	1.0.0	Apache-2.0 OR MIT	zerostack:runtime
+uuid	1.29.3	Apache-2.0 OR MIT	zerostack:runtime
+v_frame	0.3.9	BSD-2-Clause	zerostack:runtime
+version_check	0.9.5	MIT/Apache-2.0	zerostack:build
+walkdir	2.5.1	Unlicense/MIT	zerostack:runtime
+want	0.3.2	MIT	zerostack:runtime
+wasm-bindgen	0.2.130	MIT OR Apache-2.0	zerostack:runtime
+wasm-bindgen-macro	0.2.130	MIT OR Apache-2.0	zerostack:build
+wasm-bindgen-macro-support	0.2.130	MIT OR Apache-2.0	zerostack:build
+wasm-bindgen-shared	0.2.130	MIT OR Apache-2.0	zerostack:build,zerostack:runtime
+web-time	1.1.0	MIT OR Apache-2.0	zerostack:runtime
+webpki-root-certs	1.0.12	CDLA-Permissive-2.0	zerostack:runtime
+webpki-roots	0.26.11	CDLA-Permissive-2.0	zerostack:runtime
+webpki-roots	1.0.12	CDLA-Permissive-2.0	zerostack:runtime
+weezl	0.1.12	MIT OR Apache-2.0	zerostack:runtime
+winnow	1.0.5	MIT	zerostack:build,zerostack:runtime
+writeable	0.6.4	Unicode-3.0	zerostack:runtime
+wyz	0.5.1	MIT	zerostack:runtime
+xxhash-rust	0.8.21	BSL-1.0	zerostack:runtime
+y4m	0.8.0	MIT	zerostack:runtime
+yoke	0.8.4	Unicode-3.0	zerostack:runtime
+yoke-derive	0.8.4	Unicode-3.0	zerostack:build
+zerocopy	0.8.66	BSD-2-Clause OR Apache-2.0 OR MIT	zerostack:runtime
+zerocopy-derive	0.8.66	BSD-2-Clause OR Apache-2.0 OR MIT	zerostack:build
+zerofrom	0.1.8	Unicode-3.0	zerostack:runtime
+zerofrom-derive	0.1.8	Unicode-3.0	zerostack:build
+zeroize	1.9.2	Apache-2.0 OR MIT	zerostack:runtime
+zerostack	1.8.7	GPL-3.0-only	zerostack:runtime
+zerotrie	0.2.5	Unicode-3.0	zerostack:runtime
+zerovec	0.11.9	Unicode-3.0	zerostack:runtime
+zerovec-derive	0.11.7	Unicode-3.0	zerostack:build
+zlib-rs	0.6.8	Zlib	oxil:runtime
+zlib-rs	0.6.9	Zlib	zerostack:runtime
+zmij	1.0.23	MIT	oxil:runtime,zerostack:runtime
+zstd	0.13.6	BSD-3-Clause	zerostack:runtime
+zstd-safe	7.4.2	BSD-3-Clause	zerostack:runtime
+zstd-sys	2.2.0+zstd.1.6.0	BSD-3-Clause AND BSD-2-Clause	zerostack:runtime
+zune-core	0.5.1	MIT OR Apache-2.0 OR Zlib	oxil:runtime
+zune-core	0.5.4	MIT OR Apache-2.0 OR Zlib	zerostack:runtime
+zune-inflate	0.2.54	MIT OR Apache-2.0 OR Zlib	zerostack:runtime
+zune-jpeg	0.5.15	MIT OR Apache-2.0 OR Zlib	oxil:runtime,zerostack:runtime

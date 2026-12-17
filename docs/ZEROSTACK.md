@@ -7,6 +7,8 @@ Pinned to upstream commit `d6bae22e97f6d95f36d2f5263bc04c8be0a187f0` (v1.8.7, GP
 1. **Project scope for allowed paths.** Upstream only applied the "outside the project" check in Standard mode when no rule matched. Guarded and read-only modes, and an explicit `read: allow` rule, allowed reads of `/etc/hosts` or of a symlink pointing out of the project with no prompt. Path tools now fall back to `external_directory` rules, then Ask, for any path (symlinks resolved) outside the working directory. Yolo is unchanged. Two unit tests added; the 1042-test upstream suite passes.
 2. **ACP session persistence.** ACP sessions were memory-only. After each completed turn the plain-text transcript is saved to the standard sessions directory, so `session/list` and `session/load` work after a restart. Tool calls are not stored, so resume never replays side effects.
 
+3. **macOS shell isolation.** SimpleMacAI requires the native macOS shell backend. The project path is passed literally to a deny-by-default profile. The terminal receives a clean environment and a stock PATH. Commands and subprocesses can read and write the project, read specific macOS runtime paths and use standard shell tools. Network access and workspace symlink escapes stay blocked even when a command is approved.
+
 ## Verified (ACP over stdio, scripted OpenAI-compatible stub, isolated HOME)
 
 - Restrictive mode asks for every tool call. Deny and a cancelled permission request both block the tool and nothing is executed.
@@ -16,9 +18,11 @@ Pinned to upstream commit `d6bae22e97f6d95f36d2f5263bc04c8be0a187f0` (v1.8.7, GP
 
 - The Swift tab test completed a permitted write, changed the output externally, reopened the stored session and confirmed the changed file survived the transcript replay.
 
+- A native fixture verified a writable project and subprocess execution, denied external reads, prevented writes through a symlink, blocked a subprocess from reading the external file, blocked external deletion and refused a loopback TCP connection.
+
 ## Known limits
 
-- `bash` subprocesses are not confined: upstream's sandbox is Linux-only (bwrap). Safety on macOS relies on asking before every shell command (Guarded or Restrictive mode). A macOS `sandbox-exec` profile is a possible follow-up.
+- Tool permission prompts still apply, including deletion within the selected folder. Direct file tools can take a separately approved external path under the existing Guarded rules. Shell commands cannot use that approval to expand their scope. The shell runs stock macOS tools and project executables, so third-party toolchains installed elsewhere are outside its allowed paths. Apple deprecates `sandbox-exec`; availability and compatibility must be verified on each supported macOS release. Missing or rejected profiles fail closed.
 - Tools run in the agent process's launch directory, not the `cwd` given to `session/new` (verified: a session created for project B wrote into project A's folder). SimpleMacAI therefore starts one agent process per project tab, launched inside that project folder; the tabs share only the inference endpoint.
 
 ## Verified with the real Qwen4 engine (isolated Oxil, 64 expert slots, checkpoint read in place)
@@ -26,3 +30,16 @@ Pinned to upstream commit `d6bae22e97f6d95f36d2f5263bc04c8be0a187f0` (v1.8.7, GP
 - Two agent processes (two project folders) ran at the same time through ACP `--guarded`. Each model reply made a real `write` tool call, guarded mode asked for permission once per tab, and after approval each file appeared only in its own folder with the requested content. Both turns ended `end_turn` in about 16 s while sharing the one engine.
 - The engine was killed (by PID) during a streaming turn: the turn ended with a clean `refusal` stop reason within seconds, the agent process stayed alive and did not hang or replay anything.
 - With Oxil patch 0004, stopping the engine mid-turn again returned `refusal` and surfaced the transport failure. A separate loopback fault sent a partial chunk followed by the overload error and retry hint, and ACP returned `refusal` with the provider error. After restarting the real engine on the same endpoint, the same live ACP session completed a new prompt and recalled a code from before the failure.
+
+## Real coding and terminal acceptance
+
+A scripted ACP client used two synthetic folders and scored files and command exits after the model finished. The same isolated Oxil instance served both tabs.
+
+| Check | Independent acceptance | Elapsed |
+| --- | --- | ---: |
+| Bug fix and test | `double.sh` doubled four supplied inputs, including a negative and zero. The new regression script exited successfully. | 54.37 s |
+| Multi-file edit | The formatter and CLI both changed. External checks verified an empty name, two forms of a multi-word name, a single name and exact output. | 49.29 s |
+| Declined shell permission | No requested file appeared. | 1.74 s |
+| Same-tab follow-up | A newly approved shell tool wrote the expected result from the previous bug fix. | 2.10 s |
+
+The first run exposed a missing read allowance for the system `/bin/sh` selector. The model reported failure on the follow-up even though the expected file existed. The profile now allows the exact `/private/var/select/sh` path. Two fresh tabs then ran POSIX scripts under controlled CPU and Metal competition (21.18 and 25.49 s), and a new prompt in the first tab ran another POSIX script after releasing load (2.21 s). All three outputs matched the expected files and the model reported the correct result. Concurrency here was driven over ACP. The separate Swift fixture drives the app's tab model and its permission UI state.

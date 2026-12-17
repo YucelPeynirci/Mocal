@@ -111,5 +111,23 @@ Persistent critical pressure returns a retryable memory error before saving the 
 
 ## Not done (open)
 
-- GPU contention, fixed 96/192-tier benchmark parity, sustained 4/6/8 GiB headroom scenarios, and the retryable stop under real sustained kernel `Hard`.
+- Sustained or higher-duty GPU competition, fixed 96/192-tier benchmark parity, sustained 4/6/8 GiB headroom scenarios, and the retryable stop under real sustained kernel `Hard`.
 - Loading the checkpoint in place already avoids a copy; making expert pages OS-managed (mmap spike above) remains unneeded unless slot reads prove too slow.
+
+## Bundled engine on coding and terminal workloads
+
+A 32 GB Apple Silicon Mac ran the fixed Qwen4 Q3 checkpoint from its existing read-only cache, with one bundled Oxil engine and two guarded ZeroStack ACP tabs in synthetic folders. A separate run added two CPU hash workers and a small Metal compute queue. The competing load was released when the watchdog reached its safety threshold. The Metal worker logged at least 300 completed batches. These workloads and prompts differ, so the columns describe the runs individually.
+
+| Measured item | Two coding tasks, permission and follow-up | Two terminal tasks with CPU/Metal load, then follow-up |
+| --- | ---: | ---: |
+| Independently checked acceptance | 4/4 | 3/3 |
+| Oxil requests including tool-loop calls | 14 | 8 |
+| Engine TTFT median / nearest-rank p95, excluding queue delay | 0.74 / 10.28 s | 1.02 / 11.00 s |
+| Max queue delay | 12.71 s | 13.11 s |
+| Median decode | 41.3 tok/s | 38.4 tok/s |
+| Peak engine physical footprint | 18.09 GiB | 17.89 GiB |
+| Engine-accounted disk reads / writes | 10.50 GiB / 2.30 MiB | 17.28 GiB / 0 MiB |
+| Lowest sampled reclaimable headroom | 6.13 GiB | 6.29 GiB |
+| Native memory pressure / swap delta / swapouts | Normal / 0 MiB / 0 MiB | Normal / 0 MiB / 0 MiB |
+
+The fresh coding run restored 32 → 96 → 160 → 224 → 256 slots at request start in 705, 549, 792 and 2,082 ms. Under the competing workload, the final 224 → 256 attempt logged an incomplete restore after 2,734 ms. Disk byte counts are per-process macOS accounting, with cache effects and separate machine-wide swap observations. No sustained headroom target, real Hard pressure or smaller physical Mac was exercised. The 6 GiB floor remains provisional. See [task checks](ZEROSTACK.md#real-coding-and-terminal-acceptance).

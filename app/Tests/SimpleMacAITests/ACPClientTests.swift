@@ -51,6 +51,22 @@ final class ProjectTabTests: XCTestCase {
         XCTAssertFalse(tab.busy)
         XCTAssertTrue(FileManager.default.fileExists(atPath: folder.appendingPathComponent("out.txt").path))
         XCTAssertTrue(tab.items.contains { if case .tool(let a) = $0.kind { return a.status == "completed" } else { return false } })
+
+        let outside = root.appendingPathComponent("outside")
+        try "fixture".write(to: outside, atomically: true, encoding: .utf8)
+        try FileManager.default.createSymbolicLink(at: folder.appendingPathComponent("outside-link"), withDestinationURL: outside)
+        tab.send("bash: /bin/sh -c 'echo inside > inside.txt && echo changed > outside-link'")
+        for _ in 0..<100 where tab.permission == nil { try await Task.sleep(for: .milliseconds(100)) }
+        let isolated = try XCTUnwrap(tab.permission)
+        tab.answer(isolated.options.first { $0.kind == "allow_once" })
+        for _ in 0..<100 where tab.busy {
+            if let request = tab.permission { tab.answer(request.options.first { $0.kind == "allow_once" }) }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        XCTAssertFalse(tab.busy)
+        XCTAssertEqual(try String(contentsOf: folder.appendingPathComponent("inside.txt"), encoding: .utf8), "inside\n")
+        XCTAssertEqual(try String(contentsOf: outside, encoding: .utf8), "fixture")
+
         tab.close()
         let output = folder.appendingPathComponent("out.txt")
         try "edited after tool completion".write(to: output, atomically: true, encoding: .utf8)

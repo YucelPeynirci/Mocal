@@ -1,36 +1,111 @@
 #!/bin/sh
-# SimpleMacAI installer: one command, normal user account, no sudo.
-#   curl -fsSL <release-url>/install.sh | sh
-# Installs ~/Applications/SimpleMacAI.app. Model setup happens inside the app.
-# Environment (optional): SIMPLEMACAI_BASE_URL  directory URL holding SimpleMacAI.zip and
-#                                              SimpleMacAI.zip.sha256 (default: latest release)
-#                         SIMPLEMACAI_DEST      install directory (default: ~/Applications)
+# This script uses only tools shipped with macOS. Obtain the SHA-256 digest
+# from a trusted source before installing a remote archive.
 set -eu
-BASE=${SIMPLEMACAI_BASE_URL:-https://github.com/simplemacai/simplemacai/releases/latest/download}
-DEST=${SIMPLEMACAI_DEST:-$HOME/Applications}
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+umask 077
 
-[ "$(id -u)" -ne 0 ] || { echo "Run as a normal user, not root." >&2; exit 1; }
-[ "$(uname -s)" = Darwin ] && [ "$(uname -m)" = arm64 ] || { echo "SimpleMacAI needs an Apple Silicon Mac." >&2; exit 1; }
+die() { echo "SimpleMacAI: $*" >&2; exit 1; }
+[ "$(id -u)" -ne 0 ] || die "Run as a standard user, without sudo."
+[ "$(uname -s)" = Darwin ] && [ "$(uname -m)" = arm64 ] || die "Apple Silicon is required."
 MAJOR=$(sw_vers -productVersion | cut -d. -f1)
-[ "$MAJOR" -ge 14 ] || { echo "macOS 14 or newer is required." >&2; exit 1; }
+[ "$MAJOR" -ge 14 ] || die "macOS 14 or newer is required."
+[ "$#" -eq 2 ] || die "Usage: sh install.sh https://archive/SimpleMacAI.zip EXPECTED_SHA256"
 
-TMP=$(mktemp -d "${TMPDIR:-/tmp}/simplemacai.XXXXXX")
-trap 'rm -rf "$TMP"' EXIT INT TERM
+MODE=release
+case "${HOME:-}" in /*) ;; *) die "A user home directory is required." ;; esac
+DEST="$HOME/Applications"
+if [ "$1" = --local-test ]; then
+    MODE=fixture
+    case "$2" in /*) BASE=$2 ;; *) die "Use an absolute fixture archive directory." ;; esac
+    DEST="$DEST/SimpleMacAI Test"
+else
+    case "$1" in https://?*) URL=$1 ;; *) die "The release URL must use HTTPS." ;; esac
+    EXPECTED=$2
+fi
 
-echo "Downloading SimpleMacAI…"
-curl -fsSL --proto '=https,file,http' -o "$TMP/SimpleMacAI.zip" "$BASE/SimpleMacAI.zip"
-curl -fsSL --proto '=https,file,http' -o "$TMP/SimpleMacAI.zip.sha256" "$BASE/SimpleMacAI.zip.sha256"
-EXPECTED=$(awk '{print $1}' "$TMP/SimpleMacAI.zip.sha256")
-ACTUAL=$(shasum -a 256 "$TMP/SimpleMacAI.zip" | awk '{print $1}')
-[ -n "$EXPECTED" ] && [ "$EXPECTED" = "$ACTUAL" ] || { echo "Checksum mismatch; nothing was installed." >&2; exit 1; }
-
+[ ! -L "$HOME/Applications" ] || die "Applications must be a directory in your home folder."
+APP="$DEST/SimpleMacAI.app"
+BACKUP="$DEST/.SimpleMacAI.previous"
+LOCK="$DEST/.SimpleMacAI.install-lock"
+[ ! -L "$DEST" ] || die "Applications must be a directory in your home folder."
 mkdir -p "$DEST"
-ditto -x -k "$TMP/SimpleMacAI.zip" "$TMP/out"
-codesign --verify --deep --strict "$TMP/out/SimpleMacAI.app" || { echo "Signature check failed; nothing was installed." >&2; exit 1; }
-# Replace atomically so a repeated install never leaves a half-written app.
-rm -rf "$DEST/.SimpleMacAI.new"
-mv "$TMP/out/SimpleMacAI.app" "$DEST/.SimpleMacAI.new"
-rm -rf "$DEST/SimpleMacAI.app"
-mv "$DEST/.SimpleMacAI.new" "$DEST/SimpleMacAI.app"
-echo "Installed $DEST/SimpleMacAI.app"
-[ -n "${SIMPLEMACAI_NO_LAUNCH:-}" ] || open "$DEST/SimpleMacAI.app"
+[ -O "$DEST" ] || die "Applications must be owned by your account."
+ln -s "$$" "$LOCK" 2>/dev/null || die "Another install holds $LOCK. See the release recovery instructions if it was interrupted."
+STAGE=
+cleanup() {
+    result=$?
+    trap - EXIT HUP INT TERM
+    if [ ! -e "$APP" ] && [ ! -L "$APP" ] && [ -d "$BACKUP" ] && [ ! -L "$BACKUP" ]; then
+        mv "$BACKUP" "$APP" || result=1
+    fi
+    if [ -n "$STAGE" ]; then rm -rf "$STAGE"; fi
+    rm -f "$LOCK"
+    exit "$result"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+[ ! -L "$APP" ] && [ ! -L "$BACKUP" ] || die "Refusing an app or backup symlink."
+if [ -e "$BACKUP" ]; then
+    [ -d "$BACKUP" ] && [ ! -e "$APP" ] || die "A previous version is still at $BACKUP. Inspect it before installing."
+    mv "$BACKUP" "$APP"
+fi
+[ ! -e "$APP" ] || [ -d "$APP" ] || die "The install destination is occupied."
+STAGE=$(mktemp -d "$DEST/.SimpleMacAI.stage.XXXXXXXX")
+ZIP="$STAGE/SimpleMacAI.zip"
+CHECKSUM="$STAGE/SimpleMacAI.zip.sha256"
+
+if [ "$MODE" = release ]; then
+    echo "Downloading SimpleMacAI…"
+    curl -q --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+        --output "$ZIP" "$URL"
+else
+    cp "$BASE/SimpleMacAI.zip.sha256" "$CHECKSUM"
+    cp "$BASE/SimpleMacAI.zip" "$ZIP"
+    EXPECTED=$(awk 'NR == 1 { print $1 }' "$CHECKSUM")
+fi
+case "$EXPECTED" in *[!0-9a-f]*) die "Invalid release checksum." ;; esac
+[ "${#EXPECTED}" -eq 64 ] || die "Invalid release checksum."
+ACTUAL=$(shasum -a 256 "$ZIP" | awk '{print $1}')
+[ "$EXPECTED" = "$ACTUAL" ] || die "Checksum mismatch."
+
+# zipinfo uses the central directory's uncompressed byte count. The extract
+# must fit alongside the archive and the current app on the same volume.
+BYTES=$(LC_ALL=C zipinfo -t "$ZIP" | awk '/uncompressed/ {for (i=2;i<=NF;i++) if ($i == "bytes" && $(i+1) ~ /^uncompressed/) { print $(i-1); exit }}')
+case "$BYTES" in ''|*[!0-9]*) die "Invalid release archive." ;; esac
+AVAILABLE_KIB=$(df -Pk "$DEST" | awk 'END {print $4}')
+awk -v need="$BYTES" -v free="$AVAILABLE_KIB" 'BEGIN { exit !(need > 0 && free * 1024 >= need) }' \
+    || die "There is not enough disk space to unpack SimpleMacAI."
+
+ditto -x -k "$ZIP" "$STAGE/unpacked"
+NEW="$STAGE/unpacked/SimpleMacAI.app"
+[ -d "$NEW" ] && [ ! -L "$NEW" ] || die "Release archive is missing SimpleMacAI.app."
+codesign --verify --deep --strict "$NEW" || die "Signature verification failed."
+for bundle in "$NEW" "$APP"; do
+    if [ -d "$bundle" ]; then
+        identifier=$(plutil -extract CFBundleIdentifier raw "$bundle/Contents/Info.plist")
+        [ "$identifier" = org.simplemacai.app ] || die "Unexpected application at $bundle."
+    fi
+done
+REQUIRED=$(plutil -extract LSMinimumSystemVersion raw "$NEW/Contents/Info.plist")
+INSTALLED=$(sw_vers -productVersion)
+awk -v have="$INSTALLED" -v need="$REQUIRED" 'BEGIN {
+    if (need !~ /^[0-9]+(\.[0-9]+){0,2}$/) exit 1
+    split(have, h, "."); split(need, n, ".")
+    for (i=1; i<=3; i++) {
+        if (h[i]+0 > n[i]+0) exit 0
+        if (h[i]+0 < n[i]+0) exit 1
+    }
+}' || die "The package requires macOS $REQUIRED."
+if [ "$MODE" = release ]; then
+    syspolicy_check distribution "$NEW" || die "macOS rejected the app for distribution."
+fi
+
+# Each rename is on the destination filesystem. Retain the old app until the
+# verified replacement is in place. The exit trap restores it on failure.
+if [ -d "$APP" ]; then mv "$APP" "$BACKUP"; fi
+mv "$NEW" "$APP"
+if [ -d "$BACKUP" ]; then rm -rf "$BACKUP"; fi
+echo "Installed $APP"
+if [ "$MODE" = release ]; then open "$APP"; fi

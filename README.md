@@ -37,11 +37,11 @@ Use a local-only inference endpoint and start only necessary processes. No separ
 
 A supported Apple Silicon Mac must be able to install and launch SimpleMacAI with one documented terminal command, using only standard macOS utilities and a normal user account. No administrator privileges, sudo, Homebrew, Xcode, Command Line Tools, Git, Rust, Python or other separately installed runtime or build tools may be required by end users.
 
-Distribute a prebuilt, signed and notarized native app with its required runtime dependencies bundled. Install entirely in user-owned locations (such as ~/Applications and ~/Library/Application Support), with automatic model setup. Verify downloaded release artifacts before installing. Do not disable Gatekeeper, modify system settings or require privileged services. Normal macOS user-consent prompts remain applicable.
+Use the prebuilt arm64 app with bundled runtime dependencies and automatic model setup. Install into user-owned locations and verify the expected archive SHA-256 and macOS distribution policy before replacing an existing app. See the install command, local test instructions and current release gates in [Installation](docs/RELEASE.md).
 
 ## Development
 
-See [TODO.md](TODO.md) for status. Developer notes: [upstream verification](docs/UPSTREAM.md), [ZeroStack](docs/ZEROSTACK.md), [Oxil](docs/OXIL.md), [packaging](docs/RELEASE.md). `scripts/` builds the pinned, patched upstreams and the app bundle; `install.sh` is the end-user installer once a release exists. No signed release has been published.
+See [TODO.md](TODO.md) for status. Developer notes: [upstream verification](docs/UPSTREAM.md), [ZeroStack](docs/ZEROSTACK.md), [Oxil](docs/OXIL.md), [packaging](docs/RELEASE.md). `scripts/` builds the pinned, patched upstreams and the app bundle; `install.sh` is the end-user installer once a release exists. No distribution archive is available.
 
 ## Privacy and licensing
 

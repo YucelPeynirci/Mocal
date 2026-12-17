@@ -182,6 +182,6 @@ struct AgentSettings {
         try config.write(to: dataDir.appendingPathComponent("config.toml"), atomically: true, encoding: .utf8)
         return try ACPClient(executable: executable, folder: folder,
                              environment: ["ZS_DATA_DIR": dataDir.path, "ZS_CONFIG_DIR": dataDir.path],
-                             arguments: ["--guarded"])
+                             arguments: ["--guarded", "--sandbox-required", "--sandbox-backend", "macos"])
     }
 }

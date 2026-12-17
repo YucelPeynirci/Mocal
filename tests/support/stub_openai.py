@@ -15,6 +15,7 @@ class H(BaseHTTPRequestHandler):
         else:
             if utext.startswith("read:"): nm,ar="read",{"path":utext[5:].strip()}
             elif utext.startswith("write:"): nm,ar="write",{"path":utext[6:].strip(),"content":"x"}
+            elif utext.startswith("bash:"): nm,ar="bash",{"command":utext[5:].strip()}
             elif utext.startswith("slow"): nm,ar="bash",{"command":"sleep 30; touch slow_done"}
             else: nm,ar="bash",{"command":"echo hi > out.txt && cat out.txt"}
             delta={"role":"assistant","tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":nm,"arguments":json.dumps(ar)}}]};fin="tool_calls"

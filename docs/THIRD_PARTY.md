@@ -3,9 +3,14 @@
 | Component | License | Source |
 | --- | --- | --- |
 | SimpleMacAI | GPL-3.0-only | this repository |
-| ZeroStack (patched, see `patches/zerostack`) | GPL-3.0-only | https://github.com/gi-dellav/zerostack at the commit pinned in `scripts/build-zerostack.sh` |
-| Oxil (patched, see `patches/oxil`) | Apache-2.0 | https://github.com/zach0028/oxil at the commit pinned in `scripts/build-oxil.sh` |
-| MLX (`libmlx`, `libjaccl`, `mlx.metallib`) | MIT | https://github.com/ml-explore/mlx |
-| Qwen4-35B-A3B and listed quantizations (downloaded at setup, not bundled) | Apache-2.0 per model cards | see `docs/UPSTREAM.md` |
+| ZeroStack with local patches | GPL-3.0-only | https://github.com/gi-dellav/zerostack at the commit pinned in `scripts/build-zerostack.sh` |
+| Oxil with local patches | Apache-2.0 | https://github.com/zach0028/oxil at the commit pinned in `scripts/build-oxil.sh` |
+| MLX 0.32.5 including the in-tree JACCL library and Metal kernels | MIT | https://github.com/ml-explore/mlx/tree/v0.32.5 |
+| metal-cpp 26 (MLX build input) | Apache-2.0 | https://developer.apple.com/metal/cpp/files/metal-cpp_26.zip |
+| Qwen4-35B-A3B-oQ3e-mtp (separate download) | Apache-2.0 per the model card | pinned model revision in `release/model-manifest.json` |
 
-Corresponding source for the GPL components is the pinned upstream commit plus the patches in this repository. Rust crate dependencies of the bundled binaries keep their own licenses; the full list is produced from `Cargo.lock` at release time (`cargo license`) and must be reviewed before publishing (open item in TODO.md).
+[The crate license inventory](dependency-licenses.tsv) records Cargo-declared license expressions and origins reachable through normal and build edges of the locked arm64 macOS Oxil server and ACP-only ZeroStack dependency graphs. It is a source/build inventory and can include platform, codegen and feature branches whose code does not reach a shipped executable. No reachable crate lacked a declared expression. The inventory includes `option-ext` under MPL-2.0 and certificate data under CDLA-Permissive-2.0; preserve their applicable terms and notices. Review the exact linked code and collect each required text and notice before binary distribution. MLX incorporates C/C++ build inputs; the Rust inventory does not cover these. Preserve the MLX MIT and metal-cpp Apache license texts and verify notices for native inputs such as fmt, nlohmann/json and gguflib. [Pinned MLX build configuration](https://github.com/ml-explore/mlx/blob/v0.32.5/CMakeLists.txt)
+
+For distribution, supply the GPL Corresponding Source for the app and patched ZeroStack, including the exact upstream sources, dependency source and scripts needed to build and install the corresponding binaries. Preserve copyright and license notices, and include applicable GPL installation information, Apache license/NOTICE and modification notices. The local test ZIP is not a complete source and notices distribution. [GPL-3.0 text](../LICENSE)
+
+The repository and named history were checked for model weights, private key/archive formats, local database and log artifacts, environment files and hardcoded personal paths. Keep benchmark logs, real conversations, downloaded model weights and credentials in user-owned paths outside the repo.
