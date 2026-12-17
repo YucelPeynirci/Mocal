@@ -1,6 +1,8 @@
 # SimpleMacAI
 
 - Mandatory release requirement: one-command installation on a supported Apple Silicon Mac as a non-admin user. Bundle runtime dependencies; require no sudo, Homebrew, developer tools, package managers or separately installed runtimes. Use user-owned paths and preserve macOS security controls.
+- Design for users with no local AI experience. Use only the fixed Qwen4-35B-A3B-oQ3e-mtp default model; ask for download consent on first launch, download independently of RAM/headroom, and automatically initialize after verification. Never silently switch quantization or require model/engine settings.
+- No project records, registration or management UI. Folder paths are the workspace identity; only recent paths and local per-path conversation history may persist.
 - Follow README.md and TODO.md. Keep the codebase small; prefer Swift/SwiftUI and Rust.
 - Reuse upstream ZeroStack via ACP and one shared inference engine. Do not duplicate agent loops, session storage, scheduling or working backend mechanisms.
 - Optimize for live usable memory and system pressure, not installed RAM tiers or raw free memory. Treat equivalent headroom equivalently; adapt to competing applications during inference.

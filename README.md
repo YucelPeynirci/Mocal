@@ -1,6 +1,6 @@
 # SimpleMacAI
 
-A minimal native AI agent for Apple Silicon Macs. Open a project folder, chat with Qwen4 and let it work on local files and run commands.
+A minimal native AI agent for Apple Silicon Macs, designed for anyone, including students with no local AI experience. Open a folder, chat and let the agent work on local files and run commands.
 
 **Status:** Early development; the design below is not a released application.
 
@@ -19,11 +19,17 @@ Keep useful model data resident when resources permit; progressively release rec
 | Interface | Swift / SwiftUI |
 | Agent | [ZeroStack](https://github.com/gi-dellav/zerostack), GPL-3.0-only |
 | UI-to-agent transport | ACP over stdio |
-| Model | Qwen4; verify checkpoint compatibility and license |
+| Model | [Qwen4-35B-A3B-oQ3e-mtp](https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ3e-mtp), the single fixed default checkpoint |
 | Inference | [Oxil](https://github.com/zach0028/oxil) is the first benchmark candidate; select one backend based on results |
 | Resource control | Existing inference-backend mechanisms, with minimal Rust changes only where needed |
 
-One native window, browser-style project tabs, folder selection, chat, tool activity, cancellation and session resume. Reuse ZeroStack's agent loop, tools, permissions, context handling and persistence. Give each project an independent context while sharing one inference engine and model instance.
+## User experience
+
+On first launch, if the fixed Qwen4 35B Q3 model is missing, show a plain-language download confirmation with the required disk space and download size. On consent, immediately start the resumable verified download regardless of installed RAM or current memory pressure, provided disk space and network are available. Show progress, cancel and retry. Do not make the user choose a model, quantization, provider, port, runtime or technical setting. Do not download before consent. If already downloaded and verified, do not ask or download again.
+
+After download, automatically initialize the bundled inference engine and make the app ready for chat without further setup. Adapt residency and offload to current usable memory, including on low-headroom Macs. Do not silently switch to another model or reject the download because of RAM. If the minimum working set cannot safely run, keep the downloaded model, clearly explain the temporary or hardware limitation and allow retry. Universal safe inference on all Apple Silicon hardware is a development target, not a verified claim.
+
+One native window with browser-style folder tabs. The user simply picks a folder and starts chatting. No project creation, registration, naming, registry or project management screen. A lightweight recent paths list and local conversation history associated with each canonical folder path are sufficient. Opening a recent path may restore or start a conversation; closing a tab must not delete its files or chats. Keep this state outside user project folders and the source repository. Reuse ZeroStack's tools, permissions, context and session storage; all tabs share one model and inference engine.
 
 Use a local-only inference endpoint and start only necessary processes. No separate gateway, resource-control daemon, supervisor, custom session database, mandatory cloud service or telemetry service. Prefer upstream dependencies without forks.
 
