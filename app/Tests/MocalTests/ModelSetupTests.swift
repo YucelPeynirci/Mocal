@@ -22,6 +22,17 @@ final class ReadinessTests: XCTestCase {
     func testNeverWhenWorkingSetCannotFitPhysicalMemory() {
         if case .never = Readiness.inference(model: model(), availableBytes: 12 * gib, physicalBytes: 16 * gib) {} else { XCTFail() }
     }
+    func testEightGiBAdmissionDependsOnLiveHeadroomAndKernelPressure() {
+        let checkpoint = model(6)
+        for physical in [8 * gib, 32 * gib] {
+            XCTAssertEqual(Readiness.inference(model: checkpoint, availableBytes: 7 * gib,
+                                               physicalBytes: physical), .ok)
+            XCTAssertEqual(Readiness.inference(model: checkpoint, availableBytes: 6 * gib,
+                                               physicalBytes: physical), .notNow(needed: 7 * gib, available: 6 * gib))
+            XCTAssertEqual(Readiness.inference(model: checkpoint, availableBytes: 7 * gib,
+                                               physicalBytes: physical, pressure: .critical), .criticalPressure)
+        }
+    }
     func testModelIsNeverSwitched() {
         // Every outcome refers to the same model; there is no alternative to fall back to.
         XCTAssertEqual(model().directoryName, "m-01234567")

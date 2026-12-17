@@ -35,15 +35,17 @@ enum Readiness {
 
     enum Inference: Equatable {
         case ok
+        case criticalPressure
         case notNow(needed: UInt64, available: UInt64)   // retry after freeing memory
         case never(needed: UInt64, physical: UInt64)     // working set cannot fit this Mac at all
     }
 
     /// The model is never changed; this only decides whether starting is safe now.
     static func inference(model: Manifest.Model, availableBytes: UInt64, physicalBytes: UInt64,
-                          reserveBytes: UInt64 = 1 << 30) -> Inference {
+                          reserveBytes: UInt64 = 1 << 30, pressure: Headroom.Pressure = .normal) -> Inference {
         let need = model.minWorkingSetBytes + reserveBytes
         if physicalBytes < need { return .never(needed: need, physical: physicalBytes) }
+        if pressure == .critical { return .criticalPressure }
         if availableBytes < need { return .notNow(needed: need, available: availableBytes) }
         return .ok
     }

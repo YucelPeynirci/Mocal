@@ -118,6 +118,7 @@ final class ProjectTab: ObservableObject, Identifiable {
     private var activity: NSObjectProtocol?
     @Published var permission: ACPClient.PermissionRequest?
     @Published var ready = false
+    @Published private(set) var needsReconnect = false
     @Published var draft = ""
     /// Chosen in the composer; takes effect with the next message of this tab only.
     @Published var reasoning: ReasoningLevel = .off
@@ -153,23 +154,41 @@ final class ProjectTab: ObservableObject, Identifiable {
 
     func start() async {
         guard client == nil else { return }
+        let connection: ACPClient
         do {
-            let client = try settings().launch(folder: folder, reasoning: reasoning)
-            appliedReasoning = reasoning
-            self.client = client
-            attach(client)
-            try await client.initialize()
+            connection = try settings().launch(folder: folder, reasoning: reasoning)
+        } catch {
+            needsReconnect = true
+            return
+        }
+        let previousItems = items
+        if needsReconnect { items = [] }
+        needsReconnect = false
+        appliedReasoning = reasoning
+        client = connection
+        attach(connection)
+        do {
+            try await connection.initialize()
             // Resume the newest stored conversation of this folder, else start fresh.
-            history = try await client.listSessions(cwd: folder.path)
-            if let last = history.first {
-                try await client.loadSession(id: last.id, cwd: folder.path)
-                sessionID = last.id
+            let sessions = try await connection.listSessions(cwd: folder.path)
+            let id: String
+            if let last = sessions.first {
+                try await connection.loadSession(id: last.id, cwd: folder.path)
+                id = last.id
             } else {
-                sessionID = try await client.newSession(cwd: folder.path)
+                id = try await connection.newSession(cwd: folder.path)
             }
+            guard client === connection else { return }
+            history = sessions
+            sessionID = id
             ready = true
         } catch {
-            items.append(.init(kind: .notice, text: "Agent unavailable: \(error)"))
+            guard client === connection else { return }
+            connection.terminate()
+            client = nil
+            sessionID = nil
+            items = previousItems
+            needsReconnect = true
         }
     }
 
@@ -196,6 +215,7 @@ final class ProjectTab: ObservableObject, Identifiable {
             var id = current
             do { try await fresh.loadSession(id: current, cwd: folder.path) }
             catch { id = try await fresh.newSession(cwd: folder.path) }   // nothing stored yet
+            guard client === old else { fresh.terminate(); return }
             old.onEvent = nil
             client = fresh
             sessionID = id
@@ -277,8 +297,11 @@ final class ProjectTab: ObservableObject, Identifiable {
 
     func close() {
         busy = false
+        ready = false
+        permission = nil
         client?.terminate()
         client = nil
+        sessionID = nil
     }
 
     private func handle(_ event: ACPClient.Event) {
@@ -304,7 +327,10 @@ final class ProjectTab: ObservableObject, Identifiable {
             if ready {
                 ready = false
                 busy = false
-                items.append(.init(kind: .notice, text: "Agent stopped. Reopen the tab to resume the saved session."))
+                permission = nil
+                client = nil
+                sessionID = nil
+                needsReconnect = true
             }
         }
     }

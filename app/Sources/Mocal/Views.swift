@@ -97,7 +97,11 @@ struct TabBar: View {
             .frame(height: 28)
             Button { store.openFolder() } label: { Image(systemName: "plus") }
                 .help("Open Folder (⌘O)").accessibilityLabel("Open Folder")
-            if let tab = store.tabs.first(where: { $0.id == store.selection }) { HistoryMenu(tab: tab) }
+            if let tab = store.tabs.first(where: { $0.id == store.selection }) {
+                Button { NSWorkspace.shared.open(tab.folder) } label: { Image(systemName: "folder") }
+                    .help("Open in Finder").accessibilityLabel("Open in Finder")
+                HistoryMenu(tab: tab)
+            }
         }.padding(.horizontal, 12).padding(.vertical, 8)
     }
 }
@@ -171,6 +175,15 @@ struct ChatView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 transcript
+            }
+            if tab.needsReconnect {
+                HStack {
+                    Label("This chat was disconnected.", systemImage: "exclamationmark.circle")
+                    Spacer()
+                    Button("Reconnect") { Task { await tab.start() } }
+                }
+                .padding(10)
+                .background(.background.secondary)
             }
             if let request = tab.permission { PermissionBar(tab: tab, request: request) }
             Composer(tab: tab, draft: $tab.draft, submit: submit)
@@ -389,14 +402,23 @@ struct PermissionBar: View {
     @ObservedObject var tab: ProjectTab
     let request: ACPClient.PermissionRequest
     var body: some View {
-        HStack {
-            Image(systemName: "lock.shield")
-            Text(request.title).lineLimit(2).textSelection(.enabled)
-            Spacer()
-            ForEach(request.options, id: \.id) { o in
-                Button(o.name) { tab.answer(o) }.tint(o.kind.hasPrefix("reject") ? .red : nil)
+        VStack(alignment: .leading, spacing: 6) {
+            Label("Permission required", systemImage: "lock.shield").font(.headline)
+            Text(request.title).textSelection(.enabled).accessibilityLabel(request.title)
+            ViewThatFits(in: .horizontal) {
+                HStack { options }
+                VStack(alignment: .leading) { options }
             }
-        }.padding(8).background(.yellow.opacity(0.2))
+        }
+        .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+        .background(.yellow.opacity(0.14))
+    }
+
+    private var options: some View {
+        ForEach(request.options, id: \.id) { option in
+            Button(option.name) { tab.answer(option) }
+                .tint(option.kind.hasPrefix("reject") ? .red : nil)
+        }
     }
 }
 

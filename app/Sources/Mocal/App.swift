@@ -229,13 +229,18 @@ final class Store: ObservableObject {
         default: break
         }
         // Inference safety is separate from download: the model stays fixed, we only explain.
-        switch Readiness.inference(model: m, availableBytes: Headroom.sample().availableBytes,
-                                   physicalBytes: ProcessInfo.processInfo.physicalMemory) {
+        let memory = Headroom.sample()
+        switch Readiness.inference(model: m, availableBytes: memory.availableBytes,
+                                   physicalBytes: ProcessInfo.processInfo.physicalMemory,
+                                   pressure: memory.pressure) {
+        case .criticalPressure:
+            setup = .unavailable("Your Mac is under heavy memory pressure. Close some apps, then try again. The model is already downloaded.")
+            return
         case .never(let need, let physical):
             setup = .unavailable("The model needs about \(need >> 30) GiB of memory in use and this Mac has \(physical >> 30) GiB. Its files are downloaded, but running it here is not supported.")
             return
         case .notNow(let need, let available):
-            setup = .unavailable("There is not enough free memory right now (about \(need >> 30) GiB needed, \(available >> 30) GiB available). Close some apps and try again.")
+            setup = .unavailable("Mocal needs about \(need >> 30) GiB of available memory. Your Mac can currently make about \(available >> 30) GiB available. Close some apps, then try again.")
             return
         case .ok: break
         }

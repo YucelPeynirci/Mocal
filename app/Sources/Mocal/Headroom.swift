@@ -6,7 +6,7 @@ import Darwin
 struct Headroom: Equatable {
     enum Pressure: Int { case normal = 1, warning = 2, critical = 4 }
     var pressure: Pressure
-    var availableBytes: UInt64   // free + inactive + purgeable + speculative
+    var availableBytes: UInt64   // free + inactive + purgeable
     var swapUsedBytes: UInt64
 
     static func sample() -> Headroom {
@@ -22,8 +22,9 @@ struct Headroom: Equatable {
             }
         }
         let page = UInt64(vm_kernel_page_size)
+        // Darwin's free_count already includes speculative pages.
         let pages = kr == KERN_SUCCESS
-            ? UInt64(stats.free_count) + UInt64(stats.inactive_count) + UInt64(stats.purgeable_count) + UInt64(stats.speculative_count)
+            ? UInt64(stats.free_count) + UInt64(stats.inactive_count) + UInt64(stats.purgeable_count)
             : 0
 
         var swap = xsw_usage()

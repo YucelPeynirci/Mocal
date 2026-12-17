@@ -29,6 +29,29 @@ final class EngineTests: XCTestCase {
 /// (port 18999). Skipped unless MOCAL_ZEROSTACK is set.
 @MainActor
 final class ProjectTabTests: XCTestCase {
+    func testReconnectAfterHandshakeFailurePreservesDraft() async throws {
+        guard let exe = ProcessInfo.processInfo.environment["MOCAL_ZEROSTACK"] else {
+            throw XCTSkip("MOCAL_ZEROSTACK not set")
+        }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let folder = root.appendingPathComponent("workspace")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        var settings = AgentSettings(executable: URL(fileURLWithPath: "/usr/bin/false"),
+                                     dataDir: root.appendingPathComponent("data"), endpoint: "http://127.0.0.1:18999/v1")
+        let tab = ProjectTab(folder: folder, settings: { settings })
+        defer { tab.close() }
+        tab.draft = "Keep this unsent message"
+        await tab.start()
+        XCTAssertFalse(tab.ready)
+        XCTAssertTrue(tab.needsReconnect)
+        settings.executable = URL(fileURLWithPath: exe)
+        await tab.start()
+        XCTAssertTrue(tab.ready)
+        XCTAssertFalse(tab.needsReconnect)
+        XCTAssertEqual(tab.draft, "Keep this unsent message")
+    }
+
     func testPromptToolPermissionAndResume() async throws {
         guard let exe = ProcessInfo.processInfo.environment["MOCAL_ZEROSTACK"] else {
             throw XCTSkip("MOCAL_ZEROSTACK not set")
