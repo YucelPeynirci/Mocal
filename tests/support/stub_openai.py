@@ -1,0 +1,29 @@
+import json,sys
+from http.server import BaseHTTPRequestHandler,HTTPServer
+class H(BaseHTTPRequestHandler):
+    def log_message(self,*a): pass
+    def do_GET(self):
+        b=json.dumps({"data":[{"id":"stub"}]}).encode();self.send_response(200);self.send_header("content-type","application/json");self.end_headers();self.wfile.write(b)
+    def do_POST(self):
+        n=int(self.headers.get("content-length",0));req=json.loads(self.rfile.read(n))
+        msgs=req["messages"];last=msgs[-1]
+        sys.stderr.write("REQ roles=%s stream=%s\n"%([m["role"] for m in msgs],req.get("stream")));sys.stderr.flush()
+        utext=[m for m in msgs if m["role"]=="user"][-1]["content"]
+        if isinstance(utext,list): utext=" ".join(p.get("text","") for p in utext)
+        if last["role"]=="tool":
+            delta={"role":"assistant","content":"done: "+str(last["content"])[:40]};fin="stop"
+        else:
+            if utext.startswith("read:"): nm,ar="read",{"path":utext[5:].strip()}
+            elif utext.startswith("write:"): nm,ar="write",{"path":utext[6:].strip(),"content":"x"}
+            elif utext.startswith("slow"): nm,ar="bash",{"command":"sleep 30; touch slow_done"}
+            else: nm,ar="bash",{"command":"echo hi > out.txt && cat out.txt"}
+            delta={"role":"assistant","tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":nm,"arguments":json.dumps(ar)}}]};fin="tool_calls"
+        if req.get("stream"):
+            self.send_response(200);self.send_header("content-type","text/event-stream");self.end_headers()
+            for d,f in ((delta,None),({},fin)):
+                self.wfile.write(("data: "+json.dumps({"id":"x","object":"chat.completion.chunk","model":"stub","choices":[{"index":0,"delta":d,"finish_reason":f}]})+"\n\n").encode())
+            self.wfile.write(b"data: [DONE]\n\n")
+        else:
+            b=json.dumps({"id":"x","object":"chat.completion","model":"stub","choices":[{"index":0,"message":delta,"finish_reason":fin}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}).encode()
+            self.send_response(200);self.send_header("content-type","application/json");self.end_headers();self.wfile.write(b)
+HTTPServer(("127.0.0.1",18999),H).serve_forever()

@@ -1,0 +1,134 @@
+import SwiftUI
+
+struct ContentView: View {
+    @EnvironmentObject var store: Store
+    var body: some View {
+        VStack(spacing: 0) {
+            TabBar()
+            Divider()
+            if let tab = store.tabs.first(where: { $0.id == store.selection }) {
+                ChatView(tab: tab).id(tab.id)
+            } else {
+                VStack(spacing: 12) {
+                    Text("Open a project folder to start").foregroundStyle(.secondary)
+                    Button("Open Project…") { store.openFolder() }
+                }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            Divider()
+            StatusBar()
+        }
+    }
+}
+
+struct TabBar: View {
+    @EnvironmentObject var store: Store
+    var body: some View {
+        HStack(spacing: 4) {
+            ForEach(store.tabs) { tab in
+                HStack(spacing: 6) {
+                    Text(tab.name).lineLimit(1)
+                    if tab.busy { ProgressView().controlSize(.mini) }
+                    Button { store.close(tab) } label: { Image(systemName: "xmark").font(.caption2) }
+                        .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 10).padding(.vertical, 5)
+                .background(store.selection == tab.id ? Color.accentColor.opacity(0.25) : Color.clear, in: RoundedRectangle(cornerRadius: 6))
+                .onTapGesture { store.selection = tab.id }
+            }
+            Button { store.openFolder() } label: { Image(systemName: "plus") }.buttonStyle(.plain).padding(.horizontal, 6)
+            Spacer()
+        }.padding(6)
+    }
+}
+
+struct ChatView: View {
+    @ObservedObject var tab: ProjectTab
+    @State private var draft = ""
+    var body: some View {
+        VStack(spacing: 0) {
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 8) {
+                        ForEach(tab.items) { ItemView(item: $0).id($0.id) }
+                    }.padding()
+                }
+                .onChange(of: tab.items.last?.text) { _, _ in
+                    if let last = tab.items.last { proxy.scrollTo(last.id, anchor: .bottom) }
+                }
+            }
+            if let request = tab.permission { PermissionBar(tab: tab, request: request) }
+            HStack {
+                TextField("Message", text: $draft, axis: .vertical)
+                    .textFieldStyle(.roundedBorder).lineLimit(1...5)
+                    .onSubmit(submit).disabled(!tab.ready)
+                if tab.busy { Button("Stop") { tab.stop() }.keyboardShortcut(".") }
+                else { Button("Send", action: submit).disabled(!tab.ready || draft.isEmpty) }
+            }.padding(8)
+        }
+        .task { await tab.start() }
+    }
+    private func submit() { tab.send(draft); draft = "" }
+}
+
+struct ItemView: View {
+    let item: ChatItem
+    var body: some View {
+        switch item.kind {
+        case .user:
+            Text(item.text).textSelection(.enabled).padding(8)
+                .background(Color.accentColor.opacity(0.15), in: RoundedRectangle(cornerRadius: 8))
+                .frame(maxWidth: .infinity, alignment: .trailing)
+        case .assistant:
+            Text(item.text).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+        case .thought:
+            Text(item.text).font(.callout).italic().foregroundStyle(.secondary).lineLimit(3)
+        case .tool(let a):
+            DisclosureGroup {
+                Text(a.output.isEmpty ? "—" : a.output).font(.system(.caption, design: .monospaced))
+                    .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+            } label: {
+                Label("\(a.title) · \(a.status)", systemImage: a.status == "completed" ? "checkmark.circle" : a.status == "failed" ? "xmark.octagon" : "gearshape")
+                    .font(.callout)
+            }
+        case .notice:
+            Text(item.text).font(.callout).foregroundStyle(.orange)
+        }
+    }
+}
+
+struct PermissionBar: View {
+    @ObservedObject var tab: ProjectTab
+    let request: ACPClient.PermissionRequest
+    var body: some View {
+        HStack {
+            Image(systemName: "lock.shield")
+            Text(request.title).lineLimit(2).textSelection(.enabled)
+            Spacer()
+            ForEach(request.options, id: \.id) { o in
+                Button(o.name) { tab.answer(o) }.tint(o.kind.hasPrefix("reject") ? .red : nil)
+            }
+        }.padding(8).background(.yellow.opacity(0.2))
+    }
+}
+
+/// Minimal local performance indicators; sampled only while the window exists.
+struct StatusBar: View {
+    @State private var headroom = Headroom.sample()
+    var body: some View {
+        HStack(spacing: 12) {
+            Label(label, systemImage: "memorychip").foregroundStyle(color)
+            Text("headroom \(gib(headroom.availableBytes)) GiB")
+            Text("swap \(gib(headroom.swapUsedBytes)) GiB")
+            Spacer()
+        }.font(.caption).padding(.horizontal, 8).padding(.vertical, 4)
+        .task {
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(5))
+                headroom = Headroom.sample()
+            }
+        }
+    }
+    private var label: String { headroom.pressure == .normal ? "normal" : headroom.pressure == .warning ? "warning" : "critical" }
+    private var color: Color { headroom.pressure == .normal ? .green : headroom.pressure == .warning ? .orange : .red }
+    private func gib(_ b: UInt64) -> String { String(format: "%.1f", Double(b) / 1_073_741_824) }
+}

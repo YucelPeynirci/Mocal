@@ -1,0 +1,181 @@
+import Foundation
+
+/// Minimal ACP (JSON-RPC, newline-delimited) client for one ZeroStack process.
+/// One process serves one project folder: ZeroStack runs tools in its launch
+/// directory, so isolation between projects is process-level.
+final class ACPClient: @unchecked Sendable {
+    enum Event {
+        case message(String)
+        case thought(String)
+        case toolStarted(id: String, title: String)
+        case toolUpdated(id: String, status: String, output: String)
+        case permission(PermissionRequest)
+        case exited
+    }
+
+    struct PermissionRequest {
+        struct Option { let id: String; let name: String; let kind: String }
+        let rpcID: Any
+        let title: String
+        let options: [Option]
+    }
+
+    struct RPCError: Error, CustomStringConvertible {
+        let description: String
+    }
+
+    private let process = Process()
+    private let stdin = Pipe()
+    private let stdout = Pipe()
+    private let queue = DispatchQueue(label: "acp")
+    private var buffer = Data()
+    private var nextID = 1
+    private var pending: [Int: CheckedContinuation<[String: Any], Error>] = [:]
+    var onEvent: (@Sendable (Event) -> Void)?
+
+    init(executable: URL, folder: URL, environment: [String: String], arguments: [String]) throws {
+        process.executableURL = executable
+        process.arguments = ["--acp"] + arguments
+        process.currentDirectoryURL = folder
+        var env = ProcessInfo.processInfo.environment
+        env.merge(environment) { _, new in new }
+        process.environment = env
+        process.standardInput = stdin
+        process.standardOutput = stdout
+        process.standardError = FileHandle.nullDevice
+        stdout.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let data = handle.availableData
+            guard let self else { return }
+            self.queue.async { self.consume(data) }
+        }
+        process.terminationHandler = { [weak self] _ in
+            guard let self else { return }
+            self.queue.async {
+                let waiting = self.pending
+                self.pending = [:]
+                for (_, c) in waiting { c.resume(throwing: RPCError(description: "agent exited")) }
+                self.onEvent?(.exited)
+            }
+        }
+        try process.run()
+    }
+
+    var isRunning: Bool { process.isRunning }
+
+    func terminate() {
+        stdout.fileHandleForReading.readabilityHandler = nil
+        if process.isRunning { process.terminate() }
+    }
+
+    // MARK: Requests
+
+    func initialize() async throws {
+        _ = try await request("initialize", ["protocolVersion": 1, "clientCapabilities": [String: Any]()])
+    }
+
+    func newSession(cwd: String) async throws -> String {
+        let r = try await request("session/new", ["cwd": cwd, "mcpServers": [Any]()])
+        guard let id = r["sessionId"] as? String else { throw RPCError(description: "no session id") }
+        return id
+    }
+
+    func loadSession(id: String, cwd: String) async throws {
+        _ = try await request("session/load", ["sessionId": id, "cwd": cwd, "mcpServers": [Any]()])
+    }
+
+    func listSessions(cwd: String) async throws -> [String] {
+        let r = try await request("session/list", ["cwd": cwd])
+        return (r["sessions"] as? [[String: Any]])?.compactMap { $0["sessionId"] as? String } ?? []
+    }
+
+    /// Returns the stop reason (`end_turn`, `cancelled`, ...).
+    func prompt(sessionID: String, text: String) async throws -> String {
+        let r = try await request("session/prompt", [
+            "sessionId": sessionID,
+            "prompt": [["type": "text", "text": text]],
+        ])
+        return r["stopReason"] as? String ?? "unknown"
+    }
+
+    func cancel(sessionID: String) {
+        send(["jsonrpc": "2.0", "method": "session/cancel", "params": ["sessionId": sessionID]])
+    }
+
+    func answer(_ request: PermissionRequest, optionID: String?) {
+        let outcome: [String: Any] = optionID.map { ["outcome": "selected", "optionId": $0] } ?? ["outcome": "cancelled"]
+        send(["jsonrpc": "2.0", "id": request.rpcID, "result": ["outcome": outcome]])
+    }
+
+    // MARK: Transport
+
+    private func request(_ method: String, _ params: [String: Any]) async throws -> [String: Any] {
+        try await withCheckedThrowingContinuation { cont in
+            queue.async {
+                guard self.process.isRunning else {
+                    cont.resume(throwing: RPCError(description: "agent not running"))
+                    return
+                }
+                let id = self.nextID
+                self.nextID += 1
+                self.pending[id] = cont
+                self.send(["jsonrpc": "2.0", "id": id, "method": method, "params": params])
+            }
+        }
+    }
+
+    private func send(_ object: [String: Any]) {
+        guard var data = try? JSONSerialization.data(withJSONObject: object) else { return }
+        data.append(0x0A)
+        try? stdin.fileHandleForWriting.write(contentsOf: data)
+    }
+
+    private func consume(_ data: Data) {
+        buffer.append(data)
+        while let nl = buffer.firstIndex(of: 0x0A) {
+            let line = buffer[buffer.startIndex..<nl]
+            buffer.removeSubrange(buffer.startIndex...nl)
+            if let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any] { handle(obj) }
+        }
+    }
+
+    private func handle(_ obj: [String: Any]) {
+        if let method = obj["method"] as? String {
+            handleNotification(method, obj)
+            return
+        }
+        guard let id = obj["id"] as? Int, let cont = pending.removeValue(forKey: id) else { return }
+        if let err = obj["error"] as? [String: Any] {
+            cont.resume(throwing: RPCError(description: err["message"] as? String ?? "error"))
+        } else {
+            cont.resume(returning: obj["result"] as? [String: Any] ?? [:])
+        }
+    }
+
+    private func handleNotification(_ method: String, _ obj: [String: Any]) {
+        let params = obj["params"] as? [String: Any] ?? [:]
+        if method == "session/request_permission", let rpcID = obj["id"] {
+            let call = params["toolCall"] as? [String: Any] ?? [:]
+            let options = (params["options"] as? [[String: Any]] ?? []).map {
+                PermissionRequest.Option(id: $0["optionId"] as? String ?? "", name: $0["name"] as? String ?? "", kind: $0["kind"] as? String ?? "")
+            }
+            onEvent?(.permission(.init(rpcID: rpcID, title: call["title"] as? String ?? "tool", options: options)))
+            return
+        }
+        guard method == "session/update", let update = params["update"] as? [String: Any],
+              let kind = update["sessionUpdate"] as? String else { return }
+        switch kind {
+        case "agent_message_chunk":
+            if let t = (update["content"] as? [String: Any])?["text"] as? String { onEvent?(.message(t)) }
+        case "agent_thought_chunk":
+            if let t = (update["content"] as? [String: Any])?["text"] as? String { onEvent?(.thought(t)) }
+        case "tool_call":
+            onEvent?(.toolStarted(id: update["toolCallId"] as? String ?? "", title: update["title"] as? String ?? "tool"))
+        case "tool_call_update":
+            let text = (update["content"] as? [[String: Any]])?.compactMap {
+                (($0["content"] as? [String: Any])?["text"]) as? String
+            }.joined(separator: "\n") ?? ""
+            onEvent?(.toolUpdated(id: update["toolCallId"] as? String ?? "", status: update["status"] as? String ?? "", output: text))
+        default: break
+        }
+    }
+}
