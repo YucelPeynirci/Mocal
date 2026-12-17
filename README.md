@@ -1,4 +1,4 @@
-# SimpleMacAI
+# Mocal
 
 A minimal native AI agent for Apple Silicon Macs, designed for anyone, including students with no local AI experience. Open a folder, chat and let the agent work on local files and run commands.
 
@@ -35,7 +35,7 @@ Use a local-only inference endpoint and start only necessary processes. No separ
 
 ## Installation requirement
 
-A supported Apple Silicon Mac must be able to install and launch SimpleMacAI with one documented terminal command, using only standard macOS utilities and a normal user account. No administrator privileges, sudo, Homebrew, Xcode, Command Line Tools, Git, Rust, Python or other separately installed runtime or build tools may be required by end users.
+A supported Apple Silicon Mac must be able to install and launch Mocal with one documented terminal command, using only standard macOS utilities and a normal user account. No administrator privileges, sudo, Homebrew, Xcode, Command Line Tools, Git, Rust, Python or other separately installed runtime or build tools may be required by end users.
 
 Use the prebuilt arm64 app with bundled runtime dependencies and automatic model setup. Install into user-owned locations and verify the expected archive SHA-256 and macOS distribution policy before replacing an existing app. See the install command, local test instructions and current release gates in [Installation](docs/RELEASE.md).
 
@@ -45,6 +45,6 @@ See [TODO.md](TODO.md) for status. Developer notes: [upstream verification](docs
 
 ## Privacy and licensing
 
-SimpleMacAI is licensed under [GPL-3.0-only](LICENSE). Third-party code and model weights retain their own licenses. Preserve required notices and provide corresponding source for covered components when distributing binaries.
+Mocal is licensed under [GPL-3.0-only](LICENSE). Third-party code and model weights retain their own licenses. Preserve required notices and provide corresponding source for covered components when distributing binaries.
 
 Never commit personal paths, credentials, machine-specific configuration, conversations, model weights or generated artifacts.

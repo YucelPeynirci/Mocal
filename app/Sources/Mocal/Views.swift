@@ -184,7 +184,7 @@ struct SetupView: View {
             case .needsConsent(let total, let remaining, let free):
                 let short = Readiness.diskShortfall(remaining: remaining, free: free)
                 Text("Download the AI model").font(.title2)
-                Text("SimpleMacAI runs entirely on your Mac. It needs a one-time download of \(size(total)) (\(size(remaining)) still to go). Free disk space: \(size(free)).")
+                Text("Mocal runs entirely on your Mac. It needs a one-time download of \(size(total)) (\(size(remaining)) still to go). Free disk space: \(size(free)).")
                     .multilineTextAlignment(.center).frame(maxWidth: 420)
                 if short > 0 {
                     Text("Free up at least \(size(short)) of disk space, then try again.").foregroundStyle(.orange)

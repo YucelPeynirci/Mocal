@@ -171,13 +171,13 @@ struct AgentSettings {
     static func resolve() -> AgentSettings {
         let env = ProcessInfo.processInfo.environment
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("SimpleMacAI", isDirectory: true)
+            .appendingPathComponent("Mocal", isDirectory: true)
         let bundled = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/zerostack")
-        let exe = env["SIMPLEMACAI_ZEROSTACK"].map { URL(fileURLWithPath: $0) } ?? bundled
+        let exe = env["MOCAL_ZEROSTACK"].map { URL(fileURLWithPath: $0) } ?? bundled
         return AgentSettings(
             executable: exe,
             dataDir: support.appendingPathComponent("zerostack", isDirectory: true),
-            endpoint: env["SIMPLEMACAI_ENDPOINT"] ?? "http://127.0.0.1:18080/v1")
+            endpoint: env["MOCAL_ENDPOINT"] ?? "http://127.0.0.1:18080/v1")
     }
 
     /// Writes a minimal config (local endpoint, nothing else) and starts the

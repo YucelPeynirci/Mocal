@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build the pinned, minimal Oxil server with SimpleMacAI patches.
+# Build the pinned, minimal Oxil server with Mocal patches.
 # Developer-only; end users receive the prebuilt binary.
 # Usage: scripts/build-oxil.sh <empty-work-dir>
 set -eu

@@ -2,10 +2,10 @@ import SwiftUI
 import AppKit
 
 @main
-struct SimpleMacAIApp: App {
+struct MocalApp: App {
     @StateObject private var store = Store()
     var body: some Scene {
-        WindowGroup("SimpleMacAI") {
+        WindowGroup("Mocal") {
             ContentView().environmentObject(store).frame(minWidth: 640, minHeight: 440)
         }
         .commands {
@@ -35,6 +35,7 @@ final class Store: ObservableObject {
     private var downloadTask: Task<Void, Never>?
 
     init() {
+        LegacyMigration.run()
         recents = UserDefaults.standard.stringArray(forKey: recentsKey) ?? []
         for path in UserDefaults.standard.stringArray(forKey: tabsKey) ?? [] {
             if let url = Self.canonicalFolder(path) { add(url, save: false) }
@@ -63,13 +64,13 @@ final class Store: ObservableObject {
     private var models: URL { Self.support.appendingPathComponent("models", isDirectory: true) }
     static var support: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("SimpleMacAI", isDirectory: true)
+            .appendingPathComponent("Mocal", isDirectory: true)
     }
 
     /// Launch path: nothing to do if the verified model is there, otherwise ask once.
-    /// SIMPLEMACAI_ENDPOINT (developer use) bypasses model and engine.
+    /// MOCAL_ENDPOINT (developer use) bypasses model and engine.
     func prepare() async {
-        if ProcessInfo.processInfo.environment["SIMPLEMACAI_ENDPOINT"] != nil { setup = .external; return }
+        if ProcessInfo.processInfo.environment["MOCAL_ENDPOINT"] != nil { setup = .external; return }
         do {
             let m = try Manifest.bundled()
             manifest = m
@@ -80,7 +81,7 @@ final class Store: ObservableObject {
                                       remaining: ModelDownloader.remainingBytes(of: m.model, in: models),
                                       freeDisk: ModelDownloader.free(at: dir.deletingLastPathComponent().existsOrParent))
             }
-        } catch { setup = .unavailable("SimpleMacAI is incomplete. Please reinstall it.") }
+        } catch { setup = .unavailable("Mocal is incomplete. Please reinstall it.") }
     }
 
     /// Called only from the consent button. Starts at once on any Mac: neither RAM

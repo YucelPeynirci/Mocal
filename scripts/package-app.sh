@@ -1,5 +1,5 @@
 #!/bin/sh
-# Assemble SimpleMacAI.app from already-built components (developer/release machine only).
+# Assemble Mocal.app from already-built components (developer/release machine only).
 # Usage: scripts/package-app.sh <out-dir> <zerostack-bin> <oxil-server-bin> <mlx-lib-dir>
 # SIGN_IDENTITY: codesigning identity (default "-" = ad-hoc). Release builds need a
 # Developer ID identity plus notarization (see docs/RELEASE.md); this script does not notarize.
@@ -9,10 +9,10 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 ID=${SIGN_IDENTITY:--}
 # Hardened runtime (library validation) needs one Team ID across all binaries, i.e. a real identity.
 [ "$ID" = "-" ] && OPTS="" || OPTS="--options runtime"
-APP="$OUT/SimpleMacAI.app"
+APP="$OUT/Mocal.app"
 rm -rf "$APP"; mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Helpers" "$APP/Contents/Resources/mlx" "$APP/Contents/Resources/licenses"
 (cd "$ROOT/app" && swift build -c release)
-cp "$ROOT/app/.build/release/SimpleMacAI" "$APP/Contents/MacOS/"
+cp "$ROOT/app/.build/release/Mocal" "$APP/Contents/MacOS/"
 cp "$ZS" "$APP/Contents/Helpers/zerostack"
 cp "$OX" "$APP/Contents/Helpers/oxil-server"
 cp "$MLX/libmlx.dylib" "$MLX/libjaccl.dylib" "$MLX/mlx.metallib" "$APP/Contents/Resources/mlx/"
@@ -43,7 +43,7 @@ else
   MINIMUM=$(python3 "$ROOT/scripts/audit-app.py" "$APP")
 fi
 cp "$ROOT/release/model-manifest.json" "$APP/Contents/Resources/manifest.json"
-cp "$ROOT/LICENSE" "$APP/Contents/Resources/licenses/SimpleMacAI-GPL-3.0.txt"
+cp "$ROOT/LICENSE" "$APP/Contents/Resources/licenses/Mocal-GPL-3.0.txt"
 cp "$ROOT/docs/THIRD_PARTY.md" "$APP/Contents/Resources/licenses/THIRD_PARTY.md"
 cp "$ROOT/docs/dependency-licenses.tsv" "$APP/Contents/Resources/licenses/"
 cp "$MLX/../LICENSE" "$APP/Contents/Resources/licenses/MLX-MIT.txt"
@@ -52,9 +52,9 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-<key>CFBundleIdentifier</key><string>org.simplemacai.app</string>
-<key>CFBundleName</key><string>SimpleMacAI</string>
-<key>CFBundleExecutable</key><string>SimpleMacAI</string>
+<key>CFBundleIdentifier</key><string>org.mocal.app</string>
+<key>CFBundleName</key><string>Mocal</string>
+<key>CFBundleExecutable</key><string>Mocal</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>0.0.1</string>
 <key>CFBundleVersion</key><string>1</string>
@@ -65,5 +65,5 @@ PLIST
 for f in "$APP"/Contents/Resources/mlx/*.dylib "$APP"/Contents/Helpers/*; do codesign --force $OPTS --sign "$ID" "$f"; done
 codesign --force $OPTS --sign "$ID" "$APP"
 codesign --verify --deep --strict "$APP"
-(cd "$OUT" && ditto -c -k --keepParent SimpleMacAI.app SimpleMacAI.zip && shasum -a 256 SimpleMacAI.zip > SimpleMacAI.zip.sha256)
-echo "$OUT/SimpleMacAI.zip"
+(cd "$OUT" && ditto -c -k --keepParent Mocal.app Mocal.zip && shasum -a 256 Mocal.zip > Mocal.zip.sha256)
+echo "$OUT/Mocal.zip"

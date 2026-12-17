@@ -7,7 +7,7 @@ Pinned to upstream commit `d6bae22e97f6d95f36d2f5263bc04c8be0a187f0` (v1.8.7, GP
 1. **Project scope for allowed paths.** Upstream only applied the "outside the project" check in Standard mode when no rule matched. Guarded and read-only modes, and an explicit `read: allow` rule, allowed reads of `/etc/hosts` or of a symlink pointing out of the project with no prompt. Path tools now fall back to `external_directory` rules, then Ask, for any path (symlinks resolved) outside the working directory. Yolo is unchanged. Two unit tests added; the 1042-test upstream suite passes.
 2. **ACP session persistence.** ACP sessions were memory-only. After each completed turn the plain-text transcript is saved to the standard sessions directory, so `session/list` and `session/load` work after a restart. Tool calls are not stored, so resume never replays side effects.
 
-3. **macOS shell isolation.** SimpleMacAI requires the native macOS shell backend. The project path is passed literally to a deny-by-default profile. The terminal receives a clean environment and a stock PATH. Commands and subprocesses can read and write the project, read specific macOS runtime paths and use standard shell tools. Network access and workspace symlink escapes stay blocked even when a command is approved.
+3. **macOS shell isolation.** Mocal requires the native macOS shell backend. The project path is passed literally to a deny-by-default profile. The terminal receives a clean environment and a stock PATH. Commands and subprocesses can read and write the project, read specific macOS runtime paths and use standard shell tools. Network access and workspace symlink escapes stay blocked even when a command is approved.
 
 ## Verified (ACP over stdio, scripted OpenAI-compatible stub, isolated HOME)
 
@@ -23,7 +23,7 @@ Pinned to upstream commit `d6bae22e97f6d95f36d2f5263bc04c8be0a187f0` (v1.8.7, GP
 ## Known limits
 
 - Tool permission prompts still apply, including deletion within the selected folder. Direct file tools can take a separately approved external path under the existing Guarded rules. Shell commands cannot use that approval to expand their scope. The shell runs stock macOS tools and project executables, so third-party toolchains installed elsewhere are outside its allowed paths. Apple deprecates `sandbox-exec`; availability and compatibility must be verified on each supported macOS release. Missing or rejected profiles fail closed.
-- Tools run in the agent process's launch directory, not the `cwd` given to `session/new` (verified: a session created for project B wrote into project A's folder). SimpleMacAI therefore starts one agent process per project tab, launched inside that project folder; the tabs share only the inference endpoint.
+- Tools run in the agent process's launch directory, not the `cwd` given to `session/new` (verified: a session created for project B wrote into project A's folder). Mocal therefore starts one agent process per project tab, launched inside that project folder; the tabs share only the inference endpoint.
 
 ## Verified with the real Qwen4 engine (isolated Oxil, 64 expert slots, checkpoint read in place)
 

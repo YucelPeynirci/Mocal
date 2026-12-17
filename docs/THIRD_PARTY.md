@@ -2,7 +2,7 @@
 
 | Component | License | Source |
 | --- | --- | --- |
-| SimpleMacAI | GPL-3.0-only | this repository |
+| Mocal | GPL-3.0-only | this repository |
 | ZeroStack with local patches | GPL-3.0-only | https://github.com/gi-dellav/zerostack at the commit pinned in `scripts/build-zerostack.sh` |
 | Oxil with local patches | Apache-2.0 | https://github.com/zach0028/oxil at the commit pinned in `scripts/build-oxil.sh` |
 | MLX 0.32.5 including the in-tree JACCL library and Metal kernels | MIT | https://github.com/ml-explore/mlx/tree/v0.32.5 |

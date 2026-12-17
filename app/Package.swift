@@ -2,10 +2,10 @@
 import PackageDescription
 
 let package = Package(
-    name: "SimpleMacAI",
+    name: "Mocal",
     platforms: [.macOS(.v14)],
     targets: [
-        .executableTarget(name: "SimpleMacAI", path: "Sources/SimpleMacAI"),
-        .testTarget(name: "SimpleMacAITests", dependencies: ["SimpleMacAI"], path: "Tests/SimpleMacAITests"),
+        .executableTarget(name: "Mocal", path: "Sources/Mocal"),
+        .testTarget(name: "MocalTests", dependencies: ["Mocal"], path: "Tests/MocalTests"),
     ]
 )

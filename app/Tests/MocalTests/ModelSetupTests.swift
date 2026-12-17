@@ -1,6 +1,6 @@
 import XCTest
 import CryptoKit
-@testable import SimpleMacAI
+@testable import Mocal
 
 final class ReadinessTests: XCTestCase {
     private let gib: UInt64 = 1 << 30
@@ -39,10 +39,10 @@ final class ReadinessTests: XCTestCase {
 }
 
 /// Needs tests/support/range_server.py on 127.0.0.1:18998 serving a directory with
-/// `blob.bin`; skipped unless SIMPLEMACAI_RANGE_DIR is set (the directory itself).
+/// `blob.bin`; skipped unless MOCAL_RANGE_DIR is set (the directory itself).
 final class DownloaderTests: XCTestCase {
     func testResumeVerifyAndRejectCorruption() async throws {
-        guard let dirPath = ProcessInfo.processInfo.environment["SIMPLEMACAI_RANGE_DIR"] else { throw XCTSkip("no range server") }
+        guard let dirPath = ProcessInfo.processInfo.environment["MOCAL_RANGE_DIR"] else { throw XCTSkip("no range server") }
         let blob = try Data(contentsOf: URL(fileURLWithPath: dirPath).appendingPathComponent("blob.bin"))
         let good = SHA256.hash(data: blob).map { String(format: "%02x", $0) }.joined()
         func model(_ sha: String) -> Manifest.Model {
@@ -103,5 +103,40 @@ final class DownloaderTests: XCTestCase {
         XCTAssertEqual(DownloadRetry.delay(attempt: 1), .seconds(2))
         XCTAssertEqual(DownloadRetry.delay(attempt: 3), .seconds(8))
         XCTAssertEqual(DownloadRetry.delay(attempt: 50), .seconds(60))
+    }
+
+    func testLegacyDataIsRenamedOnceAndNeverOverwritten() throws {
+        let fm = FileManager.default
+        let base = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: base) }
+        let old = base.appendingPathComponent(LegacyMigration.oldDirectory)
+        try fm.createDirectory(at: old.appendingPathComponent("models"), withIntermediateDirectories: true)
+        try Data("w".utf8).write(to: old.appendingPathComponent("models/weights"))
+        XCTAssertTrue(LegacyMigration.moveSupport(base: base))
+        XCTAssertTrue(fm.fileExists(atPath: base.appendingPathComponent("Mocal/models/weights").path))
+        XCTAssertFalse(fm.fileExists(atPath: old.path))
+        XCTAssertFalse(LegacyMigration.moveSupport(base: base))
+        // An existing new directory is never replaced.
+        try fm.createDirectory(at: old, withIntermediateDirectories: true)
+        XCTAssertFalse(LegacyMigration.moveSupport(base: base))
+        XCTAssertTrue(fm.fileExists(atPath: old.path))
+    }
+
+    func testLegacySymlinkIsRefused() throws {
+        let fm = FileManager.default
+        let base = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: base) }
+        let target = base.appendingPathComponent("elsewhere")
+        try fm.createDirectory(at: target, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(at: base.appendingPathComponent(LegacyMigration.oldDirectory), withDestinationURL: target)
+        XCTAssertFalse(LegacyMigration.moveSupport(base: base))
+    }
+
+    func testLegacyDefaultsCopyOnlyIntoEmptyKeys() {
+        let d = UserDefaults(suiteName: "mocal.test.\(UUID().uuidString)")!
+        d.set(["/keep"], forKey: "recentFolders")
+        LegacyMigration.copyDefaults(from: ["recentFolders": ["/old"], "openFolders": ["/a"]], to: d)
+        XCTAssertEqual(d.stringArray(forKey: "recentFolders"), ["/keep"])
+        XCTAssertEqual(d.stringArray(forKey: "openFolders"), ["/a"])
     }
 }

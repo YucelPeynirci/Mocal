@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build the pinned, minimal ZeroStack (ACP only) with SimpleMacAI patches.
+# Build the pinned, minimal ZeroStack (ACP only) with Mocal patches.
 # Developer-only; end users receive the prebuilt binary.
 # Usage: scripts/build-zerostack.sh <empty-work-dir>
 set -eu

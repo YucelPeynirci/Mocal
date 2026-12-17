@@ -1,4 +1,4 @@
-# SimpleMacAI
+# Mocal
 
 - Mandatory release requirement: one-command installation on a supported Apple Silicon Mac as a non-admin user. Bundle runtime dependencies; require no sudo, Homebrew, developer tools, package managers or separately installed runtimes. Use user-owned paths and preserve macOS security controls.
 - Design for users with no local AI experience. Use only the fixed Qwen4-35B-A3B-oQ3e-mtp default model; ask for download consent on first launch, download independently of RAM/headroom, and automatically initialize after verification. Never silently switch quantization or require model/engine settings.

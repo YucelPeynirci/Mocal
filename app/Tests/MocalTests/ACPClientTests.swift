@@ -1,5 +1,5 @@
 import XCTest
-@testable import SimpleMacAI
+@testable import Mocal
 
 final class HeadroomTests: XCTestCase {
     func testSampleReportsPlausibleValues() {
@@ -26,12 +26,12 @@ final class EngineTests: XCTestCase {
 }
 
 /// End-to-end against a real ZeroStack binary and tests/support/stub_openai.py
-/// (port 18999). Skipped unless SIMPLEMACAI_ZEROSTACK is set.
+/// (port 18999). Skipped unless MOCAL_ZEROSTACK is set.
 @MainActor
 final class ProjectTabTests: XCTestCase {
     func testPromptToolPermissionAndResume() async throws {
-        guard let exe = ProcessInfo.processInfo.environment["SIMPLEMACAI_ZEROSTACK"] else {
-            throw XCTSkip("SIMPLEMACAI_ZEROSTACK not set")
+        guard let exe = ProcessInfo.processInfo.environment["MOCAL_ZEROSTACK"] else {
+            throw XCTSkip("MOCAL_ZEROSTACK not set")
         }
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let folder = root.appendingPathComponent("proj")

@@ -6,11 +6,11 @@ PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH
 umask 077
 
-die() { echo "SimpleMacAI: $*" >&2; exit 1; }
+die() { echo "Mocal: $*" >&2; exit 1; }
 [ "$(id -u)" -ne 0 ] || die "Run as a standard user, without sudo."
 [ "$(uname -s)" = Darwin ] && [ "$(uname -m)" = arm64 ] || die "Apple Silicon is required."
 # The package's own minimum macOS version is checked below, before anything is replaced.
-[ "$#" -eq 2 ] || die "Usage: sh install.sh https://archive/SimpleMacAI.zip EXPECTED_SHA256"
+[ "$#" -eq 2 ] || die "Usage: sh install.sh https://archive/Mocal.zip EXPECTED_SHA256"
 
 MODE=release
 case "${HOME:-}" in /*) ;; *) die "A user home directory is required." ;; esac
@@ -18,16 +18,16 @@ DEST="$HOME/Applications"
 if [ "$1" = --local-test ]; then
     MODE=fixture
     case "$2" in /*) BASE=$2 ;; *) die "Use an absolute fixture archive directory." ;; esac
-    DEST="$DEST/SimpleMacAI Test"
+    DEST="$DEST/Mocal Test"
 else
     case "$1" in https://?*) URL=$1 ;; *) die "The release URL must use HTTPS." ;; esac
     EXPECTED=$2
 fi
 
 [ ! -L "$HOME/Applications" ] || die "Applications must be a directory in your home folder."
-APP="$DEST/SimpleMacAI.app"
-BACKUP="$DEST/.SimpleMacAI.previous"
-LOCK="$DEST/.SimpleMacAI.install-lock"
+APP="$DEST/Mocal.app"
+BACKUP="$DEST/.Mocal.previous"
+LOCK="$DEST/.Mocal.install-lock"
 [ ! -L "$DEST" ] || die "Applications must be a directory in your home folder."
 mkdir -p "$DEST"
 [ -O "$DEST" ] || die "Applications must be owned by your account."
@@ -51,17 +51,17 @@ if [ -e "$BACKUP" ]; then
     mv "$BACKUP" "$APP"
 fi
 [ ! -e "$APP" ] || [ -d "$APP" ] || die "The install destination is occupied."
-STAGE=$(mktemp -d "$DEST/.SimpleMacAI.stage.XXXXXXXX")
-ZIP="$STAGE/SimpleMacAI.zip"
-CHECKSUM="$STAGE/SimpleMacAI.zip.sha256"
+STAGE=$(mktemp -d "$DEST/.Mocal.stage.XXXXXXXX")
+ZIP="$STAGE/Mocal.zip"
+CHECKSUM="$STAGE/Mocal.zip.sha256"
 
 if [ "$MODE" = release ]; then
-    echo "Downloading SimpleMacAI…"
+    echo "Downloading Mocal…"
     curl -q --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
         --output "$ZIP" "$URL"
 else
-    cp "$BASE/SimpleMacAI.zip.sha256" "$CHECKSUM"
-    cp "$BASE/SimpleMacAI.zip" "$ZIP"
+    cp "$BASE/Mocal.zip.sha256" "$CHECKSUM"
+    cp "$BASE/Mocal.zip" "$ZIP"
     EXPECTED=$(awk 'NR == 1 { print $1 }' "$CHECKSUM")
 fi
 case "$EXPECTED" in *[!0-9a-f]*) die "Invalid release checksum." ;; esac
@@ -75,16 +75,16 @@ BYTES=$(LC_ALL=C zipinfo -t "$ZIP" | awk '/uncompressed/ {for (i=2;i<=NF;i++) if
 case "$BYTES" in ''|*[!0-9]*) die "Invalid release archive." ;; esac
 AVAILABLE_KIB=$(df -Pk "$DEST" | awk 'END {print $4}')
 awk -v need="$BYTES" -v free="$AVAILABLE_KIB" 'BEGIN { exit !(need > 0 && free * 1024 >= need) }' \
-    || die "There is not enough disk space to unpack SimpleMacAI."
+    || die "There is not enough disk space to unpack Mocal."
 
 ditto -x -k "$ZIP" "$STAGE/unpacked"
-NEW="$STAGE/unpacked/SimpleMacAI.app"
-[ -d "$NEW" ] && [ ! -L "$NEW" ] || die "Release archive is missing SimpleMacAI.app."
+NEW="$STAGE/unpacked/Mocal.app"
+[ -d "$NEW" ] && [ ! -L "$NEW" ] || die "Release archive is missing Mocal.app."
 codesign --verify --deep --strict "$NEW" || die "Signature verification failed."
 for bundle in "$NEW" "$APP"; do
     if [ -d "$bundle" ]; then
         identifier=$(plutil -extract CFBundleIdentifier raw "$bundle/Contents/Info.plist")
-        [ "$identifier" = org.simplemacai.app ] || die "Unexpected application at $bundle."
+        [ "$identifier" = org.mocal.app ] || die "Unexpected application at $bundle."
     fi
 done
 REQUIRED=$(plutil -extract LSMinimumSystemVersion raw "$NEW/Contents/Info.plist")

@@ -66,7 +66,7 @@ def audit(bundle, limit):
             if not any(str(p.resolve().relative_to(bundle)) in binaries
                        for p in candidates if p.resolve().is_relative_to(bundle)):
                 raise ValueError(f"{name}: unresolved Mach-O dependency {dep}")
-    expected = {"Contents/MacOS/SimpleMacAI", "Contents/Helpers/zerostack",
+    expected = {"Contents/MacOS/Mocal", "Contents/Helpers/zerostack",
                 "Contents/Helpers/oxil-server", "Contents/Resources/mlx/libmlx.dylib",
                 "Contents/Resources/mlx/libjaccl.dylib"}
     if not expected <= binaries:
