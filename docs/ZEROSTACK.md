@@ -17,5 +17,5 @@ Pinned to upstream commit `d6bae22e97f6d95f36d2f5263bc04c8be0a187f0` (v1.8.7, GP
 ## Known limits
 
 - `bash` subprocesses are not confined: upstream's sandbox is Linux-only (bwrap). Safety on macOS relies on asking before every shell command (Guarded or Restrictive mode). A macOS `sandbox-exec` profile is a possible follow-up.
-- ACP `session/new` takes an arbitrary `cwd`, but the agent process itself keeps its launch directory; one agent process per project is used so the process directory matches the project.
+- Tools run in the agent process's launch directory, not the `cwd` given to `session/new` (verified: a session created for project B wrote into project A's folder). SimpleMacAI therefore starts one agent process per project tab, launched inside that project folder; the tabs share only the inference endpoint.
 - Tool calling with a real Qwen4 model is not yet verified here.
