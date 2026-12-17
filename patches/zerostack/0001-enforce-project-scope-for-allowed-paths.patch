@@ -1,0 +1,84 @@
+diff --git a/src/permission/checker.rs b/src/permission/checker.rs
+index 346ff56..9827cc3 100644
+--- a/src/permission/checker.rs
++++ b/src/permission/checker.rs
+@@ -260,11 +260,31 @@ impl PermissionChecker {
+         }
+     }
+ 
++    /// Path tools that would be allowed outside the project directory (including
++    /// through a symlink) fall back to `external_directory` rules, then to Ask.
++    /// Yolo mode keeps its explicit "allow everything" contract.
+     fn resolve_path_action(
+         &self,
+         tool: &str,
+         matched: &SmallVec<[Action; 4]>,
+         abs_path: &str,
++    ) -> Action {
++        let action = self.resolve_path_action_inner(tool, matched, abs_path);
++        if action == Action::Allow
++            && self.mode != SecurityMode::Yolo
++            && self.is_path_tool(tool)
++            && self.is_external_path(abs_path)
++        {
++            return self.match_ext_dir(abs_path).unwrap_or(Action::Ask);
++        }
++        action
++    }
++
++    fn resolve_path_action_inner(
++        &self,
++        tool: &str,
++        matched: &SmallVec<[Action; 4]>,
++        abs_path: &str,
+     ) -> Action {
+         let base = matched.last().copied();
+         match self.mode {
+diff --git a/src/tests/checker_tests.rs b/src/tests/checker_tests.rs
+index 9dba2ed..ad6a27b 100644
+--- a/src/tests/checker_tests.rs
++++ b/src/tests/checker_tests.rs
+@@ -2146,3 +2146,43 @@ fn default_rules_still_allow_read_only_forms() {
+         assert_eq!(checker.check("bash", cmd), CheckResult::Allowed, "{cmd}");
+     }
+ }
++
++// --- Project scope applies to allowed reads and writes ---
++
++#[test]
++fn guarded_read_outside_project_asks_but_inside_is_allowed() {
++    let configs = configs_from(PermissionConfig::default());
++    let mut checker = PermissionChecker::new(
++        &configs,
++        SecurityMode::Guarded,
++        Some(std::path::PathBuf::from("/home/user/project")),
++        default_modes(),
++    );
++    assert!(matches!(
++        checker.check_path("read", "/home/user/project/a.txt"),
++        CheckResult::Allowed
++    ));
++    assert!(matches!(
++        checker.check_path("read", "/etc/hosts"),
++        CheckResult::Ask
++    ));
++}
++
++#[test]
++fn explicit_allow_rule_does_not_bypass_project_scope() {
++    let config = PermissionConfig {
++        read: Some(ToolPerm::Simple(Action::Allow)),
++        ..PermissionConfig::default()
++    };
++    let configs = configs_from(config);
++    let mut checker = PermissionChecker::new(
++        &configs,
++        SecurityMode::Standard,
++        Some(std::path::PathBuf::from("/home/user/project")),
++        default_modes(),
++    );
++    assert!(matches!(
++        checker.check_path("read", "/etc/hosts"),
++        CheckResult::Ask
++    ));
++}

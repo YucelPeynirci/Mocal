@@ -1,0 +1,21 @@
+# ZeroStack integration
+
+Pinned to upstream commit `d6bae22e97f6d95f36d2f5263bc04c8be0a187f0` (v1.8.7, GPL-3.0-only), built with `--no-default-features --features acp` by `scripts/build-zerostack.sh`. Patches live in `patches/zerostack/` and are intended for upstream submission.
+
+## Patches
+
+1. **Project scope for allowed paths.** Upstream only applied the "outside the project" check in Standard mode when no rule matched. Guarded and read-only modes, and an explicit `read: allow` rule, allowed reads of `/etc/hosts` or of a symlink pointing out of the project with no prompt. Path tools now fall back to `external_directory` rules, then Ask, for any path (symlinks resolved) outside the working directory. Yolo is unchanged. Two unit tests added; the 1042-test upstream suite passes.
+2. **ACP session persistence.** ACP sessions were memory-only. After each completed turn the plain-text transcript is saved to the standard sessions directory, so `session/list` and `session/load` work after a restart. Tool calls are not stored, so resume never replays side effects.
+
+## Verified (ACP over stdio, scripted OpenAI-compatible stub, isolated HOME)
+
+- Restrictive mode asks for every tool call. Deny and a cancelled permission request both block the tool and nothing is executed.
+- `session/cancel` during a running `bash` command ends the turn as `cancelled` and leaves no orphan process.
+- With the patch, guarded mode asks for an external read, an in-project symlink to an outside file, and an external write; in-project reads are allowed silently.
+- Two sessions with different working directories are listed separately by `session/list` with a `cwd` filter; both survive a process restart and `session/load` replays the transcript; a resumed session accepts a new prompt.
+
+## Known limits
+
+- `bash` subprocesses are not confined: upstream's sandbox is Linux-only (bwrap). Safety on macOS relies on asking before every shell command (Guarded or Restrictive mode). A macOS `sandbox-exec` profile is a possible follow-up.
+- ACP `session/new` takes an arbitrary `cwd`, but the agent process itself keeps its launch directory; one agent process per project is used so the process directory matches the project.
+- Tool calling with a real Qwen4 model is not yet verified here.
