@@ -14,9 +14,9 @@ struct ContentView: View {
 
     private var workspace: some View {
         VStack(spacing: 0) {
-            TabBar()
-            Divider()
             if let tab = store.tabs.first(where: { $0.id == store.selection }) {
+                TabBar()
+                Divider()
                 ChatView(tab: tab).id(tab.id)
             } else {
                 Welcome()
@@ -31,41 +31,103 @@ struct ContentView: View {
 struct Welcome: View {
     @EnvironmentObject var store: Store
     var body: some View {
-        VStack(spacing: 14) {
-            Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 96, height: 96)
-            Text("Choose a folder to work in").font(.title3)
-            Button("Choose Folder…") { store.openFolder() }.buttonStyle(.borderedProminent).controlSize(.large)
-            if !store.recents.isEmpty {
-                Text("Recent").font(.caption).foregroundStyle(.secondary).padding(.top, 8)
-                ForEach(store.recents, id: \.self) { path in
-                    Button { store.open(path: path) } label: {
-                        Text((path as NSString).abbreviatingWithTildeInPath).lineLimit(1).truncationMode(.head)
-                    }.buttonStyle(.link)
-                }
+        GeometryReader { geometry in
+            ScrollView {
+                contents.padding(28).frame(maxWidth: .infinity, minHeight: geometry.size.height)
             }
-        }.frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    private var contents: some View {
+        VStack(spacing: 20) {
+            VStack(spacing: 8) {
+                Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 72, height: 72)
+                    .accessibilityHidden(true)
+                Text("Choose a folder to get started").font(.title2.weight(.semibold))
+                Text("Ask questions about the files in that folder or get help working on them.")
+                    .foregroundStyle(.secondary).multilineTextAlignment(.center)
+            }
+            Button { store.openFolder() } label: {
+                Label("Open Folder…", systemImage: "folder")
+            }.buttonStyle(.borderedProminent).controlSize(.large)
+            if !store.recents.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Recent Folders").font(.headline).padding(.bottom, 4)
+                    ForEach(store.recents, id: \.self) { path in
+                        Button { store.open(path: path) } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: "folder").foregroundStyle(Color.accentColor)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(URL(fileURLWithPath: path).lastPathComponent).fontWeight(.medium)
+                                    Text((path as NSString).abbreviatingWithTildeInPath)
+                                        .font(.caption).foregroundStyle(.secondary).truncationMode(.head)
+                                }.lineLimit(1)
+                                Spacer()
+                                Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
+                            }.frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.vertical, 5)
+                        }.buttonStyle(.bordered).help(path)
+                    }
+                }.frame(maxWidth: 380)
+            }
+        }
     }
 }
 
 struct TabBar: View {
     @EnvironmentObject var store: Store
     var body: some View {
-        HStack(spacing: 4) {
-            ForEach(store.tabs) { tab in
-                HStack(spacing: 6) {
-                    Text(tab.name).lineLimit(1)
-                    if tab.busy { ProgressView().controlSize(.mini) }
-                    Button { store.close(tab) } label: { Image(systemName: "xmark").font(.caption2) }
-                        .buttonStyle(.plain)
+        HStack(spacing: 8) {
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal) {
+                    HStack(spacing: 4) {
+                        ForEach(store.tabs) { tab in
+                            FolderTabButton(tab: tab).id(tab.id)
+                        }
+                    }
                 }
-                .padding(.horizontal, 10).padding(.vertical, 5)
-                .background(store.selection == tab.id ? Color.accentColor.opacity(0.25) : Color.clear, in: RoundedRectangle(cornerRadius: 6))
-                .onTapGesture { store.selection = tab.id }
+                .scrollIndicators(.hidden)
+                .onChange(of: store.selection, initial: true) {
+                    if let selection = store.selection { proxy.scrollTo(selection) }
+                }
+                .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { _ in
+                    if let selection = store.selection { proxy.scrollTo(selection) }
+                }
             }
-            Button { store.openFolder() } label: { Image(systemName: "plus") }.buttonStyle(.plain).padding(.horizontal, 6)
-            Spacer()
+            .frame(height: 28)
+            Button { store.openFolder() } label: { Image(systemName: "plus") }
+                .help("Open Folder (⌘O)").accessibilityLabel("Open Folder")
             if let tab = store.tabs.first(where: { $0.id == store.selection }) { HistoryMenu(tab: tab) }
-        }.padding(6)
+        }.padding(.horizontal, 12).padding(.vertical, 8)
+    }
+}
+
+private struct FolderTabButton: View {
+    @EnvironmentObject private var store: Store
+    @ObservedObject var tab: ProjectTab
+    private var selected: Bool { store.selection == tab.id }
+
+    var body: some View {
+        HStack(spacing: 2) {
+            Button { store.selection = tab.id } label: {
+                HStack(spacing: 5) {
+                    if tab.busy { ProgressView().controlSize(.mini).accessibilityLabel("Working") }
+                    else { Image(systemName: "folder").foregroundStyle(.secondary) }
+                    Text(tab.name).lineLimit(1).fontWeight(selected ? .semibold : .regular)
+                }.frame(maxWidth: 145, alignment: .leading)
+                    .padding(.leading, 8).frame(height: 28).contentShape(Rectangle())
+            }
+            .help(tab.folder.path)
+            .accessibilityAddTraits(selected ? [.isSelected] : [])
+            Button { store.close(tab) } label: {
+                Image(systemName: "xmark").font(.caption2.weight(.medium)).foregroundStyle(.secondary)
+                    .frame(width: 24, height: 28).contentShape(Rectangle())
+            }
+            .help("Close \(tab.name)").accessibilityLabel("Close \(tab.name)")
+        }
+        .buttonStyle(.plain)
+        .background(selected ? Color.accentColor.opacity(0.16) : Color.secondary.opacity(0.08),
+                    in: RoundedRectangle(cornerRadius: 8))
     }
 }
 
@@ -80,6 +142,7 @@ struct HistoryMenu: View {
                 Button(h.title.isEmpty ? "Conversation \(h.updatedAt.prefix(10))" : "\(h.title) · \(h.updatedAt.prefix(10))") { tab.open(h) }
             }
         } label: { Image(systemName: "clock.arrow.circlepath") }
+        .help("Chat History").accessibilityLabel("Chat History")
         .menuStyle(.borderlessButton).fixedSize().disabled(!tab.ready || tab.busy)
     }
 }
@@ -87,52 +150,72 @@ struct HistoryMenu: View {
 struct ChatView: View {
     @EnvironmentObject var store: Store
     @ObservedObject var tab: ProjectTab
-    @State private var draft = ""
     @State private var atBottom = true
     @State private var unseen = false
     private let bottom = "bottom"
 
     var body: some View {
         VStack(spacing: 0) {
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 10) {
-                        let rows = chatRows(tab.items)
-                        ForEach(rows) { row in
-                            RowView(tab: tab, row: row, live: tab.busy && row.id == rows.last?.id)
-                        }
-                        // Visible only while the view is scrolled to the end.
-                        Color.clear.frame(height: 1).id(bottom)
-                            .onAppear { atBottom = true; unseen = false }
-                            .onDisappear { atBottom = false }
+            if tab.items.isEmpty && !tab.busy {
+                VStack(spacing: 8) {
+                    if tab.ready {
+                        Image(systemName: "bubble.left").font(.system(size: 28)).foregroundStyle(Color.accentColor)
+                        Text("Chat in \(tab.name)").font(.title2.weight(.semibold)).lineLimit(2)
+                        Text("Ask a question about this folder or describe what you’d like done.")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ProgressView().controlSize(.small)
+                        Text("Opening \(tab.name)…").foregroundStyle(.secondary)
                     }
-                    .padding().frame(maxWidth: 820).frame(maxWidth: .infinity)
-                }
-                .overlay(alignment: .bottom) {
-                    if !atBottom {
-                        Button { proxy.scrollTo(bottom, anchor: .bottom) } label: {
-                            Label(unseen ? "New messages" : "Latest", systemImage: "arrow.down")
-                        }
-                        .buttonStyle(.borderedProminent).controlSize(.small).shadow(radius: 2).padding(8)
-                        .accessibilityHint("Scrolls to the end of the conversation")
-                    }
-                }
-                // Follow new content only when the reader is already at the end.
-                .onChange(of: tab.contentVersion) { _, _ in
-                    if atBottom { proxy.scrollTo(bottom, anchor: .bottom) } else { unseen = true }
-                }
-                .onChange(of: tab.sendCount) { _, _ in proxy.scrollTo(bottom, anchor: .bottom) }
+                }.multilineTextAlignment(.center).padding(24)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                transcript
             }
             if let request = tab.permission { PermissionBar(tab: tab, request: request) }
-            Composer(tab: tab, draft: $draft, submit: submit)
+            Composer(tab: tab, draft: $tab.draft, submit: submit)
         }
         .task(id: store.setup) {
             await tab.start()
         }
     }
+
+    private var transcript: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 10) {
+                    let rows = chatRows(tab.items)
+                    ForEach(rows) { row in
+                        RowView(tab: tab, row: row, live: tab.busy && row.id == rows.last?.id)
+                    }
+                    // Visible only while the view is scrolled to the end.
+                    Color.clear.frame(height: 1).id(bottom)
+                        .onAppear { atBottom = true; unseen = false }
+                        .onDisappear { atBottom = false }
+                }
+                .padding().frame(maxWidth: 820).frame(maxWidth: .infinity)
+            }
+            .overlay(alignment: .bottom) {
+                if !atBottom {
+                    Button { proxy.scrollTo(bottom, anchor: .bottom) } label: {
+                        Label(unseen ? "New messages" : "Latest", systemImage: "arrow.down")
+                    }
+                    .buttonStyle(.borderedProminent).controlSize(.small).shadow(radius: 2).padding(8)
+                    .accessibilityHint("Scrolls to the end of the conversation")
+                }
+            }
+            .onAppear { proxy.scrollTo(bottom, anchor: .bottom) }
+            // Follow new content only when the reader is already at the end.
+            .onChange(of: tab.contentVersion) { _, _ in
+                if atBottom { proxy.scrollTo(bottom, anchor: .bottom) } else { unseen = true }
+            }
+            .onChange(of: tab.sendCount) { _, _ in proxy.scrollTo(bottom, anchor: .bottom) }
+        }
+    }
     private func submit() {
-        guard tab.ready, !tab.busy, !draft.isEmpty else { return }
-        tab.send(draft); draft = ""
+        guard tab.ready, !tab.busy, !tab.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        tab.send(tab.draft)
+        tab.draft = ""
     }
 }
 
@@ -143,7 +226,7 @@ struct Composer: View {
     let submit: () -> Void
     var body: some View {
         VStack(spacing: 6) {
-            TextField("Message", text: $draft, axis: .vertical)
+            TextField("Message \(tab.name)", text: $draft, axis: .vertical)
                 .textFieldStyle(.plain).lineLimit(1...8)
                 .onSubmit(submit).disabled(!tab.ready)
             HStack {
@@ -155,7 +238,7 @@ struct Composer: View {
                     Label("Reasoning: \(tab.reasoning.label)", systemImage: "brain")
                 }
                 .menuStyle(.borderlessButton).fixedSize()
-                .disabled(tab.busy)
+                .disabled(!tab.ready || tab.busy)
                 .help("How long the model thinks before it answers. Higher levels are slower and can help with harder tasks. Applies to your next message in this tab only.")
                 .accessibilityLabel("Reasoning level")
                 .accessibilityValue(tab.reasoning.label)
@@ -166,7 +249,7 @@ struct Composer: View {
                         .help("Stop (⌘.)").accessibilityLabel("Stop")
                 } else {
                     Button(action: submit) { Image(systemName: "arrow.up.circle.fill").font(.title2) }
-                        .buttonStyle(.plain).disabled(!tab.ready || draft.isEmpty)
+                        .buttonStyle(.plain).disabled(!tab.ready || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         .help("Send (Return)").accessibilityLabel("Send")
                 }
             }
@@ -343,46 +426,77 @@ struct StatusBar: View {
 struct SetupView: View {
     @EnvironmentObject var store: Store
     var body: some View {
-        VStack(spacing: 14) {
+        VStack(spacing: 16) {
             switch store.setup {
             case .checking, .starting:
                 ProgressView()
                 Text(store.setup == .starting ? "Getting the assistant ready…" : "Checking…")
             case .needsConsent(let total, let remaining, let free):
                 let short = Readiness.diskShortfall(remaining: remaining, free: free)
-                Text("Download the AI model").font(.title2)
-                Text("Mocal runs entirely on your Mac. It needs a one-time download of \(size(total)) (\(size(remaining)) still to go). Free disk space: \(size(free)).")
-                    .multilineTextAlignment(.center).frame(maxWidth: 420)
+                heading("Download the AI model", icon: "arrow.down.to.line")
+                Text("After this one-time download, Mocal runs on your Mac and can work offline.")
+                    .foregroundStyle(.secondary)
+                VStack(spacing: 8) {
+                    sizeRow("Model size", total)
+                    if remaining < total { sizeRow("Still to download", remaining) }
+                    Divider()
+                    sizeRow("Available disk space", free)
+                }
+                .padding(14)
+                .background(.background.secondary, in: RoundedRectangle(cornerRadius: 10))
                 if short > 0 {
-                    Text("Free up at least \(size(short)) of disk space, then try again.").foregroundStyle(.orange)
+                    Label("Free up at least \(size(short)), then check again.", systemImage: "exclamationmark.triangle")
                     Button("Check Again") { Task { await store.prepare() } }
+                        .buttonStyle(.borderedProminent).controlSize(.large)
                 } else {
-                    Button("Download") { store.startDownload() }.buttonStyle(.borderedProminent).controlSize(.large)
+                    Button(remaining < total ? "Resume Download" : "Download Model") { store.startDownload() }
+                        .buttonStyle(.borderedProminent).controlSize(.large)
                 }
             case .downloading(let received, let total):
-                Text("Downloading the AI model").font(.title2)
-                ProgressView(value: Double(received), total: Double(max(total, 1))).frame(maxWidth: 360)
-                Text("\(size(received)) of \(size(total))").font(.callout).foregroundStyle(.secondary)
+                heading("Downloading the AI model", icon: "arrow.down.to.line")
+                ProgressView(value: Double(received), total: Double(max(total, 1))) {
+                    Text("\(size(received)) of \(size(total))").monospacedDigit()
+                }
                 if let note = store.downloadNote { Text(note).font(.callout).foregroundStyle(.orange) }
-                Text("You can keep using your Mac. The download continues in the background and can be paused.")
-                    .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center).frame(maxWidth: 360)
-                Button("Pause") { store.cancelDownload() }
+                Text("You can keep using your Mac. If you pause, Mocal keeps what’s already downloaded.")
+                    .foregroundStyle(.secondary)
+                Button("Pause Download") { store.cancelDownload() }
             case .verifying:
                 ProgressView()
                 Text("Checking the download…")
             case .downloadFailed(let why):
-                Text("The download stopped").font(.title2)
-                Text(why).foregroundStyle(.orange).multilineTextAlignment(.center).frame(maxWidth: 420)
-                Button("Resume") { store.startDownload() }.buttonStyle(.borderedProminent)
+                heading("The download stopped", icon: "exclamationmark.triangle")
+                Text(why).foregroundStyle(.secondary)
+                Button("Resume Download") { store.startDownload() }.buttonStyle(.borderedProminent)
             case .unavailable(let why):
-                Text("The assistant can't start yet").font(.title2)
-                Text(why).multilineTextAlignment(.center).frame(maxWidth: 420)
+                heading("The assistant can't start yet", icon: "exclamationmark.triangle")
+                Text(why).foregroundStyle(.secondary)
                 Button("Try Again") { Task { await store.retry() } }.buttonStyle(.borderedProminent)
             case .ready, .external:
                 EmptyView()
             }
         }
-        .padding(40).frame(maxWidth: .infinity, maxHeight: .infinity)
+        .multilineTextAlignment(.center)
+        .frame(maxWidth: 360)
+        .padding(24).frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func heading(_ title: String, icon: String) -> some View {
+        VStack(spacing: 12) {
+            Image(systemName: icon).font(.system(size: 24, weight: .medium)).foregroundStyle(Color.accentColor)
+                .frame(width: 54, height: 54)
+                .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 14))
+                .accessibilityHidden(true)
+            Text(title).font(.title2.weight(.semibold)).accessibilityAddTraits(.isHeader)
+        }
+    }
+
+    private func sizeRow(_ title: String, _ bytes: Int64) -> some View {
+        HStack {
+            Text(title).foregroundStyle(.secondary)
+            Spacer()
+            Text(size(bytes)).monospacedDigit().fontWeight(.medium)
+        }.accessibilityElement(children: .combine)
     }
 
     private func size(_ bytes: Int64) -> String { ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file) }

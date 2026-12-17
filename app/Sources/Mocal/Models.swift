@@ -118,6 +118,7 @@ final class ProjectTab: ObservableObject, Identifiable {
     private var activity: NSObjectProtocol?
     @Published var permission: ACPClient.PermissionRequest?
     @Published var ready = false
+    @Published var draft = ""
     /// Chosen in the composer; takes effect with the next message of this tab only.
     @Published var reasoning: ReasoningLevel = .off
     /// Bumped when the user sends, so the chat can jump to their message.
