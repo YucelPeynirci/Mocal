@@ -1,0 +1,2110 @@
+diff --git a/crates/oxil-engine/src/live_budget.rs b/crates/oxil-engine/src/live_budget.rs
+index 5f14f0d..a46d425 100644
+--- a/crates/oxil-engine/src/live_budget.rs
++++ b/crates/oxil-engine/src/live_budget.rs
+@@ -64,6 +64,56 @@ impl PoolSizer {
+     }
+ }
+ 
++/// Smallest routed-expert tier is `num_experts / EXPERT_MIN_DIVISOR` per layer.
++pub(crate) const EXPERT_MIN_DIVISOR: usize = 8;
++/// Slots per layer a live-headroom engine loads with (`256 / 8`); the first request grows it.
++pub(crate) const EXPERT_START_SLOTS: usize = 32;
++
++/// Experts per layer the live headroom can hold: what they occupy now plus what the system can
++/// still give above the reserve, three quarters of it (the rest stays for the conversation).
++/// Initial policy, not yet measured on a real model.
++pub(crate) fn expert_target(
++    cap: usize,
++    num_experts: usize,
++    per_index_bytes: u64,
++    available: u64,
++    reserve: u64,
++) -> usize {
++    let min_tier = (num_experts / EXPERT_MIN_DIVISOR).max(1);
++    if per_index_bytes == 0 {
++        return cap;
++    }
++    let held = (cap as u64).saturating_mul(per_index_bytes);
++    let usable = held.saturating_add(available).saturating_sub(reserve);
++    let fit = usize::try_from(usable / 4 * 3 / per_index_bytes).unwrap_or(usize::MAX);
++    fit.clamp(min_tier, num_experts)
++}
++
++/// Expert capacity shrinks at once but is only raised after a quiet period and by a meaningful
++/// step, so competing load that comes and goes does not make experts evict and reload.
++#[derive(Debug, Default)]
++pub(crate) struct ExpertSizer {
++    last_shrink_ms: Option<u64>,
++}
++
++impl ExpertSizer {
++    pub(crate) fn next(&mut self, cap: usize, target: usize, now_ms: u64) -> Option<usize> {
++        if target < cap {
++            self.note_shrink(now_ms);
++            return Some(target);
++        }
++        let quiet = self
++            .last_shrink_ms
++            .is_none_or(|t| now_ms.saturating_sub(t) >= GROW_COOLDOWN_MS);
++        (quiet && target.saturating_mul(4) >= cap.saturating_mul(5)).then_some(target)
++    }
++
++    /// Records a shrink made elsewhere (in-generation relief or critical-pressure reclaim).
++    pub(crate) fn note_shrink(&mut self, now_ms: u64) {
++        self.last_shrink_ms = Some(now_ms);
++    }
++}
++
+ /// One bounded release, in ascending order of disruption. The active generation's own KV/GDN
+ /// state is never touched.
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+@@ -71,14 +121,17 @@ pub(crate) enum ReliefStep {
+     CacheFlush,
+     RamChunks,
+     MediaCache,
++    /// Halves routed-expert slots (repeats until the smallest tier).
++    Experts,
+     Checkpoints,
+     IdleSlots,
+ }
+ 
+-const STEPS: [ReliefStep; 5] = [
++const STEPS: [ReliefStep; 6] = [
+     ReliefStep::CacheFlush,
+     ReliefStep::RamChunks,
+     ReliefStep::MediaCache,
++    ReliefStep::Experts,
+     ReliefStep::Checkpoints,
+     ReliefStep::IdleSlots,
+ ];
+@@ -114,7 +167,12 @@ impl Relief {
+         self.stopped
+     }
+ 
+-    pub(crate) fn on_level(&mut self, level: MemoryPressureLevel, now_ms: u64) -> ReliefAction {
++    pub(crate) fn on_level(
++        &mut self,
++        level: MemoryPressureLevel,
++        now_ms: u64,
++        experts_at_floor: bool,
++    ) -> ReliefAction {
+         self.last_ms = Some(now_ms);
+         if level == MemoryPressureLevel::Ok {
+             self.next = 0;
+@@ -122,6 +180,9 @@ impl Relief {
+             return ReliefAction::Nothing;
+         }
+         if let Some(step) = STEPS.get(self.next) {
++            if *step == ReliefStep::Experts && !experts_at_floor {
++                return ReliefAction::Step(*step);
++            }
+             self.next += 1;
+             return ReliefAction::Step(*step);
+         }
+@@ -187,32 +248,73 @@ mod tests {
+         let mut r = Relief::default();
+         let mut t = 0;
+         for step in STEPS {
+-            assert_eq!(r.on_level(Soft, t), ReliefAction::Step(step));
++            assert_eq!(r.on_level(Soft, t, true), ReliefAction::Step(step));
+             t += 250;
+         }
+-        assert_eq!(r.on_level(Soft, t), ReliefAction::Nothing, "soft never stops generation");
++        assert_eq!(r.on_level(Soft, t, true), ReliefAction::Nothing, "soft never stops generation");
+         for _ in 0..2 {
+             t += 250;
+-            assert_eq!(r.on_level(Hard, t), ReliefAction::Nothing);
++            assert_eq!(r.on_level(Hard, t, true), ReliefAction::Nothing);
+         }
+         t += 250;
+-        assert_eq!(r.on_level(Hard, t), ReliefAction::Stop);
++        assert_eq!(r.on_level(Hard, t, true), ReliefAction::Stop);
+         assert!(r.stopped());
+     }
+ 
++    #[test]
++    fn expert_step_repeats_until_floor() {
++        let mut r = Relief::default();
++        let mut t = 0;
++        for _ in 0..3 {
++            r.on_level(Soft, t, false);
++            t += 250;
++        }
++        for _ in 0..3 {
++            assert_eq!(r.on_level(Soft, t, false), ReliefAction::Step(ReliefStep::Experts));
++            t += 250;
++        }
++        assert_eq!(r.on_level(Soft, t, true), ReliefAction::Step(ReliefStep::Experts));
++        t += 250;
++        assert_eq!(r.on_level(Soft, t, true), ReliefAction::Step(ReliefStep::Checkpoints));
++    }
++
++    #[test]
++    fn expert_target_follows_headroom_not_installed_ram() {
++        let per = GIB / 10; // bytes per expert index across all layers
++        let a = expert_target(32, 256, per, 20 * GIB, GIB);
++        let b = expert_target(32, 256, per, 20 * GIB, GIB);
++        assert_eq!(a, b);
++        assert!(a > 32 && a < 256);
++        assert_eq!(expert_target(256, 256, per, 40 * GIB, GIB), 256);
++        assert_eq!(expert_target(32, 256, per, 0, GIB), 32, "never below the smallest tier");
++    }
++
++    #[test]
++    fn expert_sizer_shrinks_at_once_and_grows_after_quiet() {
++        let mut s = ExpertSizer::default();
++        assert_eq!(s.next(200, 100, 1_000), Some(100));
++        assert_eq!(s.next(100, 200, 2_000), None, "no regrow right after pressure");
++        assert_eq!(s.next(100, 105, 90_000), None, "small step ignored");
++        assert_eq!(s.next(100, 200, 90_000), Some(200));
++        // Shrunk by in-generation relief: the quiet period counts from that moment.
++        s.note_shrink(100_000);
++        assert_eq!(s.next(120, 200, 110_000), None);
++        assert_eq!(s.next(120, 200, 131_000), Some(200));
++    }
++
+     #[test]
+     fn relief_resets_when_pressure_clears() {
+         let mut r = Relief::default();
+-        assert_eq!(r.on_level(Hard, 0), ReliefAction::Step(ReliefStep::CacheFlush));
+-        assert_eq!(r.on_level(Fine, 250), ReliefAction::Nothing);
+-        assert_eq!(r.on_level(Soft, 500), ReliefAction::Step(ReliefStep::CacheFlush));
++        assert_eq!(r.on_level(Hard, 0, true), ReliefAction::Step(ReliefStep::CacheFlush));
++        assert_eq!(r.on_level(Fine, 250, true), ReliefAction::Nothing);
++        assert_eq!(r.on_level(Soft, 500, true), ReliefAction::Step(ReliefStep::CacheFlush));
+     }
+ 
+     #[test]
+     fn relief_is_throttled() {
+         let mut r = Relief::default();
+         assert!(r.due(0));
+-        r.on_level(Fine, 0);
++        r.on_level(Fine, 0, true);
+         assert!(!r.due(100));
+         assert!(r.due(250));
+     }
+diff --git a/crates/oxil-engine/src/orker.rs b/crates/oxil-engine/src/orker.rs
+new file mode 100644
+index 0000000..e69de29
+diff --git a/crates/oxil-engine/src/reclaim.rs b/crates/oxil-engine/src/reclaim.rs
+index 5d55f3a..6f01c02 100644
+--- a/crates/oxil-engine/src/reclaim.rs
++++ b/crates/oxil-engine/src/reclaim.rs
+@@ -3,13 +3,13 @@
+ use std::sync::atomic::Ordering;
+ 
+ use oxil_backend::{ByteBudget, ComputeBackend};
+-use oxil_models::{ResolvedVisionMode, VISION_TOWER_EST_BYTES};
++use oxil_models::{Qwen4MoeModel, ResolvedVisionMode, VISION_TOWER_EST_BYTES, request_shrink};
+ 
+ use oxil_backend::MlxBackend;
+ use oxil_kv::HypicStore;
+ 
+ use crate::hot_pool::HotSessionPool;
+-use crate::live_budget::{ReliefStep, pool_limits};
++use crate::live_budget::{EXPERT_MIN_DIVISOR, ReliefStep, expert_target, pool_limits};
+ use crate::media_cache::MediaCache;
+ use crate::memory::{
+     MemoryPressureLevel, current_phys_footprint, live_reserve, physical_memory_bytes,
+@@ -160,6 +160,17 @@ pub(crate) fn reclaim_memory(
+         }
+     }
+ 
++    // Step 3b: under critical pressure halve routed-expert slots (between generations: safe).
++    if hard
++        && rt.expert_offload
++        && let Some((_, ne, cap)) = rt.model.expert_residency()
++        && cap > expert_floor(ne)
++        && rt.model.set_expert_capacity(&rt.backend, (cap / 2).max(expert_floor(ne))).is_ok()
++    {
++        rt.backend.clear_cache();
++        rt.expert_sizer.note_shrink(u64::try_from(rt.started.elapsed().as_millis()).unwrap_or(u64::MAX));
++    }
++
+     // Step 4: drop older unshared rewind checkpoints while keeping every HotLive slot alive.
+     stats.checkpoints_trimmed = rt.hot_pool.trim_checkpoints_all();
+     if stats.checkpoints_trimmed > 0 {
+@@ -327,8 +338,16 @@ pub(crate) fn relieve(
+     store: &mut HypicStore,
+     media_cache: &mut MediaCache,
+     hot_pool: &mut HotSessionPool,
++    model: &Qwen4MoeModel,
+ ) {
+     match step {
++        ReliefStep::Experts => {
++            // Applied by each layer at its next forward, so a running generation keeps going
++            // on the slower slot path instead of being stopped.
++            if let Some((_, ne, cap)) = model.expert_residency() {
++                request_shrink((cap / 2).max(expert_floor(ne)));
++            }
++        }
+         ReliefStep::CacheFlush => {
+             let _ = store.drain_completed_ssd_writes();
+         }
+@@ -349,6 +368,50 @@ pub(crate) fn relieve(
+     tracing::info!(?step, "released memory during generation");
+ }
+ 
++/// Smallest expert tier per layer.
++pub(crate) fn expert_floor(num_experts: usize) -> usize {
++    (num_experts / EXPERT_MIN_DIVISOR).max(1)
++}
++
++/// `true` when routed experts cannot be shrunk any further (or are not offloadable).
++pub(crate) fn experts_at_floor(model: &Qwen4MoeModel) -> bool {
++    model
++        .expert_residency()
++        .is_none_or(|(_, ne, cap)| cap <= expert_floor(ne))
++}
++
++/// Sizes routed-expert residency from live headroom at the start of a turn. Shrinks at once;
++/// grows (re-reading experts from the read-only checkpoint) only here, when a request is about
++/// to use them, after a quiet period and by a meaningful step. Idle never restores experts.
++pub(crate) fn resize_experts_from_headroom(rt: &mut WorkerRuntime) {
++    if !rt.expert_offload {
++        return;
++    }
++    let Some((per_index, ne, cap)) = rt.model.expert_residency() else {
++        return;
++    };
++    let Some(sample) = read_live_sample() else {
++        return;
++    };
++    let target = expert_target(
++        cap,
++        ne,
++        per_index,
++        sample.available,
++        live_reserve(physical_memory_bytes()),
++    );
++    let now_ms = u64::try_from(rt.started.elapsed().as_millis()).unwrap_or(u64::MAX);
++    if let Some(to) = rt.expert_sizer.next(cap, target, now_ms) {
++        match rt.model.set_expert_capacity(&rt.backend, to) {
++            Ok(_) => {
++                rt.backend.clear_cache();
++                tracing::info!(from = cap, to, of = ne, "expert slots resized to live headroom");
++            }
++            Err(err) => tracing::warn!(%err, "expert resize failed; keeping current slots"),
++        }
++    }
++}
++
+ /// Re-sizes the hot-session pool from live headroom before each turn (live mode only).
+ pub(crate) fn resize_pool_from_headroom(rt: &mut WorkerRuntime) {
+     if !rt.memory_guard.live_headroom() {
+diff --git a/crates/oxil-engine/src/runtime.rs b/crates/oxil-engine/src/runtime.rs
+index b6c2962..14ae9a2 100644
+--- a/crates/oxil-engine/src/runtime.rs
++++ b/crates/oxil-engine/src/runtime.rs
+@@ -23,6 +23,7 @@ use crate::reclaim::COMPACT_CEILING_IDLE_THRESHOLD_BYTES;
+ use crate::telemetry::TelemetrySink;
+ use crate::types::{EngineConfig, EngineError, LoadedModelInfo};
+ 
++#[derive(Clone)]
+ pub(crate) struct WorkerShared {
+     pub(crate) gpu_active_bytes: Arc<AtomicU64>,
+     pub(crate) vision_resident: Arc<AtomicBool>,
+@@ -42,6 +43,8 @@ pub(crate) struct WorkerRuntime {
+     pub(crate) store: HypicStore,
+     pub(crate) hot_pool: HotSessionPool,
+     pub(crate) pool_sizer: crate::live_budget::PoolSizer,
++    pub(crate) expert_sizer: crate::live_budget::ExpertSizer,
++    pub(crate) expert_offload: bool,
+     pub(crate) started: Instant,
+     pub(crate) media_cache: MediaCache,
+     pub(crate) media_cfg: MediaConfig,
+@@ -100,6 +103,13 @@ pub(crate) fn init_runtime(
+             ple_backing,
+             ple_row_cache_bytes: cfg.ple_row_cache_bytes,
+             vision_mode: requested_vision,
++            // Start at the smallest tier; the first request grows to what the headroom allows.
++            expert_capacity: if cfg.expert_offload && cfg.memory_guard.live_headroom() {
++                crate::live_budget::EXPERT_START_SLOTS
++            } else {
++                usize::MAX
++            },
++            ..Qwen4LoadOptions::default()
+         },
+         cfg.enable_mtp,
+     )?;
+@@ -182,6 +192,8 @@ pub(crate) fn init_runtime(
+             cfg.hot_pool_max_checkpoints,
+         ),
+         pool_sizer: crate::live_budget::PoolSizer::default(),
++        expert_sizer: crate::live_budget::ExpertSizer::default(),
++        expert_offload: cfg.expert_offload && cfg.memory_guard.live_headroom(),
+         started: Instant::now(),
+         media_cache: MediaCache::new(shared.cached_visual_keys),
+         media_cfg: MediaConfig {
+diff --git a/crates/oxil-engine/src/types.rs b/crates/oxil-engine/src/types.rs
+index 36cb9e5..09e8652 100644
+--- a/crates/oxil-engine/src/types.rs
++++ b/crates/oxil-engine/src/types.rs
+@@ -80,6 +80,12 @@ pub struct EngineConfig {
+     pub hot_pool_max_checkpoints: usize,
+     /// Process / GPU memory guard enforced before admitting requests.
+     pub memory_guard: MemoryGuard,
++    /// Stream routed experts from the read-only checkpoint into bounded per-layer slots, sized
++    /// from live headroom (requires live headroom; otherwise all experts stay resident).
++    pub expert_offload: bool,
++    /// Unload the model after this many seconds without a request (`0` = never). It is loaded
++    /// again by the next real request; nothing wakes up to check.
++    pub idle_unload_secs: u64,
+ }
+ 
+ /// Static metadata about the loaded model exposed to `/health` and `/v1/models`.
+diff --git a/crates/oxil-engine/src/worker.rs b/crates/oxil-engine/src/worker.rs
+index 5e73b43..d9a73c9 100644
+--- a/crates/oxil-engine/src/worker.rs
++++ b/crates/oxil-engine/src/worker.rs
+@@ -20,10 +20,11 @@ use crate::hot_prefill::{run_adaptive_prefill, save_hot_session};
+ use crate::media_cache::{prepare_multimodal_inputs, run_multimodal_prefill};
+ use crate::media_predecode::predecode_uncached_media;
+ use crate::memory::{MemoryGuard, MemoryPressureLevel, current_phys_footprint};
+-use crate::live_budget::{Relief, ReliefAction};
++use crate::live_budget::{Relief, ReliefAction, ReliefStep};
+ use crate::reclaim::{
+     evict_vision_if_tight_after_encode, finish_turn_housekeeping, measure_and_publish,
+-    reclaim_memory, relieve, resize_pool_from_headroom,
++    experts_at_floor, reclaim_memory, relieve, resize_experts_from_headroom,
++    resize_pool_from_headroom,
+ };
+ use crate::runtime::{InitResult, WorkerJoinGuard, WorkerRuntime, WorkerShared, init_runtime};
+ use crate::sampler::TokenSampler;
+@@ -268,8 +269,8 @@ fn worker_main(
+     init_tx: &std::sync::mpsc::SyncSender<Result<InitResult, EngineError>>,
+     shared: WorkerShared,
+ ) {
+-    let init_res = init_runtime(cfg, shared);
+-    let mut rt = match init_res {
++    let init_res = init_runtime(cfg, shared.clone());
++    let first = match init_res {
+         Ok((runtime, init)) => {
+             let _ = init_tx.send(Ok(init));
+             runtime
+@@ -279,8 +280,55 @@ fn worker_main(
+             return;
+         }
+     };
++    let mut loaded = Some(first);
++    let idle = (cfg.idle_unload_secs > 0).then(|| Duration::from_secs(cfg.idle_unload_secs));
++    let Ok(waiter) = tokio::runtime::Builder::new_current_thread().enable_time().build() else {
++        return;
++    };
+ 
+-    while let Some(cmd) = cmd_rx.blocking_recv() {
++    loop {
++        // A single timer armed only while the model is loaded and idle: no polling, and the
++        // process is not woken again after the unload until a real request arrives.
++        let next = match (idle, loaded.is_some()) {
++            (Some(limit), true) => {
++                match waiter.block_on(async { tokio::time::timeout(limit, cmd_rx.recv()).await }) {
++                    Ok(cmd) => cmd,
++                    Err(_) => {
++                        if let Some(gone) = loaded.take() {
++                            let mut gone = gone;
++                            let _ = gone.store.flush_ssd();
++                            gone.backend.clear_cache();
++                            drop(gone);
++                            shared.gpu_active_bytes.store(0, Ordering::Relaxed);
++                            tracing::info!(idle_secs = limit.as_secs(), "model unloaded after idle");
++                        }
++                        continue;
++                    }
++                }
++            }
++            _ => waiter.block_on(cmd_rx.recv()),
++        };
++        let Some(cmd) = next else { break };
++        if loaded.is_none() {
++            if let WorkerCmd::Reclaim { reply, .. } = cmd {
++                let _ = reply.send((ByteBudget(0), current_phys_footprint()));
++                continue;
++            }
++            match init_runtime(cfg, shared.clone()) {
++                Ok((runtime, _)) => {
++                    tracing::info!("model loaded for a new request");
++                    loaded = Some(runtime);
++                }
++                Err(err) => {
++                    if let WorkerCmd::Chat(job) = cmd {
++                        let _ = job.events_tx.send(GenerationEvent::Error(err));
++                        shared.queued_chats.fetch_sub(1, Ordering::AcqRel);
++                    }
++                    continue;
++                }
++            }
++        }
++        let Some(rt) = loaded.as_mut() else { continue };
+         match cmd {
+             WorkerCmd::Reclaim { hard, reply } => {
+                 if reply.is_closed() {
+@@ -289,7 +337,7 @@ fn worker_main(
+                         continue;
+                     }
+                 }
+-                let stats = reclaim_memory(&mut rt, hard, false, 0);
++                let stats = reclaim_memory(rt, hard, false, 0);
+                 let _ = reply.send((stats.gpu_after, stats.phys_after));
+             }
+             WorkerCmd::Chat(mut job) => {
+@@ -300,14 +348,14 @@ fn worker_main(
+                 let mut turn_had_media = false;
+                 let mut housekeeping_done = false;
+                 if let Err(err) = execute_chat_job(
+-                    &mut rt,
++                    rt,
+                     &mut job,
+                     &mut turn_had_media,
+                     &mut housekeeping_done,
+                     &mut queue_guard,
+                 ) {
+                     if !housekeeping_done {
+-                        finish_turn_housekeeping(&mut rt, turn_had_media, false);
++                        finish_turn_housekeeping(rt, turn_had_media, false);
+                     }
+                     queue_guard.release();
+                     let _ = job.events_tx.send(GenerationEvent::Error(err));
+@@ -315,7 +363,9 @@ fn worker_main(
+             }
+         }
+     }
+-    let _ = rt.store.flush_ssd();
++    if let Some(rt) = loaded.as_mut() {
++        let _ = rt.store.flush_ssd();
++    }
+ }
+ 
+ #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+@@ -333,6 +383,7 @@ fn execute_chat_job(
+     let t_start = Instant::now();
+     let queue_wait_ms = t_start.duration_since(job.submitted_at).as_secs_f64() * 1_000.0;
+ 
++    resize_experts_from_headroom(rt);
+     resize_pool_from_headroom(rt);
+     let has_req_media = !collect_message_media(&req.messages).is_empty();
+     let (gpu_now, phys_now) = (rt.backend.memory_stats().active, current_phys_footprint());
+@@ -450,15 +501,21 @@ fn execute_chat_job(
+             return true;
+         }
+         let (gpu, phys) = (rt.backend.memory_stats().active, current_phys_footprint());
+-        match relief.on_level(guard.evaluate(gpu, phys), now_ms) {
++        match relief.on_level(guard.evaluate(gpu, phys), now_ms, experts_at_floor(&rt.model)) {
+             ReliefAction::Nothing => true,
+             ReliefAction::Step(step) => {
++                if step == ReliefStep::Experts {
++                    rt.expert_sizer.note_shrink(
++                        u64::try_from(rt.started.elapsed().as_millis()).unwrap_or(u64::MAX),
++                    );
++                }
+                 relieve(
+                     step,
+                     &rt.backend,
+                     &mut rt.store,
+                     &mut rt.media_cache,
+                     &mut rt.hot_pool,
++                    &rt.model,
+                 );
+                 true
+             }
+diff --git a/crates/oxil-models/src/lib.rs b/crates/oxil-models/src/lib.rs
+index f961209..bd25605 100644
+--- a/crates/oxil-models/src/lib.rs
++++ b/crates/oxil-models/src/lib.rs
+@@ -45,6 +45,7 @@ pub use mmap_file::{MmapFile, MmapTensor2D, PreadFile, SafetensorsMmap, TensorMe
+ pub use mmap_weights::{MmapQuantizedTable, gather_sharded_rows};
+ pub use pretokenize::Utf8StreamDecoder;
+ pub use qwen4::{
++    ExpertStats, clear_expert_shrink, expert_stats, request_shrink,
+     AttentionLayerCache, COMPACT_VISION_IDLE_TURNS, DEFAULT_PLE_ROW_CACHE_BYTES, DFlash2DraftModel,
+     DFlashConfig, DFlashKvRing, DFlashKvSnap, DFlashTapMode, GdnLayerCache, HotMtpSnap,
+     HotMtpState, HotSessionSnapshot, HypicPrefillReport, HypicRecordStats, KvQuantMode, LayerCache,
+diff --git a/crates/oxil-models/src/mmap_file.rs b/crates/oxil-models/src/mmap_file.rs
+index 69f4cac..9625374 100644
+--- a/crates/oxil-models/src/mmap_file.rs
++++ b/crates/oxil-models/src/mmap_file.rs
+@@ -311,12 +311,28 @@ impl SafetensorsMmap {
+             .tensors
+             .get(key)
+             .ok_or_else(|| ModelError::MissingWeight(key.to_owned()))?;
+-        let [num_rows, cols] = meta.shape.as_slice() else {
++        if meta.shape.len() != 2 {
+             return Err(ModelError::InvalidShape(format!(
+                 "expected 2D tensor for '{key}', got shape {:?}",
+                 meta.shape
+             )));
++        }
++        self.view_rows(key)
++    }
++
++    /// Builds an O(1) row view over `shape[0]`, flattening trailing dims (e.g. one `MoE` expert).
++    pub fn view_rows(&self, key: &str) -> Result<MmapTensor2D, ModelError> {
++        let meta = self
++            .tensors
++            .get(key)
++            .ok_or_else(|| ModelError::MissingWeight(key.to_owned()))?;
++        let Some((num_rows, rest)) = meta.shape.split_first().filter(|(_, r)| !r.is_empty()) else {
++            return Err(ModelError::InvalidShape(format!(
++                "expected >=2D tensor for '{key}', got shape {:?}",
++                meta.shape
++            )));
+         };
++        let cols = rest.iter().product::<usize>();
+         let dtype = meta.dtype.ok_or_else(|| {
+             ModelError::InvalidShape(format!(
+                 "unsupported safetensors dtype '{}' for '{key}'",
+@@ -330,9 +346,10 @@ impl SafetensorsMmap {
+             file: Arc::clone(&self.file),
+             file_start: meta.file_start,
+             num_rows: *num_rows,
+-            cols: *cols,
++            cols,
+             row_bytes,
+             dtype,
++            row_dims: rest.to_vec(),
+         })
+     }
+ }
+@@ -399,9 +416,16 @@ pub struct MmapTensor2D {
+     cols: usize,
+     row_bytes: usize,
+     dtype: RawDType,
++    row_dims: Vec<usize>,
+ }
+ 
+ impl MmapTensor2D {
++    /// Original trailing dims of one row (`shape[1..]`).
++    #[must_use]
++    pub fn row_dims(&self) -> &[usize] {
++        &self.row_dims
++    }
++
+     /// Number of rows (`shape[0]`).
+     #[must_use]
+     pub const fn num_rows(&self) -> usize {
+@@ -439,6 +463,13 @@ impl MmapTensor2D {
+         Ok(&self.file.as_bytes()[start..end])
+     }
+ 
++    /// Reads every row into one host buffer via a single large `pread`.
++    pub fn read_all(&self) -> Result<Vec<u8>, ModelError> {
++        let mut out = vec![0u8; self.num_rows * self.row_bytes];
++        self.file.read_exact_at(self.file_start, &mut out)?;
++        Ok(out)
++    }
++
+     /// Reads `row` into `dst` (`dst.len() == self.row_bytes()`) via concurrent-friendly `pread`.
+     pub fn read_row_into(&self, row: usize, dst: &mut [u8]) -> Result<(), ModelError> {
+         if row >= self.num_rows {
+diff --git a/crates/oxil-models/src/qwen4/expert_slots.rs b/crates/oxil-models/src/qwen4/expert_slots.rs
+new file mode 100644
+index 0000000..f19bc8f
+--- /dev/null
++++ b/crates/oxil-models/src/qwen4/expert_slots.rs
+@@ -0,0 +1,746 @@
++//! Low-memory `MoE` expert residency: a bounded per-layer slot pool streamed from the read-only
++//! checkpoint.
++//!
++//! Follows oMLX's Apache-2.0 `patches/moe_expert_offload.py` `ExpertCache` design: one `[C, ...]`
++//! slot tensor per projection, an expert→slot map with LRFU replacement, and positional `pread`
++//! of single experts straight from the original `.safetensors` shards (never rewritten, never
++//! copied to disk). Full residency (all experts, fused Metal decode kernel) stays the fast path;
++//! slots are only used when the host needs the RAM.
++
++use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
++
++use oxil_backend::{MlxBackend, Tensor, TensorShape};
++
++use crate::ModelError;
++use crate::config::QuantizationMap;
++use crate::mmap_file::MmapTensor2D;
++use crate::weights::WeightStore;
++use crate::weights_fuse::{SwitchLinearWeights, fuse_switch_linears_along_rows};
++
++static HITS: AtomicU64 = AtomicU64::new(0);
++static MISSES: AtomicU64 = AtomicU64::new(0);
++static READ_BYTES: AtomicU64 = AtomicU64::new(0);
++/// Shrink-only capacity request applied by each layer at its next forward (`0` = none).
++static SHRINK_TO: AtomicUsize = AtomicUsize::new(0);
++
++/// Cumulative expert slot statistics (process lifetime).
++#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
++pub struct ExpertStats {
++    /// Routed experts already resident in a slot.
++    pub hits: u64,
++    /// Routed experts streamed from the checkpoint into a slot.
++    pub misses: u64,
++    /// Bytes read from the checkpoint for misses and full reloads.
++    pub read_bytes: u64,
++}
++
++/// Returns cumulative slot hit/miss/read counters.
++#[must_use]
++pub fn expert_stats() -> ExpertStats {
++    ExpertStats {
++        hits: HITS.load(Ordering::Relaxed),
++        misses: MISSES.load(Ordering::Relaxed),
++        read_bytes: READ_BYTES.load(Ordering::Relaxed),
++    }
++}
++
++/// Asks every offloadable layer to shrink to at most `capacity` experts at its next forward,
++/// so a running generation releases RAM at a layer boundary (growth only happens between turns).
++pub fn request_shrink(capacity: usize) {
++    SHRINK_TO.store(capacity, Ordering::Release);
++}
++
++pub(crate) fn pending_shrink() -> usize {
++    SHRINK_TO.load(Ordering::Acquire)
++}
++
++/// Drops any pending shrink request (after residency was set explicitly).
++pub fn clear_shrink() {
++    SHRINK_TO.store(0, Ordering::Release);
++}
++
++struct ProjRows {
++    w: MmapTensor2D,
++    s: MmapTensor2D,
++    b: MmapTensor2D,
++}
++
++impl ProjRows {
++    fn open(store: &mut WeightStore, prefix: &str) -> Result<Self, ModelError> {
++        Ok(Self {
++            w: store.open_mmap_rows(&format!("{prefix}.weight"))?,
++            s: store.open_mmap_rows(&format!("{prefix}.scales"))?,
++            b: store.open_mmap_rows(&format!("{prefix}.biases"))?,
++        })
++    }
++
++    fn bytes(&self) -> usize {
++        self.w.row_bytes() + self.s.row_bytes() + self.b.row_bytes()
++    }
++
++    fn load_full(
++        &self,
++        backend: &MlxBackend,
++        bits: i32,
++        group_size: i32,
++    ) -> Result<SwitchLinearWeights, ModelError> {
++        let up = |t: &MmapTensor2D| -> Result<Tensor, ModelError> {
++            let raw = t.read_all()?;
++            READ_BYTES.fetch_add(raw.len() as u64, Ordering::Relaxed);
++            let mut dims = vec![t.num_rows()];
++            dims.extend_from_slice(t.row_dims());
++            Ok(backend.tensor_from_raw_bytes(&raw, &TensorShape::new(dims), t.dtype())?)
++        };
++        Ok(SwitchLinearWeights::Quantized {
++            weight: up(&self.w)?,
++            scales: up(&self.s)?,
++            biases: Some(up(&self.b)?),
++            bits,
++            group_size,
++            mode: "affine".into(),
++        })
++    }
++}
++
++/// Read-only handles to one layer's stacked `switch_mlp` experts inside the checkpoint shards.
++pub(crate) struct ExpertSource {
++    gate: ProjRows,
++    up: ProjRows,
++    down: ProjRows,
++    gu_q: (i32, i32),
++    dn_q: (i32, i32),
++}
++
++impl ExpertSource {
++    /// Opens `{prefix}.switch_mlp.*` as zero-copy row views; `None` unless affine-quantized.
++    pub(crate) fn open(
++        store: &mut WeightStore,
++        prefix: &str,
++        quant: &QuantizationMap,
++    ) -> Result<Option<Self>, ModelError> {
++        let gate_key = format!("{prefix}.switch_mlp.gate_proj");
++        if !store.contains(&format!("{gate_key}.biases")) {
++            return Ok(None);
++        }
++        let spec = |k: &str| quant.resolve(k).map(|q| (q.bits, q.group_size, q.mode.clone()));
++        let gq = spec(&gate_key);
++        let uq = spec(&format!("{prefix}.switch_mlp.up_proj"));
++        let dq = spec(&format!("{prefix}.switch_mlp.down_proj"));
++        let (Some(gq), Some(uq), Some(dq)) = (gq, uq, dq) else {
++            return Ok(None);
++        };
++        if gq != uq || gq.2 != "affine" || dq.2 != "affine" {
++            return Ok(None);
++        }
++        Ok(Some(Self {
++            gate: ProjRows::open(store, &gate_key)?,
++            up: ProjRows::open(store, &format!("{prefix}.switch_mlp.up_proj"))?,
++            down: ProjRows::open(store, &format!("{prefix}.switch_mlp.down_proj"))?,
++            gu_q: (i32::from(gq.0), i32::from(gq.1)),
++            dn_q: (i32::from(dq.0), i32::from(dq.1)),
++        }))
++    }
++
++    pub(crate) fn num_experts(&self) -> usize {
++        self.gate.w.num_rows()
++    }
++
++    /// Bytes one expert occupies in RAM (gate + up + down, weights + scales + biases).
++    pub(crate) fn expert_bytes(&self) -> usize {
++        self.gate.bytes() + self.up.bytes() + self.down.bytes()
++    }
++
++    /// Reloads all experts from the checkpoint into fused `(gate_up, down)` tensors.
++    pub(crate) fn load_full(
++        &self,
++        backend: &MlxBackend,
++    ) -> Result<(SwitchLinearWeights, SwitchLinearWeights), ModelError> {
++        let (gb, gg) = self.gu_q;
++        let gate = self.gate.load_full(backend, gb, gg)?;
++        let up = self.up.load_full(backend, gb, gg)?;
++        let gu = fuse_switch_linears_along_rows(backend, gate, up)?;
++        let dn = self.down.load_full(backend, self.dn_q.0, self.dn_q.1)?;
++        let mut ev = backend.eval_batch();
++        dn.push_eval(&mut ev);
++        ev.eval()?;
++        Ok((gu, dn))
++    }
++}
++
++/// LRFU decay factor: balances recency and frequency (`half-life ≈ 67` forward steps).
++const LRFU_LAMBDA: f32 = 0.015;
++
++#[inline]
++fn lrfu_decay(dt: u64) -> f32 {
++    if dt == 0 {
++        1.0
++    } else {
++        (-LRFU_LAMBDA * (dt as f32)).exp2()
++    }
++}
++
++/// Lightweight per-layer expert usefulness history preserved across `Full <-> Slots` switches.
++#[derive(Clone)]
++pub(crate) struct ExpertHistory {
++    pub(crate) score: Vec<f32>,
++    pub(crate) last_tick: Vec<u64>,
++    pub(crate) tick: u64,
++}
++
++impl ExpertHistory {
++    /// Capture routes from the already-routed full prefill path, without adding
++    /// a router pass or synchronizing the fused decode fast path.
++    pub(crate) fn observe_prefill(&mut self, ids: &[i64]) {
++        self.tick += 1;
++        let mut counts = vec![0u32; self.score.len()];
++        for &id in ids {
++            if let Ok(e) = usize::try_from(id) {
++                if let Some(c) = counts.get_mut(e) { *c = c.saturating_add(1); }
++            }
++        }
++        for (e, count) in counts.into_iter().enumerate().filter(|(_, n)| *n > 0) {
++            self.score[e] = count as f32 + self.score[e] * lrfu_decay(self.tick.saturating_sub(self.last_tick[e]));
++            self.last_tick[e] = self.tick;
++        }
++    }
++
++    pub(crate) fn new(num_experts: usize) -> Self {
++        Self { score:vec![0.0;num_experts], last_tick:vec![0;num_experts], tick:0 }
++    }
++
++    pub(crate) fn top_experts(&self, num_experts: usize, count: usize) -> Vec<usize> {
++        let mut order: Vec<usize> = (0..num_experts).collect();
++        order.sort_by(|&a, &b| {
++            let sa = self.score.get(a).copied().unwrap_or(0.0)
++                * lrfu_decay(self.tick.saturating_sub(self.last_tick.get(a).copied().unwrap_or(0)));
++            let sb = self.score.get(b).copied().unwrap_or(0.0)
++                * lrfu_decay(self.tick.saturating_sub(self.last_tick.get(b).copied().unwrap_or(0)));
++            sb.total_cmp(&sa)
++                .then_with(|| self.last_tick.get(b).cmp(&self.last_tick.get(a)))
++                .then_with(|| a.cmp(&b))
++        });
++        order.truncate(count.min(num_experts));
++        order
++    }
++}
++
++/// `[C, ...]` slot tensors plus the expert↔slot map with adaptive LRFU replacement.
++pub(crate) struct SlotPool {
++    /// `[gu_w, gu_s, gu_b, dn_w, dn_s, dn_b]`; `None` only transiently during in-place updates.
++    t: [Option<Tensor>; 6],
++    slot_of: Vec<i32>,
++    expert_of: Vec<i32>,
++    last_use: Vec<u64>,
++    score: Vec<f32>,
++    last_tick: Vec<u64>,
++    tick: u64,
++}
++
++fn dims_of(t: &MmapTensor2D, rows_mul: usize, slots: usize) -> Vec<usize> {
++    let mut d = vec![slots];
++    d.extend_from_slice(t.row_dims());
++    if let Some(r) = d.get_mut(1) {
++        *r *= rows_mul;
++    }
++    d
++}
++
++fn i32s(d: &[usize]) -> Result<Vec<i32>, ModelError> {
++    d.iter()
++        .map(|&x| i32::try_from(x).map_err(|_| ModelError::InvalidShape("dim overflows i32".into())))
++        .collect()
++}
++
++/// Map canonical expert IDs to resident slots or appended checkpoint rows.
++fn restoration_order(slot_of: &[i32], capacity: usize) -> Result<(Vec<usize>, Vec<i32>), ModelError> {
++    let mut missing = Vec::new();
++    let mut order = Vec::with_capacity(slot_of.len());
++    for (expert, &slot) in slot_of.iter().enumerate() {
++        let row = if slot >= 0 {
++            if slot as usize >= capacity {
++                return Err(ModelError::InvalidShape("expert slot out of bounds".into()));
++            }
++            slot as usize
++        } else {
++            let row = capacity + missing.len();
++            missing.push(expert);
++            row
++        };
++        order.push(i32::try_from(row).map_err(|_| ModelError::InvalidShape("slot overflow".into()))?);
++    }
++    Ok((missing, order))
++}
++
++/// Read only requested expert rows, packing fused gate/up in the same layout as Full.
++fn read_expert_rows(
++    backend: &MlxBackend,
++    rows: &[&MmapTensor2D],
++    experts: &[usize],
++) -> Result<Tensor, ModelError> {
++    let rb = rows[0].row_bytes();
++    let stride = rb * rows.len();
++    let mut buf = vec![0u8; stride * experts.len()];
++    // pread is concurrency-safe: split the missing experts over a few scoped threads so the
++    // synchronous restore path is not bound by one serial read stream.
++    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 8).min(experts.len().max(1));
++    let per = experts.len().div_ceil(threads).max(1);
++    std::thread::scope(|sc| -> Result<(), ModelError> {
++        let handles: Vec<_> = buf.chunks_mut(per * stride).zip(experts.chunks(per)).map(|(chunk, ids)| {
++            sc.spawn(move || -> Result<(), ModelError> {
++                for (i, &expert) in ids.iter().enumerate() {
++                    for (j, row) in rows.iter().enumerate() {
++                        let offset = i * stride + j * rb;
++                        row.read_row_into(expert, &mut chunk[offset..offset + rb])?;
++                    }
++                }
++                Ok(())
++            })
++        }).collect();
++        for h in handles {
++            h.join().map_err(|_| ModelError::InvalidShape("expert read thread panicked".into()))??;
++        }
++        Ok(())
++    })?;
++    READ_BYTES.fetch_add(buf.len() as u64, Ordering::Relaxed);
++    let dims = dims_of(rows[0], rows.len(), experts.len());
++    Ok(backend.tensor_from_raw_bytes(&buf, &TensorShape::new(dims), rows[0].dtype())?)
++}
++
++impl SlotPool {
++    pub(crate) fn new(
++        backend: &MlxBackend,
++        src: &ExpertSource,
++        capacity: usize,
++    ) -> Result<Self, ModelError> {
++        let specs: [(&MmapTensor2D, usize); 6] = [
++            (&src.gate.w, 2),
++            (&src.gate.s, 2),
++            (&src.gate.b, 2),
++            (&src.down.w, 1),
++            (&src.down.s, 1),
++            (&src.down.b, 1),
++        ];
++        let mut t: [Option<Tensor>; 6] = Default::default();
++        let mut ev = backend.eval_batch();
++        for (slot, (rows, mul)) in t.iter_mut().zip(specs) {
++            let dims = dims_of(rows, mul, capacity);
++            let zeros = vec![0u8; rows.row_bytes() * mul * capacity];
++            let tensor =
++                backend.tensor_from_raw_bytes(&zeros, &TensorShape::new(dims), rows.dtype())?;
++            ev.push(&tensor);
++            *slot = Some(tensor);
++        }
++        ev.eval()?;
++        Ok(Self {
++            t,
++            slot_of: vec![-1; src.num_experts()],
++            expert_of: vec![-1; capacity],
++            last_use: vec![0; capacity],
++            score: vec![0.0; src.num_experts()],
++            last_tick: vec![0; src.num_experts()],
++            tick: 0,
++        })
++    }
++
++    pub(crate) fn snapshot_history(&self) -> ExpertHistory {
++        ExpertHistory {
++            score: self.score.clone(),
++            last_tick: self.last_tick.clone(),
++            tick: self.tick,
++        }
++    }
++
++    /// Shrinks an existing `SlotPool` to `new_cap < old_cap`, keeping the highest-value resident
++    /// experts in RAM without reading from disk.
++    pub(crate) fn shrink_from(
++        backend: &MlxBackend,
++        old: &mut Self,
++        new_cap: usize,
++    ) -> Result<Self, ModelError> {
++        let old_cap = old.capacity();
++        let mut ranked: Vec<(usize, bool, f32, u64)> = (0..old_cap)
++            .map(|s| {
++                let oe = old.expert_of[s];
++                if let Ok(e) = usize::try_from(oe) {
++                    let cur = old.score[e] * lrfu_decay(old.tick.saturating_sub(old.last_tick[e]));
++                    (s, true, cur, old.last_use[s])
++                } else {
++                    (s, false, 0.0, 0)
++                }
++            })
++            .collect();
++        ranked.sort_by(|a, b| {
++            b.1.cmp(&a.1)
++                .then_with(|| b.2.total_cmp(&a.2))
++                .then_with(|| b.3.cmp(&a.3))
++        });
++        ranked.truncate(new_cap);
++        ranked.sort_unstable_by_key(|r| r.0);
++
++        let idx_i32: Vec<i32> = ranked
++            .iter()
++            .map(|r| i32::try_from(r.0).unwrap_or(0))
++            .collect();
++        let idx_t = backend.tensor_from_i32(&idx_i32, &TensorShape::new(vec![new_cap]))?;
++        let mut t: [Option<Tensor>; 6] = Default::default();
++        let mut ev = backend.eval_batch();
++        for (dst, src_opt) in t.iter_mut().zip(old.t.iter()) {
++            let src_t = src_opt
++                .as_ref()
++                .ok_or_else(|| ModelError::InvalidShape("slot tensor missing".into()))?;
++            let sub = backend.take_axis(src_t, &idx_t, 0)?;
++            ev.push(&sub);
++            *dst = Some(sub);
++        }
++        ev.eval()?;
++
++        let mut slot_of = vec![-1; old.slot_of.len()];
++        let mut expert_of = vec![-1; new_cap];
++        let mut last_use = vec![0; new_cap];
++        for (new_s, &(old_s, occ, _, lu)) in ranked.iter().enumerate() {
++            if occ && let Ok(e) = usize::try_from(old.expert_of[old_s]) {
++                expert_of[new_s] = old.expert_of[old_s];
++                slot_of[e] = i32::try_from(new_s).unwrap_or(-1);
++                last_use[new_s] = lu;
++            }
++        }
++        Ok(Self {
++            t,
++            slot_of,
++            expert_of,
++            last_use,
++            score: old.score.clone(),
++            last_tick: old.last_tick.clone(),
++            tick: old.tick,
++        })
++    }
++
++    /// Grows an existing `SlotPool` to `new_cap > old_cap`, keeping all warm resident experts.
++    pub(crate) fn grow_from(
++        backend: &MlxBackend,
++        src: &ExpertSource,
++        old: &mut Self,
++        new_cap: usize,
++    ) -> Result<Self, ModelError> {
++        let old_cap = old.capacity();
++        let mut t: [Option<Tensor>; 6] = Default::default();
++        let mut ev = backend.eval_batch();
++        for (dst, old_tensor) in t.iter_mut().zip(old.t.iter()) {
++            let old_tensor = old_tensor.as_ref()
++                .ok_or_else(|| ModelError::InvalidShape("slot tensor missing".into()))?;
++            let mut dims = i32s(&old_tensor.shape())?;
++            dims[0] = i32::try_from(new_cap - old_cap)
++                .map_err(|_| ModelError::InvalidShape("slot overflow".into()))?;
++            let added = backend.zeros_like_dtype(&dims, old_tensor)?;
++            let next = backend.concat2(old_tensor, &added, 0)?;
++            ev.push(&next);
++            *dst = Some(next);
++        }
++        ev.eval()?;
++        let mut new_pool = Self {
++            t,
++            slot_of: vec![-1; src.num_experts()],
++            expert_of: vec![-1; new_cap],
++            last_use: vec![0; new_cap],
++            score: Vec::new(), last_tick: Vec::new(), tick: 0,
++        };
++        new_pool.expert_of[..old_cap].copy_from_slice(&old.expert_of);
++        new_pool.last_use[..old_cap].copy_from_slice(&old.last_use);
++        new_pool.slot_of.clone_from(&old.slot_of);
++        new_pool.score.clone_from(&old.score);
++        new_pool.last_tick.clone_from(&old.last_tick);
++        new_pool.tick = old.tick;
++        Ok(new_pool)
++    }
++
++    /// Restore the fused full-resident path without throwing away warm slot weights.
++    /// Append only checkpoint misses, then gather in canonical expert-ID order.
++    /// The old pool remains valid until all six projections have been materialized.
++    pub(crate) fn restore_full(
++        &self,
++        backend: &MlxBackend,
++        src: &ExpertSource,
++    ) -> Result<(SwitchLinearWeights, SwitchLinearWeights), ModelError> {
++        let (missing, order) = restoration_order(&self.slot_of, self.capacity())?;
++        if missing.len() == src.num_experts() {
++            return src.load_full(backend);
++        }
++        let indices = backend.tensor_from_i32(&order, &TensorShape::new(vec![order.len()]))?;
++        let specs: [&[&MmapTensor2D]; 6] = [
++            &[&src.gate.w, &src.up.w], &[&src.gate.s, &src.up.s],
++            &[&src.gate.b, &src.up.b], &[&src.down.w], &[&src.down.s], &[&src.down.b],
++        ];
++        let mut t: [Option<Tensor>; 6] = Default::default();
++        let mut ev = backend.eval_batch();
++        for (i, rows) in specs.into_iter().enumerate() {
++            let old = self.t[i].as_ref()
++                .ok_or_else(|| ModelError::InvalidShape("slot tensor missing".into()))?;
++            let combined = if missing.is_empty() { old.clone() } else {
++                let added = read_expert_rows(backend, rows, &missing)?;
++                backend.concat2(old, &added, 0)?
++            };
++            let next = backend.take_axis(&combined, &indices, 0)?;
++            ev.push(&next);
++            t[i] = Some(next);
++        }
++        ev.eval()?;
++        let [gw, gs, gb, dw, ds, db] = t;
++        let quant = |weight: Option<Tensor>, scales: Option<Tensor>, biases: Option<Tensor>,
++                     (bits, group_size): (i32, i32)| -> Result<SwitchLinearWeights, ModelError> {
++            let invalid = || ModelError::InvalidShape("restored projection missing".into());
++            Ok(SwitchLinearWeights::Quantized {
++                weight: weight.ok_or_else(invalid)?, scales: scales.ok_or_else(invalid)?,
++                biases: Some(biases.ok_or_else(invalid)?), bits, group_size, mode: "affine".into(),
++            })
++        };
++        Ok((quant(gw, gs, gb, src.gu_q)?, quant(dw, ds, db, src.dn_q)?))
++    }
++
++    /// Extracts `capacity` experts directly from already-resident `Full` weights without disk I/O.
++    pub(crate) fn from_full(
++        backend: &MlxBackend,
++        num_experts: usize,
++        capacity: usize,
++        gu: &SwitchLinearWeights,
++        dn: &SwitchLinearWeights,
++        history: Option<&ExpertHistory>,
++    ) -> Result<Self, ModelError> {
++        let (SwitchLinearWeights::Quantized { weight: gw, scales: gs, biases: Some(gb), .. },
++             SwitchLinearWeights::Quantized { weight: dw, scales: ds, biases: Some(db), .. }) = (gu, dn) else {
++            return Err(ModelError::InvalidShape("expected quantized full experts".into()));
++        };
++        let keep: Vec<usize> = match history {
++            Some(h) => h.top_experts(num_experts, capacity),
++            None => (0..capacity.min(num_experts)).collect(),
++        };
++        let idx_i32: Vec<i32> = keep.iter().map(|&e| i32::try_from(e).unwrap_or(0)).collect();
++        let idx_t = backend.tensor_from_i32(&idx_i32, &TensorShape::new(vec![keep.len()]))?;
++        let src_tensors = [gw, gs, gb, dw, ds, db];
++        let mut t: [Option<Tensor>; 6] = Default::default();
++        let mut ev = backend.eval_batch();
++        for (dst, src_t) in t.iter_mut().zip(src_tensors) {
++            let sub = backend.take_axis(src_t, &idx_t, 0)?;
++            ev.push(&sub);
++            *dst = Some(sub);
++        }
++        ev.eval()?;
++
++        let mut slot_of = vec![-1; num_experts];
++        let mut expert_of = vec![-1; capacity];
++        let mut last_use = vec![0; capacity];
++        let (score, last_tick, tick) = match history {
++            Some(h) => (h.score.clone(), h.last_tick.clone(), h.tick),
++            None => (vec![0.0; num_experts], vec![0; num_experts], 0),
++        };
++        for (s, &e) in keep.iter().enumerate() {
++            slot_of[e] = i32::try_from(s).unwrap_or(-1);
++            expert_of[s] = i32::try_from(e).unwrap_or(-1);
++            last_use[s] = last_tick.get(e).copied().unwrap_or(0);
++        }
++        Ok(Self {
++            t,
++            slot_of,
++            expert_of,
++            last_use,
++            score,
++            last_tick,
++            tick,
++        })
++    }
++
++    pub(crate) fn capacity(&self) -> usize {
++        self.expert_of.len()
++    }
++
++    pub(crate) fn slot_of(&self, expert: usize) -> i32 {
++        self.slot_of.get(expert).copied().unwrap_or(-1)
++    }
++
++    /// Makes every expert in `group` resident (`group.len() <= capacity`), evicting the lowest
++    /// LRFU-scored (recency + frequency) slots not needed by this group, and returns misses.
++    pub(crate) fn ensure_weighted(
++        &mut self,
++        backend: &MlxBackend,
++        src: &ExpertSource,
++        group: &[(usize, u32)],
++    ) -> Result<usize, ModelError> {
++        if group.len() > self.capacity() {
++            return Err(ModelError::InvalidShape("expert group exceeds slot capacity".into()));
++        }
++        self.tick += 1;
++        let tick = self.tick;
++        let mut misses = Vec::new();
++        for &(e, w) in group {
++            if let Some(sc) = self.score.get_mut(e) {
++                let dt = tick.saturating_sub(self.last_tick[e]);
++                *sc = (w.max(1) as f32) + (*sc) * lrfu_decay(dt);
++                self.last_tick[e] = tick;
++            }
++            match usize::try_from(self.slot_of(e)) {
++                Ok(s) => self.last_use[s] = tick,
++                Err(_) => misses.push(e),
++            }
++        }
++        HITS.fetch_add((group.len() - misses.len()) as u64, Ordering::Relaxed);
++        MISSES.fetch_add(misses.len() as u64, Ordering::Relaxed);
++        if misses.is_empty() { return Ok(0); }
++        let mut victims: Vec<_> = (0..self.capacity())
++            .filter(|&s| self.last_use[s] < tick)
++            .map(|s| {
++                let expert = self.expert_of[s];
++                let score = usize::try_from(expert).map_or(0.0, |e|
++                    self.score[e] * lrfu_decay(tick.saturating_sub(self.last_tick[e])));
++                (s, expert >= 0, score, self.last_use[s])
++            }).collect();
++        if victims.len() < misses.len() {
++            return Err(ModelError::InvalidShape("no free expert slot".into()));
++        }
++        victims.sort_unstable_by(|a, b| a.1.cmp(&b.1)
++            .then_with(|| a.2.total_cmp(&b.2))
++            .then_with(|| a.3.cmp(&b.3))
++            .then_with(|| a.0.cmp(&b.0)));
++        for (&e, &(victim, _, _, _)) in misses.iter().zip(&victims) {
++            self.write_slot(backend, src, e, victim)?;
++            if let Ok(old) = usize::try_from(self.expert_of[victim]) {
++                self.slot_of[old] = -1;
++            }
++            self.slot_of[e] = i32::try_from(victim).unwrap_or(-1);
++            self.expert_of[victim] = i32::try_from(e).unwrap_or(-1);
++            self.last_use[victim] = tick;
++        }
++        Ok(misses.len())
++    }
++
++    fn write_slot(
++        &mut self,
++        backend: &MlxBackend,
++        src: &ExpertSource,
++        expert: usize,
++        slot: usize,
++    ) -> Result<(), ModelError> {
++        let parts: [(&[&MmapTensor2D], usize); 6] = [
++            (&[&src.gate.w, &src.up.w], 0),
++            (&[&src.gate.s, &src.up.s], 1),
++            (&[&src.gate.b, &src.up.b], 2),
++            (&[&src.down.w], 3),
++            (&[&src.down.s], 4),
++            (&[&src.down.b], 5),
++        ];
++        let s = i32::try_from(slot).map_err(|_| ModelError::InvalidShape("slot overflow".into()))?;
++        for (rows, idx) in parts {
++            let dims = dims_of(rows[0], rows.len(), 1);
++            let update = read_expert_rows(backend, rows, &[expert])?;
++            let mut stop = i32s(&dims)?;
++            stop[0] = s + 1;
++            let mut start = vec![0; stop.len()];
++            start[0] = s;
++            let pool = self.t[idx]
++                .take()
++                .ok_or_else(|| ModelError::InvalidShape("slot tensor missing".into()))?;
++            self.t[idx] = Some(backend.slice_update_inplace(pool, &update, &start, &stop)?);
++        }
++        Ok(())
++    }
++
++    /// Borrows the pool as `(gate_up, down)` switch weights for `gather_qmm`.
++    pub(crate) fn weights(
++        &self,
++        src: &ExpertSource,
++    ) -> Result<(SwitchLinearWeights, SwitchLinearWeights), ModelError> {
++        let get = |i: usize| {
++            self.t[i]
++                .clone()
++                .ok_or_else(|| ModelError::InvalidShape("slot tensor missing".into()))
++        };
++        let q = |w, s, b, (bits, group_size): (i32, i32)| SwitchLinearWeights::Quantized {
++            weight: w,
++            scales: s,
++            biases: Some(b),
++            bits,
++            group_size,
++            mode: "affine".into(),
++        };
++        Ok((
++            q(get(0)?, get(1)?, get(2)?, src.gu_q),
++            q(get(3)?, get(4)?, get(5)?, src.dn_q),
++        ))
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::mmap_file::SafetensorsMmap;
++    use serde_json::json;
++
++    #[test]
++    fn prefill_history_retains_hot_experts() {
++        let mut h=ExpertHistory::new(5);
++        h.observe_prefill(&[3,3,3,1,4,4]);
++        assert_eq!(h.top_experts(5,2),vec![3,4]);
++    }
++
++    #[test]
++    fn canonical_order_preserves_noncanonical_residents_and_holes() {
++        let (missing, order) = restoration_order(&[2, -1, 0, -1, 1], 4).unwrap();
++        assert_eq!(missing, vec![1, 3]);
++        assert_eq!(order, vec![2, 4, 0, 5, 1]);
++        assert!(restoration_order(&[4], 4).is_err());
++    }
++
++    #[test]
++    fn expert_rotation_and_full_restore_metal_parity() -> Result<(), ModelError> {
++        let backend = MlxBackend::new()?;
++        // Distinct expert/projection/element values expose wrong ordering or mixing.
++        let path = std::env::temp_dir().join(format!("oxil-experts-{}.safetensors", std::process::id()));
++        let mut header = serde_json::Map::new();
++        let mut bytes = Vec::new();
++        for proj in ["g", "u", "d"] {
++            for suffix in ["w", "s", "b"] {
++                let start = bytes.len();
++                for i in 0..24 {
++                    let value = (start * 17 + i + 1) as u32;
++                    bytes.extend_from_slice(&value.to_le_bytes());
++                }
++                header.insert(format!("{proj}{suffix}"), json!({
++                    "dtype":"U32", "shape":[6,2,2], "data_offsets":[start,bytes.len()]
++                }));
++            }
++        }
++        let h = serde_json::to_vec(&header).unwrap();
++        let mut data = (h.len() as u64).to_le_bytes().to_vec();
++        data.extend_from_slice(&h); data.extend_from_slice(&bytes);
++        std::fs::write(&path, data).unwrap();
++        let mmap = SafetensorsMmap::open(&path)?;
++        let proj = |p: &str| -> Result<ProjRows, ModelError> { Ok(ProjRows {
++            w: mmap.view_rows(&format!("{p}w"))?,
++            s: mmap.view_rows(&format!("{p}s"))?,
++            b: mmap.view_rows(&format!("{p}b"))?,
++        }) };
++        let src = ExpertSource { gate:proj("g")?, up:proj("u")?, down:proj("d")?, gu_q:(4,64), dn_q:(4,64) };
++        let (gu, dn) = src.load_full(&backend)?;
++        let hist = ExpertHistory { score:vec![1.,9.,5.,2.,8.,3.], last_tick:vec![1;6], tick:1 };
++        let mut pool = SlotPool::from_full(&backend,6,4,&gu,&dn,Some(&hist))?;
++        assert_eq!(pool.expert_of,vec![1,4,2,5]);
++        pool = SlotPool::shrink_from(&backend,&mut pool,3)?;
++        assert_eq!(pool.expert_of,vec![1,4,2]);
++        pool = SlotPool::grow_from(&backend,&src,&mut pool,4)?;
++        assert_eq!(pool.expert_of,vec![1,4,2,-1]);
++        assert_eq!(pool.ensure_weighted(&backend,&src,&[(1,1),(3,2),(0,1)])?,2);
++        assert!(pool.slot_of(1)>=0 && pool.slot_of(3)>=0 && pool.slot_of(0)>=0);
++        // Four resident experts; two missing. Restoration must read only two rows per projection.
++        let before = expert_stats().read_bytes;
++        let (restored_gu, restored_dn) = pool.restore_full(&backend,&src)?;
++        assert_eq!(expert_stats().read_bytes - before,2 * src.expert_bytes() as u64);
++        for (expected, actual) in [(&gu,&restored_gu),(&dn,&restored_dn)] {
++            let (ew,es,eb,..)=expected.as_quantized_affine().unwrap();
++            let (aw,as_,ab,..)=actual.as_quantized_affine().unwrap();
++            for (e,a) in [(ew,aw),(es,as_),(eb,ab)] {
++                assert_eq!(e.shape(),a.shape());
++                assert_eq!(e.to_vec_i64()?,a.to_vec_i64()?);
++            }
++        }
++        std::fs::remove_file(path).unwrap();
++        Ok(())
++    }
++}
+diff --git a/crates/oxil-models/src/qwen4/fitq_native_e2e_tests.rs b/crates/oxil-models/src/qwen4/fitq_native_e2e_tests.rs
+index 698e62c..ca925f0 100644
+--- a/crates/oxil-models/src/qwen4/fitq_native_e2e_tests.rs
++++ b/crates/oxil-models/src/qwen4/fitq_native_e2e_tests.rs
+@@ -577,6 +577,7 @@ fn fitq_native_qwen4_4layer_e2e_mixed_moe_mmap_ple_mtp_and_l8_parity()
+             ple_backing: ResolvedPleBacking::Mmap,
+             ple_row_cache_bytes: 1024 * 1024,
+             vision_mode: ResolvedVisionMode::Off,
++            ..Qwen4LoadOptions::default()
+         },
+         true,
+     )?;
+@@ -587,6 +588,7 @@ fn fitq_native_qwen4_4layer_e2e_mixed_moe_mmap_ple_mtp_and_l8_parity()
+             ple_backing: ResolvedPleBacking::Ram,
+             ple_row_cache_bytes: 0,
+             vision_mode: ResolvedVisionMode::Off,
++            ..Qwen4LoadOptions::default()
+         },
+     )?;
+     assert!(!model_ram.ple_is_mmap());
+@@ -722,6 +724,7 @@ fn fitq_packedrow_ple_mmap_and_anti_oom_and_hybrid_guards() -> Result<(), Box<dy
+             ple_backing: ResolvedPleBacking::Mmap,
+             ple_row_cache_bytes: 512 * 1024,
+             vision_mode: ResolvedVisionMode::Off,
++            ..Qwen4LoadOptions::default()
+         },
+     )?;
+     let m_ram = Qwen4MoeModel::load_with_options(
+@@ -730,6 +733,7 @@ fn fitq_packedrow_ple_mmap_and_anti_oom_and_hybrid_guards() -> Result<(), Box<dy
+             ple_backing: ResolvedPleBacking::Ram,
+             ple_row_cache_bytes: 0,
+             vision_mode: ResolvedVisionMode::Off,
++            ..Qwen4LoadOptions::default()
+         },
+     )?;
+     let ids = [TokenId(3), TokenId(7), TokenId(11), TokenId(19)];
+@@ -773,6 +777,7 @@ fn fitq_packedrow_ple_mmap_and_anti_oom_and_hybrid_guards() -> Result<(), Box<dy
+             ple_backing: ResolvedPleBacking::Mmap,
+             ple_row_cache_bytes: 512 * 1024,
+             vision_mode: ResolvedVisionMode::Off,
++            ..Qwen4LoadOptions::default()
+         },
+     )
+     .err()
+diff --git a/crates/oxil-models/src/qwen4/mod.rs b/crates/oxil-models/src/qwen4/mod.rs
+index 404c650..d0600fb 100644
+--- a/crates/oxil-models/src/qwen4/mod.rs
++++ b/crates/oxil-models/src/qwen4/mod.rs
+@@ -24,6 +24,7 @@ mod hypic_gdn_stream;
+ mod hypic_ops;
+ mod hypic_probe;
+ mod hypic_stream;
++mod expert_slots;
+ mod moe;
+ mod mrope;
+ mod mtp;
+@@ -60,6 +61,9 @@ pub use adaptive_spec::decode_adaptive_dual_streaming;
+ pub use cache::{AttentionLayerCache, GdnLayerCache, LayerCache, Qwen4Cache};
+ pub use cache_tq4::KvQuantMode;
+ pub use dflash::DFlash2DraftModel;
++pub use expert_slots::{
++    ExpertStats, clear_shrink as clear_expert_shrink, expert_stats, request_shrink,
++};
+ pub use dflash_adaptive_l1::decode_adaptive_dflash_l1_streaming;
+ pub use dflash_config::{DFlashConfig, DFlashKvRing, DFlashKvSnap, DFlashTapMode};
+ pub use hot_mtp::{HotMtpSnap, HotMtpState};
+@@ -240,6 +244,7 @@ impl Qwen4MoeModel {
+                 &format!("{l_prefix}.mlp"),
+                 &text_cfg,
+                 quant,
++                Some(options.expert_capacity),
+             )?;
+             // Drain transient weight-fusion concat buffers per layer to stay safe on 64 GB RAM.
+             backend.clear_cache();
+@@ -311,6 +316,36 @@ impl Qwen4MoeModel {
+         Ok((model, mtp))
+     }
+ 
++    /// Sets routed-expert residency for all offloadable layers (`>= num_experts` = all resident,
++    /// fused fast path). Call only between generations. Returns total resident expert bytes.
++    pub fn set_expert_capacity(
++        &self,
++        backend: &MlxBackend,
++        capacity: usize,
++    ) -> Result<u64, ModelError> {
++        expert_slots::clear_shrink();
++        let mut total = 0u64;
++        for layer in &self.layers {
++            total += layer.mlp.set_expert_capacity(backend, capacity)? as u64;
++        }
++        Ok(total)
++    }
++
++    /// `(bytes per expert index across all offloadable layers, num_experts, current capacity)`.
++    #[must_use]
++    pub fn expert_residency(&self) -> Option<(u64, usize, usize)> {
++        let mut per_index = 0u64;
++        let mut ne = 0;
++        for layer in &self.layers {
++            if let Some((bytes, n)) = layer.mlp.expert_geometry() {
++                per_index += bytes as u64;
++                ne = n;
++            }
++        }
++        let cap = self.layers.first().map_or(0, |l| l.mlp.expert_capacity());
++        (ne > 0).then_some((per_index, ne, cap.min(ne)))
++    }
++
+     /// Returns `true` when at least one PLE layer streams rows via zero-copy `mmap`.
+     #[must_use]
+     pub fn ple_is_mmap(&self) -> bool {
+diff --git a/crates/oxil-models/src/qwen4/moe.rs b/crates/oxil-models/src/qwen4/moe.rs
+index 6d0835a..99aaf15 100644
+--- a/crates/oxil-models/src/qwen4/moe.rs
++++ b/crates/oxil-models/src/qwen4/moe.rs
+@@ -1,21 +1,36 @@
+ //! Qwen4 sparse `MoE` block with fused `gate+up` weights and `SwiGLU` Metal kernel.
+ 
+-use oxil_backend::{ComputeBackend, FitqMoeDecodeParams, MlxBackend, MoeDecodeWeights, Tensor};
++use std::sync::Mutex;
+ 
++use oxil_backend::{
++    ComputeBackend, FitqMoeDecodeParams, MlxBackend, MoeDecodeWeights, Tensor, TensorShape,
++};
++
++use super::expert_slots::{ExpertHistory, ExpertSource, SlotPool, pending_shrink};
+ use crate::ModelError;
+ use crate::config::{QuantizationMap, Qwen4MoeTextConfig};
+ use crate::fitq::TrellisWarmupSig;
+ use crate::weights::{LinearWeights, SwitchLinearWeights, WeightStore};
+ use crate::weights_fuse::{fuse_linears_along_rows, fuse_switch_linears_along_rows};
+ 
++enum Experts {
++    /// Fused `[gate_proj ; up_proj]` and `down_proj` for all experts.
++    Full(SwitchLinearWeights, SwitchLinearWeights),
++    /// Bounded per-layer slot pool streamed from the read-only checkpoint.
++    Slots(SlotPool),
++}
++
+ /// Sparse `MoE` block combining top-k routed experts with a sigmoid-gated shared expert.
+ pub struct SparseMoeLayer {
+     top_k: usize,
+     norm_topk_prob: bool,
+     router: LinearWeights,
+-    /// Fused `[switch_mlp.gate_proj ; switch_mlp.up_proj]` (`[256, 1024, 256]` Q4 gs=64).
+-    switch_gate_up: SwitchLinearWeights,
+-    switch_down: SwitchLinearWeights,
++    /// Routed experts: all resident (fused fast path) or a bounded slot pool.
++    experts: Mutex<Experts>,
++    /// Read-only checkpoint handles enabling slot streaming; `None` keeps experts fully resident.
++    source: Option<ExpertSource>,
++    /// LRFU scores preserved across `Slots <-> Full` transitions.
++    history: Mutex<Option<ExpertHistory>>,
+     /// Fused `[shared_expert.gate_proj ; shared_expert.up_proj]` (`Q8 gs=128`).
+     shared_gate_up: LinearWeights,
+     shared_down_proj: LinearWeights,
+@@ -30,36 +45,37 @@ impl SparseMoeLayer {
+         prefix: &str,
+         config: &Qwen4MoeTextConfig,
+         quant: &QuantizationMap,
++        offload_capacity: Option<usize>,
+     ) -> Result<Self, ModelError> {
++        // Slot streaming applies to plain affine-quantized `switch_mlp` checkpoints only.
++        let source = match offload_capacity {
++            Some(_) => ExpertSource::open(store, prefix, quant)?,
++            None => None,
++        };
++        let mut slot_pool = None;
++        if let (Some(src), Some(cap)) = (&source, offload_capacity)
++            && cap < src.num_experts()
++        {
++            slot_pool = Some(SlotPool::new(backend, src, cap.max(config.num_experts_per_tok))?);
++        }
+         let fitq_experts_prefix = store.fitq_names().map(|n| {
+             let trimmed = n.experts.trim_matches('.');
+             let rel = trimmed.strip_prefix("mlp.").unwrap_or(trimmed);
+             format!("{prefix}.{rel}")
+         });
+-        let fused_experts_key = format!("{prefix}.experts.gate_up_proj");
+-        let prefused_switch_prefix = format!("{prefix}.switch_mlp.gate_up_proj");
+-        let (switch_gate_up, switch_down, eval_switch_gate_up) = if let Some(ref exp_prefix) =
+-            fitq_experts_prefix
+-            && store.has_fitq_routed_experts(exp_prefix)
+-        {
+-            let (gu, dn) = store.take_fitq_routed_experts(exp_prefix, config.num_experts)?;
+-            (gu, dn, false)
+-        } else if store.contains(&fused_experts_key) {
+-            let gu = store.take_switch_linear_dense(&fused_experts_key)?;
+-            let dn = store.take_switch_linear_dense(&format!("{prefix}.experts.down_proj"))?;
+-            (gu, dn, true)
+-        } else if store.has_linear(&prefused_switch_prefix) {
+-            let gu = store.take_switch_linear(&prefused_switch_prefix, quant)?;
+-            let dn = store.take_switch_linear(&format!("{prefix}.switch_mlp.down_proj"), quant)?;
+-            (gu, dn, true)
+-        } else {
+-            let switch_gate =
+-                store.take_switch_linear(&format!("{prefix}.switch_mlp.gate_proj"), quant)?;
+-            let switch_up =
+-                store.take_switch_linear(&format!("{prefix}.switch_mlp.up_proj"), quant)?;
+-            let gu = fuse_switch_linears_along_rows(backend, switch_gate, switch_up)?;
+-            let dn = store.take_switch_linear(&format!("{prefix}.switch_mlp.down_proj"), quant)?;
+-            (gu, dn, false)
++        let (experts, eval_switch_gate_up) = match slot_pool {
++            Some(pool) => (Experts::Slots(pool), false),
++            None => {
++                let (gu, dn, ev) = Self::load_full_experts(
++                    backend,
++                    store,
++                    prefix,
++                    config,
++                    quant,
++                    fitq_experts_prefix.as_deref(),
++                )?;
++                (Experts::Full(gu, dn), ev)
++            }
+         };
+ 
+         let prefused_shared_prefix = format!("{prefix}.shared_expert.gate_up_proj");
+@@ -81,14 +97,18 @@ impl SparseMoeLayer {
+         let shared_expert_gate =
+             store.take_linear(&format!("{prefix}.shared_expert_gate"), quant)?;
+         let mut ev = backend.eval_batch();
+-        if eval_switch_gate_up {
+-            switch_gate_up.push_eval(&mut ev);
++        if let Experts::Full(gu, _) = &experts
++            && eval_switch_gate_up
++        {
++            gu.push_eval(&mut ev);
+         }
+         if eval_shared_gate_up {
+             shared_gate_up.push_eval(&mut ev);
+         }
+         router.push_eval(&mut ev);
+-        switch_down.push_eval(&mut ev);
++        if let Experts::Full(_, dn) = &experts {
++            dn.push_eval(&mut ev);
++        }
+         shared_down_proj.push_eval(&mut ev);
+         shared_expert_gate.push_eval(&mut ev);
+         ev.eval()?;
+@@ -97,34 +117,97 @@ impl SparseMoeLayer {
+             top_k: config.num_experts_per_tok,
+             norm_topk_prob: config.norm_topk_prob,
+             router,
+-            switch_gate_up,
+-            switch_down,
++            experts: Mutex::new(experts),
++            source,
++            history: Mutex::new(None),
+             shared_gate_up,
+             shared_down_proj,
+             shared_expert_gate,
+         })
+     }
+ 
++    fn load_full_experts(
++        backend: &MlxBackend,
++        store: &mut WeightStore,
++        prefix: &str,
++        config: &Qwen4MoeTextConfig,
++        quant: &QuantizationMap,
++        fitq_experts_prefix: Option<&str>,
++    ) -> Result<(SwitchLinearWeights, SwitchLinearWeights, bool), ModelError> {
++        let fused_experts_key = format!("{prefix}.experts.gate_up_proj");
++        let prefused_switch_prefix = format!("{prefix}.switch_mlp.gate_up_proj");
++        Ok(if let Some(exp_prefix) = fitq_experts_prefix
++            && store.has_fitq_routed_experts(exp_prefix)
++        {
++            let (gu, dn) = store.take_fitq_routed_experts(exp_prefix, config.num_experts)?;
++            (gu, dn, false)
++        } else if store.contains(&fused_experts_key) {
++            let gu = store.take_switch_linear_dense(&fused_experts_key)?;
++            let dn = store.take_switch_linear_dense(&format!("{prefix}.experts.down_proj"))?;
++            (gu, dn, true)
++        } else if store.has_linear(&prefused_switch_prefix) {
++            let gu = store.take_switch_linear(&prefused_switch_prefix, quant)?;
++            let dn = store.take_switch_linear(&format!("{prefix}.switch_mlp.down_proj"), quant)?;
++            (gu, dn, true)
++        } else {
++            let switch_gate =
++                store.take_switch_linear(&format!("{prefix}.switch_mlp.gate_proj"), quant)?;
++            let switch_up =
++                store.take_switch_linear(&format!("{prefix}.switch_mlp.up_proj"), quant)?;
++            let gu = fuse_switch_linears_along_rows(backend, switch_gate, switch_up)?;
++            let dn = store.take_switch_linear(&format!("{prefix}.switch_mlp.down_proj"), quant)?;
++            (gu, dn, false)
++        })
++    }
++
+     /// Runs sparse top-k expert routing and merges with the shared expert branch.
+     ///
+     /// Takes the 4-launch fused Metal decode kernel (binding `[:1]` one-expert views to avoid
+     /// MLX's 50 MB command-buffer commits) whenever `B = 1, L = 1..=8` and weights are
+     /// `{2, 3, 4, 5, 6, 8}`-bit affine.
+     pub fn forward(&self, backend: &MlxBackend, x: &Tensor) -> Result<Tensor, ModelError> {
++        let mut experts = self
++            .experts
++            .lock()
++            .map_err(|_| ModelError::InvalidShape("expert lock poisoned".into()))?;
++        let shrink = pending_shrink();
++        if shrink > 0 && self.source.is_some() && self.capacity_of(&experts) > shrink {
++            self.switch_to(backend, &mut experts, shrink)?;
++        }
++        let (gu, dn) = match &mut *experts {
++            Experts::Full(gu, dn) => (&*gu, &*dn),
++            Experts::Slots(pool) => return self.forward_slots(backend, x, pool),
++        };
+         let shape = x.shape();
+         let batch_usize = shape.first().copied().unwrap_or(1);
+         let seq_usize = shape.get(1).copied().unwrap_or(1);
+         if shape.len() == 3 && batch_usize == 1 && (1..=8).contains(&seq_usize) {
+             if self.norm_topk_prob
+-                && let Some(fused_out) = self.try_forward_decode_fused(backend, x)?
++                && let Some(fused_out) = self.try_forward_decode_fused(backend, x, gu, dn)?
+             {
+                 return Ok(fused_out);
+             }
+-            if let Some(trellis_out) = self.try_forward_trellis_decode(backend, x)? {
++            if let Some(trellis_out) = self.try_forward_trellis_decode(backend, x, gu, dn)? {
+                 return Ok(trellis_out);
+             }
+         }
+ 
++        let (indices, scores) = self.route(backend, x)?;
++        // Prefill already computes routing IDs: keep its hot experts for the first eviction.
++        if seq_usize >= 16
++            && let Some(src) = &self.source
++            && let Ok(mut history) = self.history.lock()
++        {
++            let ids = indices.to_vec_i64()?;
++            history
++                .get_or_insert_with(|| ExpertHistory::new(src.num_experts()))
++                .observe_prefill(&ids);
++        }
++        let (shared_out, shared_gate_logit) = self.shared(backend, x)?;
++        self.routed(backend, x, &indices, &scores, &shared_out, &shared_gate_logit, gu, dn)
++    }
++
++    fn route(&self, backend: &MlxBackend, x: &Tensor) -> Result<(Tensor, Tensor), ModelError> {
+         let top_k = i32::try_from(self.top_k)
+             .map_err(|_| ModelError::InvalidShape("top_k overflows i32".into()))?;
+         let gates = backend.softmax(&self.router.forward(backend, x)?, -1, true)?;
+@@ -136,56 +219,238 @@ impl SparseMoeLayer {
+         } else {
+             raw_scores
+         };
++        Ok((indices, scores))
++    }
+ 
++    fn shared(&self, backend: &MlxBackend, x: &Tensor) -> Result<(Tensor, Tensor), ModelError> {
+         let shared_gu = self.shared_gate_up.forward(backend, x)?;
+         let shared_act = backend.swiglu_split(&shared_gu)?;
+         let shared_out = self.shared_down_proj.forward(backend, &shared_act)?;
+-        let shared_gate_logit = self.shared_expert_gate.forward(backend, x)?;
++        Ok((shared_out, self.shared_expert_gate.forward(backend, x)?))
++    }
+ 
++    #[allow(clippy::too_many_arguments)]
++    fn routed(
++        &self,
++        backend: &MlxBackend,
++        x: &Tensor,
++        indices: &Tensor,
++        scores: &Tensor,
++        shared_out: &Tensor,
++        shared_gate_logit: &Tensor,
++        gu: &SwitchLinearWeights,
++        dn: &SwitchLinearWeights,
++    ) -> Result<Tensor, ModelError> {
++        let shape = x.shape();
++        let batch_usize = shape.first().copied().unwrap_or(1);
++        let seq_usize = shape.get(1).copied().unwrap_or(1);
+         let total_routes = batch_usize * seq_usize * self.top_k;
+-        if total_routes >= 64 || self.switch_gate_up.is_trellis() || self.switch_down.is_trellis() {
+-            let (sorted_x, sorted_idx, inv_order) =
+-                backend.moe_sort_tokens_with_inv(x, &indices)?;
+-            let gate_up = self
+-                .switch_gate_up
+-                .forward(backend, &sorted_x, &sorted_idx, true)?;
++        if total_routes >= 64 || gu.is_trellis() || dn.is_trellis() {
++            let (sorted_x, sorted_idx, inv_order) = backend.moe_sort_tokens_with_inv(x, indices)?;
++            let gate_up = gu.forward(backend, &sorted_x, &sorted_idx, true)?;
+             let routed_act = backend.swiglu_split(&gate_up)?;
+-            let sorted_y = self
+-                .switch_down
+-                .forward(backend, &routed_act, &sorted_idx, true)?;
++            let sorted_y = dn.forward(backend, &routed_act, &sorted_idx, true)?;
+             return Ok(backend.moe_unsort_combine_prefill(
+                 &sorted_y,
+                 &inv_order,
+-                &scores,
+-                &shared_out,
+-                &shared_gate_logit,
++                scores,
++                shared_out,
++                shared_gate_logit,
+             )?);
+         }
+ 
+         let x_exp = backend.expand_dims(&backend.expand_dims(x, -2)?, -3)?;
+-        let gate_up = self
+-            .switch_gate_up
+-            .forward(backend, &x_exp, &indices, false)?;
++        let gate_up = gu.forward(backend, &x_exp, indices, false)?;
+         let routed_act = backend.swiglu_split(&gate_up)?;
+-        let routed_out = backend.squeeze(
+-            &self
+-                .switch_down
+-                .forward(backend, &routed_act, &indices, false)?,
+-            -2,
+-        )?;
++        let routed_out = backend.squeeze(&dn.forward(backend, &routed_act, indices, false)?, -2)?;
+ 
+-        let weighted = backend.mul(&routed_out, &backend.expand_dims(&scores, -1)?)?;
++        let weighted = backend.mul(&routed_out, &backend.expand_dims(scores, -1)?)?;
+         let routed = backend.sum_axis(&weighted, -2, false)?;
+-        let shared_scale = backend.sigmoid(&shared_gate_logit)?;
+-        let shared = backend.mul(&shared_scale, &shared_out)?;
++        let shared_scale = backend.sigmoid(shared_gate_logit)?;
++        let shared = backend.mul(&shared_scale, shared_out)?;
+ 
+         Ok(backend.add(&routed, &shared)?)
+     }
+ 
++    /// Low-memory path: routes on the GPU, syncs the top-k IDs, streams missing experts into
++    /// LRU slots, then runs `gather_qmm` on slot indices. When one call routes to more unique
++    /// experts than slots (long prefill), experts are processed in slot-sized groups with masked
++    /// scores and summed, so results stay exact up to accumulation order.
++    fn forward_slots(
++        &self,
++        backend: &MlxBackend,
++        x: &Tensor,
++        pool: &mut SlotPool,
++    ) -> Result<Tensor, ModelError> {
++        let src = self
++            .source
++            .as_ref()
++            .ok_or_else(|| ModelError::InvalidShape("slot pool without source".into()))?;
++        let (indices, scores) = self.route(backend, x)?;
++        let (shared_out, shared_gate_logit) = self.shared(backend, x)?;
++        let ids: Vec<usize> = indices
++            .to_vec_i64()?
++            .into_iter()
++            .map(|v| usize::try_from(v).unwrap_or(0))
++            .collect();
++        let mut resident: Vec<(usize, u32)> = Vec::new();
++        let mut non_resident: Vec<(usize, u32)> = Vec::new();
++        let mut seen = vec![0usize; src.num_experts()];
++        for &e in &ids {
++            if let Some(pos) = seen.get_mut(e) {
++                if *pos == 0 {
++                    *pos = resident.len() + 1;
++                    resident.push((e, 1));
++                } else if let Some(entry) = resident.get_mut(*pos - 1) {
++                    entry.1 = entry.1.saturating_add(1);
++                }
++            }
++        }
++        // Process already-resident experts first (zero SSD reads, no premature eviction),
++        // then stream non-resident experts in ascending frequency order so the hottest
++        // experts land in the final group and remain resident for subsequent decode steps.
++        let all_unique = resident;
++        resident = Vec::with_capacity(all_unique.len());
++        for item in all_unique {
++            if pool.slot_of(item.0) >= 0 {
++                resident.push(item);
++            } else {
++                non_resident.push(item);
++            }
++        }
++        resident.sort_unstable_by(|a, b| b.1.cmp(&a.1));
++        non_resident.sort_unstable_by(|a, b| a.1.cmp(&b.1));
++        resident.extend(non_resident);
++        let unique = resident;
++        let idx_shape = TensorShape::new(indices.shape());
++        let groups: Vec<&[(usize, u32)]> = unique.chunks(pool.capacity().max(1)).collect();
++        let mut acc: Option<Tensor> = None;
++        for (gi, group) in groups.iter().enumerate() {
++            pool.ensure_weighted(backend, src, group)?;
++            let mut in_group = vec![false; src.num_experts()];
++            for &(e, _) in *group {
++                in_group[e] = true;
++            }
++            let mut remap = Vec::with_capacity(ids.len());
++            let mut mask = Vec::with_capacity(ids.len());
++            for &e in &ids {
++                let hit = in_group.get(e).copied().unwrap_or(false);
++                remap.push(if hit { pool.slot_of(e).max(0) } else { 0 });
++                mask.push(i32::from(hit));
++            }
++            let idx = backend.tensor_from_i32(&remap, &idx_shape)?;
++            let (gu, dn) = pool.weights(src)?;
++            if groups.len() == 1 {
++                return self.routed(backend, x, &idx, &scores, &shared_out, &shared_gate_logit, &gu, &dn);
++            }
++            let m = backend.cast_like(&backend.tensor_from_i32(&mask, &idx_shape)?, &scores)?;
++            let scores_g = backend.mul(&scores, &m)?;
++            let shared_g = if gi == 0 {
++                shared_out.clone()
++            } else {
++                let dims: Vec<i32> = shared_out.shape().iter().map(|&d| i32::try_from(d).unwrap_or(0)).collect();
++                backend.zeros_like_dtype(&dims, &shared_out)?
++            };
++            let part = self.routed(backend, x, &idx, &scores_g, &shared_g, &shared_gate_logit, &gu, &dn)?;
++            drop((gu, dn));
++            // Accumulate group partials in f32 so grouping adds no bf16 rounding.
++            let part = backend.cast_f32(&part)?;
++            let sum = match acc.take() {
++                Some(a) => backend.add(&a, &part)?,
++                None => part,
++            };
++            // Materialize before the next group overwrites slots in place.
++            let mut ev = backend.eval_batch();
++            ev.push(&sum);
++            ev.eval()?;
++            acc = Some(sum);
++        }
++        let acc = acc.ok_or_else(|| ModelError::InvalidShape("empty expert routing".into()))?;
++        Ok(backend.cast_like(&acc, x)?)
++    }
++
++    fn capacity_of(&self, experts: &Experts) -> usize {
++        match experts {
++            Experts::Slots(p) => p.capacity(),
++            Experts::Full(..) => self.source.as_ref().map_or(usize::MAX, ExpertSource::num_experts),
++        }
++    }
++
++    fn switch_to(
++        &self,
++        backend: &MlxBackend,
++        experts: &mut Experts,
++        capacity: usize,
++    ) -> Result<(), ModelError> {
++        let Some(src) = &self.source else {
++            return Ok(());
++        };
++        let ne = src.num_experts();
++        let capacity = capacity.clamp(self.top_k, ne);
++        let cur_cap = self.capacity_of(experts);
++        if capacity == cur_cap {
++            return Ok(());
++        }
++        match experts {
++            Experts::Slots(old) if capacity < ne => {
++                let next = if capacity < old.capacity() {
++                    SlotPool::shrink_from(backend, old, capacity)?
++                } else {
++                    SlotPool::grow_from(backend, src, old, capacity)?
++                };
++                *experts = Experts::Slots(next);
++                backend.clear_cache();
++            }
++            Experts::Full(gu, dn) => {
++                let hist = self.history.lock().ok().and_then(|h| h.clone());
++                let next = SlotPool::from_full(backend, ne, capacity, gu, dn, hist.as_ref())?;
++                *experts = Experts::Slots(next);
++                backend.clear_cache();
++            }
++            Experts::Slots(old) => {
++                let hist = old.snapshot_history();
++                let (gu, dn) = old.restore_full(backend, src)?;
++                if let Ok(mut h) = self.history.lock() { *h = Some(hist); }
++                *experts = Experts::Full(gu, dn);
++                backend.clear_cache();
++            }
++        }
++        Ok(())
++    }
++
++    /// Sets this layer's routed-expert residency (`>= num_experts` = all resident). Only call
++    /// between generations; returns resident expert bytes afterwards (`0` when not offloadable).
++    pub(crate) fn set_expert_capacity(
++        &self,
++        backend: &MlxBackend,
++        capacity: usize,
++    ) -> Result<usize, ModelError> {
++        let mut experts = self
++            .experts
++            .lock()
++            .map_err(|_| ModelError::InvalidShape("expert lock poisoned".into()))?;
++        self.switch_to(backend, &mut experts, capacity)?;
++        Ok(self.source.as_ref().map_or(0, |s| {
++            self.capacity_of(&experts).min(s.num_experts()) * s.expert_bytes()
++        }))
++    }
++
++    /// Current per-layer expert capacity (`num_experts` when all resident).
++    pub(crate) fn expert_capacity(&self) -> usize {
++        self.experts.lock().map_or(0, |e| self.capacity_of(&e))
++    }
++
++    /// Bytes of one expert and the expert count (`None` when not offloadable).
++    pub(crate) fn expert_geometry(&self) -> Option<(usize, usize)> {
++        self.source.as_ref().map(|s| (s.expert_bytes(), s.num_experts()))
++    }
++
+     fn try_forward_decode_fused(
+         &self,
+         backend: &MlxBackend,
+         x: &Tensor,
++        gu: &SwitchLinearWeights,
++        dn: &SwitchLinearWeights,
+     ) -> Result<Option<Tensor>, ModelError> {
+         let valid_q = |bits: i32, gs: i32| {
+             matches!(bits, 2 | 3 | 4 | 5 | 6 | 8) && matches!(gs, 32 | 64 | 128)
+@@ -206,8 +471,8 @@ impl SparseMoeLayer {
+             Some((sdn_w, sdn_s, sdn_b, sdn_bits, shared_dn_gs)),
+             Some((gate_w, gate_s, gate_b, gate_bits, gate_group_size)),
+         ) = (
+-            self.switch_gate_up.as_quantized_affine(),
+-            self.switch_down.as_quantized_affine(),
++            gu.as_quantized_affine(),
++            dn.as_quantized_affine(),
+             self.shared_gate_up.as_quantized_affine(),
+             self.shared_down_proj.as_quantized_affine(),
+             self.shared_expert_gate.as_quantized_affine(),
+@@ -297,10 +562,12 @@ impl SparseMoeLayer {
+         &self,
+         backend: &MlxBackend,
+         x: &Tensor,
++        gu: &SwitchLinearWeights,
++        dn: &SwitchLinearWeights,
+     ) -> Result<Option<Tensor>, ModelError> {
+         let (Some((ne_gu, gate_up)), Some((ne_dn, down))) = (
+-            self.switch_gate_up.as_trellis_switch_proj(),
+-            self.switch_down.as_trellis_switch_proj(),
++            gu.as_trellis_switch_proj(),
++            dn.as_trellis_switch_proj(),
+         ) else {
+             return Ok(None);
+         };
+@@ -337,8 +604,12 @@ impl SparseMoeLayer {
+ 
+     pub(super) fn collect_trellis_signatures(&self, out: &mut Vec<TrellisWarmupSig>) {
+         self.router.collect_trellis_signatures(out);
+-        self.switch_gate_up.collect_trellis_signatures(out);
+-        self.switch_down.collect_trellis_signatures(out);
++        if let Ok(experts) = self.experts.lock()
++            && let Experts::Full(gu, dn) = &*experts
++        {
++            gu.collect_trellis_signatures(out);
++            dn.collect_trellis_signatures(out);
++        }
+         self.shared_gate_up.collect_trellis_signatures(out);
+         self.shared_down_proj.collect_trellis_signatures(out);
+         self.shared_expert_gate.collect_trellis_signatures(out);
+diff --git a/crates/oxil-models/src/qwen4/mtp.rs b/crates/oxil-models/src/qwen4/mtp.rs
+index 624c8c7..0c738d0 100644
+--- a/crates/oxil-models/src/qwen4/mtp.rs
++++ b/crates/oxil-models/src/qwen4/mtp.rs
+@@ -91,7 +91,7 @@ impl MtpDraftModel {
+             quant,
+             true,
+         )?;
+-        let mlp = SparseMoeLayer::load(backend, store, &format!("{l0}.mlp"), text_cfg, quant)?;
++        let mlp = SparseMoeLayer::load(backend, store, &format!("{l0}.mlp"), text_cfg, quant, None)?;
+         let hyper_connection_mixer = GatedResidual::load(
+             backend,
+             store,
+diff --git a/crates/oxil-models/src/qwen4/oqh_e2e_tests.rs b/crates/oxil-models/src/qwen4/oqh_e2e_tests.rs
+index 65f32a1..dac59c9 100644
+--- a/crates/oxil-models/src/qwen4/oqh_e2e_tests.rs
++++ b/crates/oxil-models/src/qwen4/oqh_e2e_tests.rs
+@@ -608,6 +608,7 @@ fn oqh_v2_qwen4_e2e_warmup_ple_mmap_and_l8_verify_parity() -> Result<(), Box<dyn
+             ple_backing: ResolvedPleBacking::Ram,
+             ple_row_cache_bytes: 0,
+             vision_mode: ResolvedVisionMode::Off,
++            ..Qwen4LoadOptions::default()
+         },
+     )?;
+     let model_mmap = Qwen4MoeModel::load_with_options(
+@@ -616,6 +617,7 @@ fn oqh_v2_qwen4_e2e_warmup_ple_mmap_and_l8_verify_parity() -> Result<(), Box<dyn
+             ple_backing: ResolvedPleBacking::Mmap,
+             ple_row_cache_bytes: 1024 * 1024,
+             vision_mode: ResolvedVisionMode::Off,
++            ..Qwen4LoadOptions::default()
+         },
+     )?;
+ 
+diff --git a/crates/oxil-models/src/qwen4/ple_config.rs b/crates/oxil-models/src/qwen4/ple_config.rs
+index 0da1aff..10ceeaf 100644
+--- a/crates/oxil-models/src/qwen4/ple_config.rs
++++ b/crates/oxil-models/src/qwen4/ple_config.rs
+@@ -49,6 +49,8 @@ pub struct Qwen4LoadOptions {
+     pub ple_row_cache_bytes: usize,
+     /// Vision encoder loading policy (`Eager`, `Lazy`, or `Off`).
+     pub vision_mode: ResolvedVisionMode,
++    /// Routed experts kept resident per layer (`usize::MAX` = all, fused fast path).
++    pub expert_capacity: usize,
+ }
+ 
+ impl Default for Qwen4LoadOptions {
+@@ -57,6 +59,7 @@ impl Default for Qwen4LoadOptions {
+             ple_backing: ResolvedPleBacking::Ram,
+             ple_row_cache_bytes: DEFAULT_PLE_ROW_CACHE_BYTES,
+             vision_mode: ResolvedVisionMode::Eager,
++            expert_capacity: usize::MAX,
+         }
+     }
+ }
+diff --git a/crates/oxil-models/src/weights.rs b/crates/oxil-models/src/weights.rs
+index 5f58335..a3975eb 100644
+--- a/crates/oxil-models/src/weights.rs
++++ b/crates/oxil-models/src/weights.rs
+@@ -470,6 +470,11 @@ impl WeightStore {
+         MmapQuantizedTable::new(weight, scales, biases, &spec)
+     }
+ 
++    /// Opens a zero-copy row view (`shape[0]` rows, trailing dims flattened) without loading it.
++    pub fn open_mmap_rows(&mut self, key: &str) -> Result<MmapTensor2D, ModelError> {
++        self.open_mmap_shard_for_key(key)?.view_rows(key)
++    }
++
+     fn open_mmap_shard_for_key(&mut self, key: &str) -> Result<&SafetensorsMmap, ModelError> {
+         let shard_name = self
+             .weight_map
+diff --git a/crates/oxil-models/tests/fitq_native_oracle.rs b/crates/oxil-models/tests/fitq_native_oracle.rs
+index dee3f4f..41b37bf 100644
+--- a/crates/oxil-models/tests/fitq_native_oracle.rs
++++ b/crates/oxil-models/tests/fitq_native_oracle.rs
+@@ -719,11 +719,13 @@ fn fitq_model_visual_int8row_vit_and_root_layout_and_bare_ple()
+         ple_backing: ResolvedPleBacking::Mmap,
+         ple_row_cache_bytes: 64 * 1024,
+         vision_mode: ResolvedVisionMode::Off,
++        ..Qwen4LoadOptions::default()
+     };
+     let opts_ram = Qwen4LoadOptions {
+         ple_backing: ResolvedPleBacking::Ram,
+         ple_row_cache_bytes: 0,
+         vision_mode: ResolvedVisionMode::Off,
++        ..Qwen4LoadOptions::default()
+     };
+     let m_mmap = Qwen4MoeModel::load_with_options(root_dir.path(), opts_mmap)?;
+     let m_ram = Qwen4MoeModel::load_with_options(root_dir.path(), opts_ram)?;
+diff --git a/crates/oxil-server/src/main.rs b/crates/oxil-server/src/main.rs
+index 3f5522b..d3393ee 100644
+--- a/crates/oxil-server/src/main.rs
++++ b/crates/oxil-server/src/main.rs
+@@ -69,6 +69,10 @@ struct Cli {
+     #[arg(long)]
+     no_live_headroom: bool,
+ 
++    /// Unload the model after this many idle seconds; the next request loads it again (`0` = never)
++    #[arg(long, default_value_t = 600)]
++    idle_unload_secs: u64,
++
+     /// Permit local filesystem / `file://` media paths even when binding a non-loopback address.
+     #[arg(long, default_value_t = false)]
+     allow_local_media: bool,
+@@ -391,6 +395,8 @@ async fn run_server(cli: Cli) -> Result<(), Box<dyn Error>> {
+             hot_pool_max_slots,
+             hot_pool_max_checkpoints,
+             memory_guard,
++            expert_offload: live,
++            idle_unload_secs: cli.idle_unload_secs,
+         })?;
+         let info_meta = eng.model_info();
+         info!(

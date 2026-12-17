@@ -4,7 +4,7 @@
   "repo": "mlx-community/Qwen4-35B-A3B-oQ3e-mtp",
   "revision": "95e250a45e26d247056b33964ccea908bc3ac1cf",
   "license": "apache-2.0",
-  "min_working_set_gib": 17.3,
+  "min_working_set_gib": 6.0,
   "files": [
    {
     "path": ".gitattributes",

@@ -36,7 +36,29 @@ Upstream stores each MoE layer's experts as stacked `[256, ...]` MLX arrays and 
 
 What blocks using it for experts, and why it is not implemented: the checkpoint stores `gate_proj` and `up_proj` separately and the loader concatenates them (a copy that would defeat the mapping); the fused decode kernels expect that layout; tensor offsets in safetensors are not page aligned; and throughput with page faults on routed experts is unknown. All of that needs the real model. An incident worth recording: the first spike run converted 2 GiB to float32 (8 GiB), briefly pushed system wired memory to 14 GiB and raised swap on the shared Mac by about 150 MB; the final spike reads without materializing.
 
+## Patch 0003: routed-expert slots, relief and idle unload
+
+Technique from an existing Apache-2.0 Oxil derivative (itself following oMLX's expert cache): per layer, either all experts stay resident (fused fast path) or a bounded `[C, ...]` slot pool is used. Missing experts are read with `pread` from the read-only checkpoint (nothing is written to disk), replaced by LRFU score, and a layer can switch between the two forms without losing warm slots. Ported onto the pin; no machine-specific data carried over. Parity of slot rotation and full restore is unit tested on Metal.
+
+- **Start:** the engine loads at 32 of 256 slots (about 3.5 GiB resident at start, measured) and the first request sizes experts to live headroom: `target = (held + available - reserve) * 3/4`, clamped to 32..256.
+- **Between turns:** shrink at once; grow only at the start of a request, after a 30 s quiet period and a step of at least 25%. Idle never restores experts.
+- **During generation:** the relief ladder gains an `Experts` step (halve slots, applied by each layer at its next forward, repeated until 32) after the cheap releases and before checkpoints and idle slots. Generation continues on the slower slot path.
+- **Idle unload:** after `--idle-unload-secs` (default 600) without a request the worker drops the whole model (one timer armed only while idle; no polling). The next real request reloads it.
+
+Measured on a 32 GiB Mac, Qwen4-35B-A3B-oQ3e-mtp, checkpoint read in place (not copied), isolated server, other workload idle:
+- Real generation works: correct text; fully resident experts ran at about 42 tok/s (short outputs); first request 5-6 s including growing 32 to 256 slots from disk.
+- Idle unload: footprint 18.1 GB to 0.58 GB after the timeout; the next request reloaded in 7.6 s (checkpoint pages were still cached by the OS).
+- Contention: a competing 9 GB incompressible allocation started during a 1500-token generation. Relief ran CacheFlush, RamChunks, MediaCache, then Experts once: footprint 18.2 to 11.0 GB, the generation finished (about 32 tok/s on 128 slots), no swap growth. During the following 40 s idle the footprint stayed at 11.0 GB. The next request restored 128 to 256 slots (ttft 4.3 s, about 40 tok/s).
+- A zero-filled "hog" is compressed by macOS and creates no pressure; use incompressible data for contention tests.
+- `available` (free + inactive + purgeable + speculative) can read several GiB while the kernel already reports Warn, so the kernel level, not `available` alone, must drive in-generation relief; it does.
+
+Limits, stated plainly:
+- The 6.0 GiB minimum working set in the manifest is provisional: 3.5 GiB resident at the smallest tier was measured at start, but generation at 32 slots (throughput, hit rate) was **not** benchmarked.
+- A deliberately creeping 15 GB allocation test was stopped by its own guard after the system reached Warn and swap rose by about 540 MB (from 0.6 to 1.1 GB). It did not reach the engine floor, so the ladder below 128 slots, `Hard` handling and the retryable stop are untested on a real model.
+- Quality at reduced slots is exact up to accumulation order (grouped routing) by design, but no output-equivalence run was done on the real model.
+- Slot hit rates and throughput at 32/64 slots, and concurrent tabs, are not measured.
+
 ## Not done (open)
 
-- Progressive expert offload and on-demand restore (above).
-- No Qwen4 inference was run: the available checkpoint is about 29 GB on a 32 GB Mac that is already serving another workload and compressing memory, so a second instance would have disturbed that workload. Measuring the relief steps, throughput, and recovery under real CPU/GPU contention is open.
+- Benchmark at small slot counts and with several tabs; the real `Hard` path and retryable stop on a real model.
+- Loading the checkpoint in place already avoids a copy; making expert pages OS-managed (mmap spike above) remains unneeded unless slot reads prove too slow.
