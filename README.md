@@ -35,7 +35,7 @@ Distribute a prebuilt, signed and notarized native app with its required runtime
 
 ## Development
 
-See [TODO.md](TODO.md). The application is not yet available to build or install.
+See [TODO.md](TODO.md) for status. Developer notes: [upstream verification](docs/UPSTREAM.md), [ZeroStack](docs/ZEROSTACK.md), [Oxil](docs/OXIL.md), [packaging](docs/RELEASE.md). `scripts/` builds the pinned, patched upstreams and the app bundle; `install.sh` is the end-user installer once a release exists. No signed release has been published.
 
 ## Privacy and licensing
 
