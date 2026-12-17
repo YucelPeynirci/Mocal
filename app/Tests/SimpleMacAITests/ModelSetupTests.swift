@@ -92,4 +92,16 @@ final class DownloaderTests: XCTestCase {
         catch ModelSetupError.checksumMismatch {} catch { XCTFail("\(error)") }
         XCTAssertFalse(FileManager.default.fileExists(atPath: root2.appendingPathComponent("t-v/blob.bin").path))
     }
+
+    func testRetryClassification() {
+        XCTAssertTrue(DownloadRetry.isTransient(URLError(.networkConnectionLost)))
+        XCTAssertTrue(DownloadRetry.isTransient(URLError(.notConnectedToInternet)))
+        XCTAssertTrue(DownloadRetry.isTransient(ModelSetupError.badStatus(503)))
+        XCTAssertFalse(DownloadRetry.isTransient(ModelSetupError.badStatus(404)))
+        XCTAssertFalse(DownloadRetry.isTransient(ModelSetupError.checksumMismatch("x")))
+        XCTAssertFalse(DownloadRetry.isTransient(ModelSetupError.insufficientDisk(needed: 1, free: 0)))
+        XCTAssertEqual(DownloadRetry.delay(attempt: 1), .seconds(2))
+        XCTAssertEqual(DownloadRetry.delay(attempt: 3), .seconds(8))
+        XCTAssertEqual(DownloadRetry.delay(attempt: 50), .seconds(60))
+    }
 }

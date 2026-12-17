@@ -8,11 +8,13 @@ Given `install.sh`, a trusted HTTPS archive URL and its expected SHA-256 digest 
 /bin/sh install.sh "$SIMPLEMACAI_ZIP_HTTPS_URL" "$SIMPLEMACAI_ZIP_SHA256"
 ```
 
+The script has no dependency on its own location, so once a release host exists the same command can be run as `curl -fsSL "$INSTALLER_HTTPS_URL" | /bin/sh -s -- "$SIMPLEMACAI_ZIP_HTTPS_URL" "$SIMPLEMACAI_ZIP_SHA256"`. Publish the URL and digest together, over HTTPS. The installer does not pre-check the macOS version; it reports the package minimum before replacing anything.
+
 The digest pins the expected bytes. The installer checks the archive, free space, bundle signature and macOS distribution policy before moving the installed app. It uses staging, a lock and two renames on the same volume. On ordinary failure or catchable interruption during replacement, it restores the previous app. After an abrupt termination during replacement, the prior app may be at `~/Applications/.SimpleMacAI.previous`. If the lock remains, check its PID with `readlink` and verify the installer has exited before removing the stale lock. Restore the backup if the app is missing. If both exist, verify the current app before removing the backup. Model and chat directories are independent of replacement.
 
 ## First use
 
-1. Open SimpleMacAI and choose **Download** to consent to the fixed Qwen4 model transfer. The app shows the transfer size (28.7 GiB for a fresh setup) and current disk space. Pause and resume retain usable partial files. The pinned manifest supplies per-file SHA-256 hashes.
+1. Open SimpleMacAI and choose **Download** to consent to the fixed Qwen4 model transfer. The app shows the transfer size (28.7 GiB for a fresh setup) and current disk space. Pause and resume retain usable partial files. Dropped connections and server 5xx/429 responses resume automatically (up to 8 tries with backoff, reset whenever bytes arrive); other failures show a plain message with **Resume**. The Mac is kept from idle sleep during the transfer. The pinned manifest supplies per-file SHA-256 hashes.
 2. After verification the app starts the engine automatically. If memory is temporarily limited, close competing apps and choose **Try Again**. The model choice stays fixed.
 3. Open a project folder and start a chat. Review each requested write or terminal command and approve or decline it. Each folder has its own conversation, and tabs share one engine. After an engine failure, **Try Again** restarts the engine. Send a new prompt to continue the conversation.
 

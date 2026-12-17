@@ -64,6 +64,35 @@ enum ModelSetupError: Error, CustomStringConvertible {
     }
 }
 
+/// Long downloads meet dropped Wi-Fi, sleep and server hiccups. Transient failures
+/// resume from the kept partial file on their own; everything else is shown.
+enum DownloadRetry {
+    static let maxAttempts = 8
+
+    static func isTransient(_ error: Error) -> Bool {
+        if let e = error as? ModelSetupError, case .badStatus(let c) = e { return c == 408 || c == 429 || c >= 500 }
+        guard let e = error as? URLError else { return false }
+        switch e.code {
+        case .networkConnectionLost, .notConnectedToInternet, .timedOut, .cannotConnectToHost,
+             .cannotFindHost, .dnsLookupFailed, .dataNotAllowed, .internationalRoamingOff,
+             .secureConnectionFailed, .resourceUnavailable:
+            return true
+        default: return false
+        }
+    }
+
+    /// Exponential backoff, capped at one minute.
+    static func delay(attempt: Int) -> Duration { .seconds(min(60, 2 << min(max(attempt, 1) - 1, 5))) }
+
+    static func message(for error: Error) -> String {
+        if let e = error as? ModelSetupError { return e.description }
+        if let e = error as? URLError, isTransient(e) {
+            return "The connection to the download server was lost. Check your internet connection, then choose Resume. Nothing already downloaded is lost."
+        }
+        return "The download could not finish (\(error.localizedDescription)). Choose Resume to try again."
+    }
+}
+
 /// Resumable, verified downloader. Files are written as `<name>.part` and renamed
 /// only after size and SHA-256 match the manifest, so an interrupted or corrupted
 /// download can never be mistaken for a complete model.

@@ -196,6 +196,9 @@ struct SetupView: View {
                 Text("Downloading the AI model").font(.title2)
                 ProgressView(value: Double(received), total: Double(max(total, 1))).frame(maxWidth: 360)
                 Text("\(size(received)) of \(size(total))").font(.callout).foregroundStyle(.secondary)
+                if let note = store.downloadNote { Text(note).font(.callout).foregroundStyle(.orange) }
+                Text("You can keep using your Mac. The download continues in the background and can be paused.")
+                    .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center).frame(maxWidth: 360)
                 Button("Pause") { store.cancelDownload() }
             case .verifying:
                 ProgressView()

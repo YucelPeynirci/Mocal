@@ -9,8 +9,7 @@ umask 077
 die() { echo "SimpleMacAI: $*" >&2; exit 1; }
 [ "$(id -u)" -ne 0 ] || die "Run as a standard user, without sudo."
 [ "$(uname -s)" = Darwin ] && [ "$(uname -m)" = arm64 ] || die "Apple Silicon is required."
-MAJOR=$(sw_vers -productVersion | cut -d. -f1)
-[ "$MAJOR" -ge 14 ] || die "macOS 14 or newer is required."
+# The package's own minimum macOS version is checked below, before anything is replaced.
 [ "$#" -eq 2 ] || die "Usage: sh install.sh https://archive/SimpleMacAI.zip EXPECTED_SHA256"
 
 MODE=release

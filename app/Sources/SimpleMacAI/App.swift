@@ -27,6 +27,7 @@ final class Store: ObservableObject {
     @Published var selection: UUID?
     @Published var setup: Setup = .checking
     @Published private(set) var recents: [String] = []
+    @Published private(set) var downloadNote: String?
     @Published var settings = AgentSettings.resolve()
     let engine = Engine()
     private let tabsKey = "openFolders", recentsKey = "recentFolders"
@@ -97,17 +98,36 @@ final class Store: ObservableObject {
         }
         setup = .downloading(received: base, total: m.totalBytes)
         downloadTask = Task {
-            defer { downloadTask = nil }
-            do {
-                try await downloader.fetch(m, into: models, onVerify: { Task { @MainActor in
-                    if case .downloading = self.setup { self.setup = .verifying } } })
-                await startEngine()
-            } catch is CancellationError {
-                await prepare()
-            } catch let error as URLError where error.code == .cancelled {
-                await prepare()
-            } catch {
-                setup = .downloadFailed("\(error)")
+            defer { downloadTask = nil; downloadNote = nil }
+            // A 28 GiB transfer must not be cut short by idle sleep.
+            let activity = ProcessInfo.processInfo.beginActivity(options: .idleSystemSleepDisabled,
+                                                                 reason: "Downloading the AI model")
+            defer { ProcessInfo.processInfo.endActivity(activity) }
+            var attempt = 0
+            while true {
+                let before = received.add(0)
+                do {
+                    try await downloader.fetch(m, into: models, onVerify: { Task { @MainActor in
+                        if case .downloading = self.setup { self.setup = .verifying } } })
+                    downloadNote = nil
+                    await startEngine()
+                } catch is CancellationError {
+                    await prepare()
+                } catch let error as URLError where error.code == .cancelled {
+                    await prepare()
+                } catch {
+                    if received.add(0) > before { attempt = 0 }      // progress was made
+                    attempt += 1
+                    if DownloadRetry.isTransient(error), attempt <= DownloadRetry.maxAttempts {
+                        downloadNote = "Connection interrupted. Resuming automatically…"
+                        if case .verifying = setup { setup = .downloading(received: base + received.add(0), total: m.totalBytes) }
+                        if (try? await Task.sleep(for: DownloadRetry.delay(attempt: attempt))) != nil { continue }
+                        await prepare()
+                    } else {
+                        setup = .downloadFailed(DownloadRetry.message(for: error))
+                    }
+                }
+                return
             }
         }
     }
