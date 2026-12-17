@@ -2,33 +2,39 @@ import XCTest
 import CryptoKit
 @testable import SimpleMacAI
 
-final class ModelChoiceTests: XCTestCase {
-    private func manifest() -> Manifest {
-        func m(_ id: String, _ role: String, _ ws: Double) -> Manifest.Model {
-            .init(id: id, repo: "r/\(id)", revision: "x", role: role, license: "apache-2.0", working_set_gib: ws, files: [])
-        }
-        return Manifest(version: 1, models: [m("big", "model", 17.3), m("small", "model", 14.5), m("draft", "drafter", 0.8)])
-    }
+final class ReadinessTests: XCTestCase {
     private let gib: UInt64 = 1 << 30
+    private func model(_ ws: Double = 17.3) -> Manifest.Model {
+        .init(repo: "r/m", revision: "0123456789abcdef", license: "apache-2.0", min_working_set_gib: ws, files: [])
+    }
 
-    func testChoosesBestThatFitsCurrentHeadroom() {
-        XCTAssertEqual(manifest().choose(availableBytes: 30 * gib)?.model.id, "big")
-        XCTAssertEqual(manifest().choose(availableBytes: 17 * gib)?.model.id, "small")
+    func testDiskShortfall() {
+        XCTAssertEqual(Readiness.diskShortfall(remaining: 30 << 30, free: 100 << 30), 0)
+        XCTAssertEqual(Readiness.diskShortfall(remaining: 30 << 30, free: 20 << 30), 12 << 30)
     }
-    func testSameHeadroomSameChoice() {
-        // The decision depends only on usable headroom, never on installed memory.
-        XCTAssertEqual(manifest().choose(availableBytes: 20 * gib)?.model.id, manifest().choose(availableBytes: 20 * gib)?.model.id)
+    func testInferenceDependsOnLiveHeadroomNotInstalledTiers() {
+        // Same usable headroom gives the same answer on a 32 GB and a 128 GB Mac.
+        for physical in [32 * gib, 128 * gib] {
+            XCTAssertEqual(Readiness.inference(model: model(), availableBytes: 24 * gib, physicalBytes: physical), .ok)
+            if case .notNow = Readiness.inference(model: model(), availableBytes: 10 * gib, physicalBytes: physical) {} else { XCTFail() }
+        }
     }
-    func testReportsWhenNothingFits() throws {
-        let c = try XCTUnwrap(manifest().choose(availableBytes: 8 * gib))
-        XCTAssertEqual(c.model.id, "small")
-        XCTAssertFalse(c.fits)
+    func testNeverWhenWorkingSetCannotFitPhysicalMemory() {
+        if case .never = Readiness.inference(model: model(), availableBytes: 12 * gib, physicalBytes: 16 * gib) {} else { XCTFail() }
+    }
+    func testModelIsNeverSwitched() {
+        // Every outcome refers to the same model; there is no alternative to fall back to.
+        XCTAssertEqual(model().directoryName, "m-01234567")
     }
     func testPinnedManifestParses() throws {
         let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-            .appendingPathComponent("../../../models/manifest.json").standardized
+            .appendingPathComponent("../../../release/model-manifest.json").standardized
         let m = try JSONDecoder().decode(Manifest.self, from: Data(contentsOf: url))
-        XCTAssertTrue(m.models.allSatisfy { $0.revision.count == 40 && $0.files.allSatisfy { $0.sha256.count == 64 } })
+        XCTAssertEqual(m.model.repo, "mlx-community/Qwen4-35B-A3B-oQ3e-mtp")
+        XCTAssertEqual(m.model.revision.count, 40)
+        XCTAssertTrue(m.model.files.allSatisfy { $0.sha256.count == 64 && $0.size > 0 })
+        XCTAssertTrue(m.model.files.contains { $0.path == "config.json" })
+        XCTAssertGreaterThan(m.model.totalBytes, 20 << 30)
     }
 }
 
@@ -40,7 +46,7 @@ final class DownloaderTests: XCTestCase {
         let blob = try Data(contentsOf: URL(fileURLWithPath: dirPath).appendingPathComponent("blob.bin"))
         let good = SHA256.hash(data: blob).map { String(format: "%02x", $0) }.joined()
         func model(_ sha: String) -> Manifest.Model {
-            .init(id: "t", repo: "r", revision: "v", role: "model", license: nil, working_set_gib: 0,
+            .init(repo: "r/t", revision: "v", license: nil, min_working_set_gib: 0,
                   files: [.init(path: "blob.bin", size: Int64(blob.count), sha256: sha)])
         }
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -50,17 +56,27 @@ final class DownloaderTests: XCTestCase {
         // The server cuts the first transfer short; the second call must resume and finish.
         let d = ModelDownloader(baseURL: url)
         do { try await d.fetch(model(good), into: root); XCTFail("expected truncated transfer to fail") } catch {}
-        let part = root.appendingPathComponent("t/blob.bin.part")
+        let part = root.appendingPathComponent("t-v/blob.bin.part")
         let partial = (try FileManager.default.attributesOfItem(atPath: part.path)[.size] as? Int64) ?? 0
         XCTAssertGreaterThan(partial, 0); XCTAssertLessThan(partial, Int64(blob.count))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("t/blob.bin").path))
+        XCTAssertFalse(ModelDownloader.isInstalled(model(good), in: root))
+        XCTAssertEqual(ModelDownloader.remainingBytes(of: model(good), in: root), Int64(blob.count) - partial)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("t-v/blob.bin").path))
         try await ModelDownloader(baseURL: url).fetch(model(good), into: root)
-        XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("t/blob.bin")), blob)
+        XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("t-v/blob.bin")), blob)
+        XCTAssertTrue(ModelDownloader.isInstalled(model(good), in: root))
+
+        // A cancelled download throws and installs nothing.
+        let root3 = root.appendingPathComponent("cancel")
+        let task = Task { try await ModelDownloader(baseURL: url).fetch(model(good), into: root3) }
+        task.cancel()
+        do { try await task.value; XCTFail("cancelled fetch must not succeed") } catch {}
+        XCTAssertFalse(ModelDownloader.isInstalled(model(good), in: root3))
 
         // Wrong hash: discarded, never installed.
         let root2 = root.appendingPathComponent("bad")
         do { try await ModelDownloader(baseURL: url).fetch(model(String(repeating: "0", count: 64)), into: root2); XCTFail() }
         catch ModelSetupError.checksumMismatch {} catch { XCTFail("\(error)") }
-        XCTAssertFalse(FileManager.default.fileExists(atPath: root2.appendingPathComponent("t/blob.bin").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root2.appendingPathComponent("t-v/blob.bin").path))
     }
 }

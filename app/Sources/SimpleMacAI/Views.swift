@@ -3,21 +3,40 @@ import SwiftUI
 struct ContentView: View {
     @EnvironmentObject var store: Store
     var body: some View {
+        if store.setup == .ready || store.setup == .external { workspace } else { SetupView() }
+    }
+
+    private var workspace: some View {
         VStack(spacing: 0) {
             TabBar()
             Divider()
-            SetupBanner()
             if let tab = store.tabs.first(where: { $0.id == store.selection }) {
                 ChatView(tab: tab).id(tab.id)
             } else {
-                VStack(spacing: 12) {
-                    Text("Open a project folder to start").foregroundStyle(.secondary)
-                    Button("Open Project…") { store.openFolder() }
-                }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                Welcome()
             }
             Divider()
             StatusBar()
         }
+    }
+}
+
+/// Nothing to configure: choose a folder, or pick one used before.
+struct Welcome: View {
+    @EnvironmentObject var store: Store
+    var body: some View {
+        VStack(spacing: 14) {
+            Text("Choose a folder to work in").font(.title3)
+            Button("Choose Folder…") { store.openFolder() }.buttonStyle(.borderedProminent).controlSize(.large)
+            if !store.recents.isEmpty {
+                Text("Recent").font(.caption).foregroundStyle(.secondary).padding(.top, 8)
+                ForEach(store.recents, id: \.self) { path in
+                    Button { store.open(path: path) } label: {
+                        Text((path as NSString).abbreviatingWithTildeInPath).lineLimit(1).truncationMode(.head)
+                    }.buttonStyle(.link)
+                }
+            }
+        }.frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 
@@ -38,7 +57,23 @@ struct TabBar: View {
             }
             Button { store.openFolder() } label: { Image(systemName: "plus") }.buttonStyle(.plain).padding(.horizontal, 6)
             Spacer()
+            if let tab = store.tabs.first(where: { $0.id == store.selection }) { HistoryMenu(tab: tab) }
         }.padding(6)
+    }
+}
+
+/// Earlier conversations of this folder (stored by the agent, outside the folder).
+struct HistoryMenu: View {
+    @ObservedObject var tab: ProjectTab
+    var body: some View {
+        Menu {
+            Button("New Chat") { tab.newChat() }
+            if !tab.history.isEmpty { Divider() }
+            ForEach(tab.history) { h in
+                Button(h.title.isEmpty ? "Conversation \(h.updatedAt.prefix(10))" : "\(h.title) · \(h.updatedAt.prefix(10))") { tab.open(h) }
+            }
+        } label: { Image(systemName: "clock.arrow.circlepath") }
+        .menuStyle(.borderlessButton).fixedSize().disabled(!tab.ready || tab.busy)
     }
 }
 
@@ -68,7 +103,7 @@ struct ChatView: View {
             }.padding(8)
         }
         .task(id: store.setup) {
-            if store.setup == .ready || store.setup == .external { await tab.start() }
+            await tab.start()
         }
     }
     private func submit() { tab.send(draft); draft = "" }
@@ -137,16 +172,48 @@ struct StatusBar: View {
     private func gib(_ b: UInt64) -> String { String(format: "%.1f", Double(b) / 1_073_741_824) }
 }
 
-struct SetupBanner: View {
+/// First launch and every state before chat is possible. One model, no options.
+struct SetupView: View {
     @EnvironmentObject var store: Store
     var body: some View {
-        switch store.setup {
-        case .idle, .external, .ready: EmptyView()
-        case .downloading(let model, let f):
-            HStack { Text("Downloading \(model)"); ProgressView(value: f); Text("\(Int(f * 100))%") }.padding(8)
-        case .starting: HStack { ProgressView().controlSize(.small); Text("Loading model…") }.padding(8)
-        case .waitingForMemory(let m), .failed(let m):
-            HStack { Text(m).foregroundStyle(.orange); Spacer(); Button("Retry") { Task { await store.prepareEngine() } } }.padding(8)
+        VStack(spacing: 14) {
+            switch store.setup {
+            case .checking, .starting:
+                ProgressView()
+                Text(store.setup == .starting ? "Getting the assistant ready…" : "Checking…")
+            case .needsConsent(let total, let remaining, let free):
+                let short = Readiness.diskShortfall(remaining: remaining, free: free)
+                Text("Download the AI model").font(.title2)
+                Text("SimpleMacAI runs entirely on your Mac. It needs a one-time download of \(size(total)) (\(size(remaining)) still to go). Free disk space: \(size(free)).")
+                    .multilineTextAlignment(.center).frame(maxWidth: 420)
+                if short > 0 {
+                    Text("Free up at least \(size(short)) of disk space, then try again.").foregroundStyle(.orange)
+                    Button("Check Again") { Task { await store.prepare() } }
+                } else {
+                    Button("Download") { store.startDownload() }.buttonStyle(.borderedProminent).controlSize(.large)
+                }
+            case .downloading(let received, let total):
+                Text("Downloading the AI model").font(.title2)
+                ProgressView(value: Double(received), total: Double(max(total, 1))).frame(maxWidth: 360)
+                Text("\(size(received)) of \(size(total))").font(.callout).foregroundStyle(.secondary)
+                Button("Pause") { store.cancelDownload() }
+            case .verifying:
+                ProgressView()
+                Text("Checking the download…")
+            case .downloadFailed(let why):
+                Text("The download stopped").font(.title2)
+                Text(why).foregroundStyle(.orange).multilineTextAlignment(.center).frame(maxWidth: 420)
+                Button("Resume") { store.startDownload() }.buttonStyle(.borderedProminent)
+            case .unavailable(let why):
+                Text("The assistant can't start yet").font(.title2)
+                Text(why).multilineTextAlignment(.center).frame(maxWidth: 420)
+                Button("Try Again") { Task { await store.retry() } }.buttonStyle(.borderedProminent)
+            case .ready, .external:
+                EmptyView()
+            }
         }
+        .padding(40).frame(maxWidth: .infinity, maxHeight: .infinity)
     }
+
+    private func size(_ bytes: Int64) -> String { ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file) }
 }

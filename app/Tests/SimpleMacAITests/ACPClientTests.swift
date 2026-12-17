@@ -42,6 +42,11 @@ final class ProjectTabTests: XCTestCase {
         XCTAssertTrue(again.ready)
         again.send("read:out.txt")
         for _ in 0..<100 where again.busy || again.items.count < 2 { try await Task.sleep(for: .milliseconds(100)) }
+        XCTAssertEqual(again.history.first?.title, "bash", "the first message titles the stored conversation")
+        XCTAssertTrue(again.items.contains { if case .user = $0.kind { return true } else { return false } }, "old chat replayed")
+        again.newChat()
+        try await Task.sleep(for: .milliseconds(500))
+        XCTAssertTrue(again.items.isEmpty)
         again.close()
     }
 }

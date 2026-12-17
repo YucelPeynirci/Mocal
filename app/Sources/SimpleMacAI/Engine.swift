@@ -13,7 +13,7 @@ final class Engine: ObservableObject {
 
     var endpoint: String { "http://127.0.0.1:\(port)/v1" }
 
-    func start(executable: URL, modelDir: URL, drafterDir: URL?, cacheDir: URL) async {
+    func start(executable: URL, modelDir: URL, cacheDir: URL) async {
         guard state == .stopped || { if case .failed = state { return true } else { return false } }() else { return }
         state = .starting
         do {
@@ -21,9 +21,8 @@ final class Engine: ObservableObject {
                                                     attributes: [.posixPermissions: 0o700])
             let p = Process()
             p.executableURL = executable
-            var args = ["--model-dir", modelDir.path, "--host", "127.0.0.1", "--port", "\(port)",
+            let args = ["--model-dir", modelDir.path, "--host", "127.0.0.1", "--port", "\(port)",
                         "--ssd-cache-dir", cacheDir.path, "--vision", "off"]
-            if let d = drafterDir { args += ["--dflash-dir", d.path] }
             p.arguments = args
             p.standardOutput = FileHandle.nullDevice
             p.standardError = FileHandle.nullDevice

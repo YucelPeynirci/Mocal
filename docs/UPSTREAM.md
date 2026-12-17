@@ -18,7 +18,7 @@ Checked 2026-12-17 against upstream default branches. Sources were built and run
 
 ## Model licenses
 
-`Qwen/Qwen4-35B-A3B` and the quantized derivatives listed by Oxil (`ukisai/Swift-Qwen4-35B-A3B-MLX-4bit`, `mlx-community/Qwen4-35B-A3B-oQ3e-mtp`, `-oQ2.5e-mtp`) declare Apache-2.0 on their Hugging Face cards. The DFlash2 drafter and the FITQ format notices still need review.
+`Qwen/Qwen4-35B-A3B` and the quantized derivatives listed by Oxil (`ukisai/Swift-Qwen4-35B-A3B-MLX-4bit`, `mlx-community/Qwen4-35B-A3B-oQ3e-mtp`, `-oQ2.5e-mtp`) declare Apache-2.0 on their Hugging Face cards. Only the oQ3e checkpoint is shipped; the DFlash2 drafter and other quantizations are not used. The FITQ format notices still need review.
 
 ## Licensing consequence
 

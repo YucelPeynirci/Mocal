@@ -26,7 +26,7 @@ install_name_tool -add_rpath "@loader_path" "$APP/Contents/Resources/mlx/libmlx.
 for f in "$APP"/Contents/Helpers/oxil-server "$APP"/Contents/Resources/mlx/*.dylib; do
   if otool -L "$f" | grep -q /opt/homebrew; then echo "unbundled dependency in $f" >&2; exit 1; fi
 done
-cp "$ROOT/models/manifest.json" "$APP/Contents/Resources/manifest.json"
+cp "$ROOT/release/model-manifest.json" "$APP/Contents/Resources/manifest.json"
 cp "$ROOT/LICENSE" "$APP/Contents/Resources/licenses/SimpleMacAI-GPL-3.0.txt"
 cp "$ROOT/docs/THIRD_PARTY.md" "$APP/Contents/Resources/licenses/THIRD_PARTY.md"
 cat > "$APP/Contents/Info.plist" <<PLIST

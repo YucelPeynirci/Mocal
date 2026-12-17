@@ -1,8 +1,8 @@
 diff --git a/src/extras/acp/mod.rs b/src/extras/acp/mod.rs
-index 73e074e..2788114 100644
+index 73e074e..2b00271 100644
 --- a/src/extras/acp/mod.rs
 +++ b/src/extras/acp/mod.rs
-@@ -1309,6 +1309,40 @@ async fn finish_turn(
+@@ -1309,6 +1309,47 @@ async fn finish_turn(
      let mut sessions = state.sessions.lock().await;
      if let Some(sess) = sessions.get_mut(session_id) {
          sess.finish_turn(turn_id, response);
@@ -35,6 +35,13 @@ index 73e074e..2788114 100644
 +        stored.created_at = prev.created_at;
 +        stored.name = prev.name;
 +    }
++    if stored.name.is_empty()
++        && let Some((_, first)) = sess.transcript.iter().find(|(r, _)| *r == MessageRole::User)
++    {
++        // The first user message titles the conversation in session/list.
++        let title: String = first.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(60).collect();
++        stored.name = title.as_str().into();
++    }
 +    for (role, text) in &sess.transcript {
 +        stored.add_message(*role, text);
 +    }
@@ -43,3 +50,43 @@ index 73e074e..2788114 100644
      }
  }
  
+@@ -1538,28 +1579,24 @@ async fn handle_list_sessions(
+         .unwrap_or_else(|| PathBuf::from("/"));
+ 
+     let mut infos: Vec<SessionInfo> = Vec::new();
+-    // Live sessions first: they are not on disk (ACP sessions are in-memory).
++    // Stored sessions carry title and update time; live ones add what is not on disk yet.
++    let stored = crate::session::storage::find_recent_sessions(LIST_LIMIT)
++        .map_err(|e| agent_client_protocol::Error::new(-32603, format!("session list: {e}")))?;
++    for session in &stored {
++        if stored_session_matches_cwd(session, req.cwd.as_deref()) {
++            infos.push(session_info(session, &fallback_cwd));
++        }
++    }
+     {
+         let sessions = state.sessions.lock().await;
+         for (id, sess) in sessions.iter() {
+             if req.cwd.as_ref().is_some_and(|cwd| cwd != &sess.cwd) {
+                 continue;
+             }
+-            infos.push(SessionInfo::new(id.clone(), sess.cwd.clone()));
+-        }
+-    }
+-
+-    let stored = crate::session::storage::find_recent_sessions(LIST_LIMIT)
+-        .map_err(|e| agent_client_protocol::Error::new(-32603, format!("session list: {e}")))?;
+-    for session in &stored {
+-        if !stored_session_matches_cwd(session, req.cwd.as_deref()) {
+-            continue;
+-        }
+-        let info = session_info(session, &fallback_cwd);
+-        if infos.iter().any(|i| i.session_id == info.session_id) {
+-            continue;
++            if !infos.iter().any(|i| &i.session_id == id) {
++                infos.push(SessionInfo::new(id.clone(), sess.cwd.clone()));
++            }
+         }
+-        infos.push(info);
+     }
+ 
+     responder.respond(ListSessionsResponse::new(infos))

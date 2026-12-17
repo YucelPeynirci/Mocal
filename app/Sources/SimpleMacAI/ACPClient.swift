@@ -83,9 +83,20 @@ final class ACPClient: @unchecked Sendable {
         _ = try await request("session/load", ["sessionId": id, "cwd": cwd, "mcpServers": [Any]()])
     }
 
-    func listSessions(cwd: String) async throws -> [String] {
+    struct SessionSummary: Identifiable, Equatable {
+        let id: String
+        let title: String
+        let updatedAt: String   // ISO-8601; sorts lexicographically
+    }
+
+    /// Stored conversations of one folder, newest first.
+    func listSessions(cwd: String) async throws -> [SessionSummary] {
         let r = try await request("session/list", ["cwd": cwd])
-        return (r["sessions"] as? [[String: Any]])?.compactMap { $0["sessionId"] as? String } ?? []
+        let all = (r["sessions"] as? [[String: Any]])?.compactMap { s -> SessionSummary? in
+            guard let id = s["sessionId"] as? String else { return nil }
+            return SessionSummary(id: id, title: s["title"] as? String ?? "", updatedAt: s["updatedAt"] as? String ?? "")
+        } ?? []
+        return all.sorted { $0.updatedAt > $1.updatedAt }
     }
 
     /// Returns the stop reason (`end_turn`, `cancelled`, ...).

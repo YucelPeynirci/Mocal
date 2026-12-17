@@ -1,32 +1,51 @@
 import Foundation
 import CryptoKit
 
-/// Pinned checkpoints (models/manifest.json): revision, sizes and SHA-256 per file.
+/// The one supported checkpoint (release/model-manifest.json): pinned revision,
+/// sizes and SHA-256 per file. There is nothing to choose.
 struct Manifest: Codable {
     struct File: Codable { let path: String; let size: Int64; let sha256: String }
     struct Model: Codable {
-        let id: String, repo: String, revision: String, role: String
+        let repo: String, revision: String
         let license: String?
-        let working_set_gib: Double
+        let min_working_set_gib: Double
         let files: [File]
         var totalBytes: Int64 { files.reduce(0) { $0 + $1.size } }
+        /// Directory name; changes with the pinned revision so versions never mix.
+        var directoryName: String { "\(repo.split(separator: "/").last ?? "model")-\(revision.prefix(8))" }
+        var minWorkingSetBytes: UInt64 { UInt64(min_working_set_gib * 1_073_741_824) }
     }
     let version: Int
-    let models: [Model]
+    let model: Model
 
-    /// Chooses by what the system can give *now*, not by installed memory: the
-    /// best-quality model whose working set plus a reserve fits the available
-    /// headroom. If none fits, the smallest is returned with `fits == false`
-    /// so the caller can explain instead of starting inference that would thrash.
-    func choose(availableBytes: UInt64, reserveBytes: UInt64 = 1_610_612_736) -> (model: Model, drafter: Model?, fits: Bool)? {
-        let bases = models.filter { $0.role == "model" }.sorted { $0.working_set_gib > $1.working_set_gib }
-        let drafter = models.first { $0.role == "drafter" }
-        let gib = 1_073_741_824.0
-        for m in bases where (m.working_set_gib + (drafter?.working_set_gib ?? 0)) * gib + Double(reserveBytes) <= Double(availableBytes) {
-            return (m, drafter, true)
-        }
-        guard let smallest = bases.last else { return nil }
-        return (smallest, drafter, false)
+    static func bundled() throws -> Manifest {
+        let url = Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/manifest.json")
+        return try JSONDecoder().decode(Manifest.self, from: Data(contentsOf: url))
+    }
+}
+
+/// Downloading is allowed on any Apple Silicon Mac with enough disk; whether
+/// inference is safe is a separate, live question. Neither result is a
+/// compatibility claim: only measured runs are.
+enum Readiness {
+    /// Free disk the download needs: remaining bytes plus a margin.
+    static func diskShortfall(remaining: Int64, free: Int64, margin: Int64 = 2 << 30) -> Int64 {
+        max(0, remaining + margin - free)
+    }
+
+    enum Inference: Equatable {
+        case ok
+        case notNow(needed: UInt64, available: UInt64)   // retry after freeing memory
+        case never(needed: UInt64, physical: UInt64)     // working set cannot fit this Mac at all
+    }
+
+    /// The model is never changed; this only decides whether starting is safe now.
+    static func inference(model: Manifest.Model, availableBytes: UInt64, physicalBytes: UInt64,
+                          reserveBytes: UInt64 = 1 << 30) -> Inference {
+        let need = model.minWorkingSetBytes + reserveBytes
+        if physicalBytes < need { return .never(needed: need, physical: physicalBytes) }
+        if availableBytes < need { return .notNow(needed: need, available: availableBytes) }
+        return .ok
     }
 }
 
@@ -37,7 +56,7 @@ enum ModelSetupError: Error, CustomStringConvertible {
     case checksumMismatch(String)
     var description: String {
         switch self {
-        case .insufficientDisk(let n, let f): return "Not enough disk space: need \(n >> 30) GiB, have \(f >> 30) GiB."
+        case .insufficientDisk(let n, let f): return "Not enough free disk space: about \(n >> 30) GiB more is needed and \(f >> 30) GiB is free."
         case .badStatus(let c): return "Download failed (HTTP \(c))."
         case .sizeMismatch(let p): return "Size mismatch for \(p)."
         case .checksumMismatch(let p): return "Checksum mismatch for \(p); file discarded."
@@ -71,15 +90,39 @@ final class ModelDownloader: NSObject, URLSessionDataDelegate, @unchecked Sendab
         return v?.volumeAvailableCapacityForImportantUsage ?? 0
     }
 
-    func fetch(_ model: Manifest.Model, into root: URL) async throws {
-        let dir = root.appendingPathComponent(model.id, isDirectory: true)
+    static func directory(of model: Manifest.Model, in root: URL) -> URL {
+        root.appendingPathComponent(model.directoryName, isDirectory: true)
+    }
+
+    /// Bytes still to transfer: files not yet verified, minus what `.part` files already hold.
+    static func remainingBytes(of model: Manifest.Model, in root: URL) -> Int64 {
+        let dir = directory(of: model, in: root)
+        return model.files.filter { !isComplete($0, in: dir) }.reduce(Int64(0)) { sum, f in
+            let part = dir.appendingPathComponent(f.path).appendingPathExtension("part")
+            let have = (try? FileManager.default.attributesOfItem(atPath: part.path)[.size] as? Int64) ?? 0
+            return sum + f.size - min(have, f.size)
+        }
+    }
+
+    static func isInstalled(_ model: Manifest.Model, in root: URL) -> Bool {
+        let dir = directory(of: model, in: root)
+        return model.files.allSatisfy { isComplete($0, in: dir) }
+    }
+
+    /// Resumable and cancellable (cancel the calling Task; partial files are kept).
+    /// `onVerify` fires before each file's SHA-256 check, which can take a while.
+    func fetch(_ model: Manifest.Model, into root: URL, onVerify: (@Sendable () -> Void)? = nil) async throws {
+        let dir = Self.directory(of: model, in: root)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
         let missing = model.files.filter { !Self.isComplete($0, in: dir) }
-        let needed = missing.reduce(Int64(0)) { $0 + $1.size }
+        let needed = Self.remainingBytes(of: model, in: root)
         let free = Self.free(at: dir)
-        if needed > free - (2 << 30) { throw ModelSetupError.insufficientDisk(needed: needed, free: free) }
-        for file in missing { try await fetch(file, of: model, into: dir) }
+        if Readiness.diskShortfall(remaining: needed, free: free) > 0 { throw ModelSetupError.insufficientDisk(needed: needed, free: free) }
+        for file in missing {
+            try Task.checkCancellation()
+            try await fetch(file, of: model, into: dir, onVerify: onVerify)
+        }
     }
 
     static func isComplete(_ file: Manifest.File, in dir: URL) -> Bool {
@@ -89,7 +132,7 @@ final class ModelDownloader: NSObject, URLSessionDataDelegate, @unchecked Sendab
         return true  // completeness is established by the verified rename below
     }
 
-    private func fetch(_ file: Manifest.File, of model: Manifest.Model, into dir: URL) async throws {
+    private func fetch(_ file: Manifest.File, of model: Manifest.Model, into dir: URL, onVerify: (@Sendable () -> Void)?) async throws {
         let final = dir.appendingPathComponent(file.path)
         let part = final.appendingPathExtension("part")
         try FileManager.default.createDirectory(at: final.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -103,15 +146,21 @@ final class ModelDownloader: NSObject, URLSessionDataDelegate, @unchecked Sendab
             handle = try FileHandle(forWritingTo: part)
             try handle?.seekToEnd()
             defer { try? handle?.close(); handle = nil }
-            try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
-                continuation = c
-                session.dataTask(with: request).resume()
-            }
+            status = 0
+            let task = session.dataTask(with: request)
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
+                    continuation = c
+                    task.resume()
+                }
+            } onCancel: { task.cancel() }
         }
+        onVerify?()
         guard (try FileManager.default.attributesOfItem(atPath: part.path)[.size] as? Int64) == file.size else {
             try? FileManager.default.removeItem(at: part)
             throw ModelSetupError.sizeMismatch(file.path)
         }
+        try Task.checkCancellation()
         guard try Self.sha256(of: part) == file.sha256 else {
             try? FileManager.default.removeItem(at: part)
             throw ModelSetupError.checksumMismatch(file.path)

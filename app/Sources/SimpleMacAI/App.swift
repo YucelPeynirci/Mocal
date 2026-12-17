@@ -10,7 +10,7 @@ struct SimpleMacAIApp: App {
         }
         .commands {
             CommandGroup(replacing: .newItem) {
-                Button("Open Project…") { store.openFolder() }.keyboardShortcut("o")
+                Button("Open Folder…") { store.openFolder() }.keyboardShortcut("o")
             }
         }
     }
@@ -25,97 +25,169 @@ final class Counter: @unchecked Sendable {
 final class Store: ObservableObject {
     @Published var tabs: [ProjectTab] = []
     @Published var selection: UUID?
-    @Published var setup: Setup = .idle
+    @Published var setup: Setup = .checking
+    @Published private(set) var recents: [String] = []
     @Published var settings = AgentSettings.resolve()
     let engine = Engine()
-    private let defaultsKey = "projects"
+    private let tabsKey = "openFolders", recentsKey = "recentFolders"
+    private var manifest: Manifest?
+    private var downloadTask: Task<Void, Never>?
 
     init() {
-        for path in UserDefaults.standard.stringArray(forKey: defaultsKey) ?? [] {
-            var isDir: ObjCBool = false
-            if FileManager.default.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue { add(URL(fileURLWithPath: path), save: false) }
+        recents = UserDefaults.standard.stringArray(forKey: recentsKey) ?? []
+        for path in UserDefaults.standard.stringArray(forKey: tabsKey) ?? [] {
+            if let url = Self.canonicalFolder(path) { add(url, save: false) }
         }
         selection = tabs.first?.id
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.tabs.forEach { $0.close() }; self?.engine.stop() }
         }
-        Task { await prepareEngine() }
+        Task { await prepare() }
     }
 
     enum Setup: Equatable {
-        case idle, external
-        case downloading(model: String, fraction: Double)
-        case waitingForMemory(String)
-        case starting, ready
-        case failed(String)
+        case checking, external
+        case needsConsent(total: Int64, remaining: Int64, freeDisk: Int64)
+        case downloading(received: Int64, total: Int64)
+        case verifying
+        case downloadFailed(String)       // resumable: partial files are kept
+        case starting
+        case ready
+        case unavailable(String)          // inference unsafe or engine failed: retry, never another model
     }
 
-    private var support: URL {
+    private var models: URL { Self.support.appendingPathComponent("models", isDirectory: true) }
+    static var support: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("SimpleMacAI", isDirectory: true)
     }
 
-    /// First run: pick a checkpoint from the memory that is usable now, download
-    /// and verify it, then start the single shared engine. A developer endpoint
-    /// (SIMPLEMACAI_ENDPOINT) bypasses all of this.
-    func prepareEngine() async {
+    /// Launch path: nothing to do if the verified model is there, otherwise ask once.
+    /// SIMPLEMACAI_ENDPOINT (developer use) bypasses model and engine.
+    func prepare() async {
         if ProcessInfo.processInfo.environment["SIMPLEMACAI_ENDPOINT"] != nil { setup = .external; return }
         do {
-            let manifestURL = Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/manifest.json")
-            let manifest = try JSONDecoder().decode(Manifest.self, from: Data(contentsOf: manifestURL))
-            let available = Headroom.sample().availableBytes
-            guard let choice = manifest.choose(availableBytes: available) else { throw ModelSetupError.sizeMismatch("manifest") }
-            let models = support.appendingPathComponent("models", isDirectory: true)
-            let total = Double(choice.model.totalBytes + (choice.drafter?.totalBytes ?? 0))
-            let downloader = ModelDownloader()
-            let received = Counter()
-            downloader.onBytes = { n in
-                let done = received.add(n)
-                Task { @MainActor in self.setup = .downloading(model: choice.model.id, fraction: min(1, Double(done) / total)) }
+            let m = try Manifest.bundled()
+            manifest = m
+            if ModelDownloader.isInstalled(m.model, in: models) { await startEngine() }
+            else {
+                let dir = ModelDownloader.directory(of: m.model, in: models)
+                setup = .needsConsent(total: m.model.totalBytes,
+                                      remaining: ModelDownloader.remainingBytes(of: m.model, in: models),
+                                      freeDisk: ModelDownloader.free(at: dir.deletingLastPathComponent().existsOrParent))
             }
-            setup = .downloading(model: choice.model.id, fraction: 0)
-            try await downloader.fetch(choice.model, into: models)
-            if let d = choice.drafter { try await downloader.fetch(d, into: models) }
-            guard choice.fits else {
-                setup = .waitingForMemory("\(choice.model.id) needs about \(Int(choice.model.working_set_gib)) GiB of usable memory; \(available >> 30) GiB is available now. Close other apps and retry.")
-                return
+        } catch { setup = .unavailable("SimpleMacAI is incomplete. Please reinstall it.") }
+    }
+
+    /// Called only from the consent button. Starts at once on any Mac: neither RAM
+    /// nor current headroom is a reason not to download.
+    func startDownload() {
+        guard let m = manifest?.model, downloadTask == nil else { return }
+        let downloader = ModelDownloader()
+        let base = m.totalBytes - ModelDownloader.remainingBytes(of: m, in: models)
+        let received = Counter()
+        downloader.onBytes = { n in
+            let done = received.add(n)
+            Task { @MainActor in
+                if case .downloading = self.setup { self.setup = .downloading(received: base + done, total: m.totalBytes) }
             }
-            setup = .starting
-            await engine.start(executable: Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/oxil-server"),
-                               modelDir: models.appendingPathComponent(choice.model.id),
-                               drafterDir: choice.drafter.map { models.appendingPathComponent($0.id) },
-                               cacheDir: support.appendingPathComponent("cache", isDirectory: true))
-            if engine.state == .ready { settings.endpoint = engine.endpoint; setup = .ready }
-            else if case .failed(let why) = engine.state { setup = .failed(why) }
-        } catch {
-            setup = .failed("\(error)")
         }
+        setup = .downloading(received: base, total: m.totalBytes)
+        downloadTask = Task {
+            defer { downloadTask = nil }
+            do {
+                try await downloader.fetch(m, into: models, onVerify: { Task { @MainActor in
+                    if case .downloading = self.setup { self.setup = .verifying } } })
+                await startEngine()
+            } catch is CancellationError {
+                await prepare()
+            } catch let error as URLError where error.code == .cancelled {
+                await prepare()
+            } catch {
+                setup = .downloadFailed("\(error)")
+            }
+        }
+    }
+
+    /// Keeps partial files; the next consent resumes them.
+    func cancelDownload() { downloadTask?.cancel() }
+
+    func retry() async {
+        guard let m = manifest?.model else { await prepare(); return }
+        if ModelDownloader.isInstalled(m, in: models) { await startEngine() } else { await prepare() }
+    }
+
+    private func startEngine() async {
+        guard let m = manifest?.model else { return }
+        // Inference safety is separate from download: the model stays fixed, we only explain.
+        switch Readiness.inference(model: m, availableBytes: Headroom.sample().availableBytes,
+                                   physicalBytes: ProcessInfo.processInfo.physicalMemory) {
+        case .never(let need, let physical):
+            setup = .unavailable("The model needs about \(need >> 30) GiB of memory in use and this Mac has \(physical >> 30) GiB. Its files are downloaded, but running it here is not supported.")
+            return
+        case .notNow(let need, let available):
+            setup = .unavailable("There is not enough free memory right now (about \(need >> 30) GiB needed, \(available >> 30) GiB available). Close some apps and try again.")
+            return
+        case .ok: break
+        }
+        setup = .starting
+        await engine.start(executable: Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/oxil-server"),
+                           modelDir: ModelDownloader.directory(of: m, in: models),
+                           cacheDir: Self.support.appendingPathComponent("cache", isDirectory: true))
+        if engine.state == .ready { settings.endpoint = engine.endpoint; setup = .ready }
+        else if case .failed(let why) = engine.state { setup = .unavailable("The model could not start (\(why)). Please try again.") }
+    }
+
+    // MARK: Folders. The canonical path is the whole identity; closing a tab deletes nothing.
+
+    static func canonicalFolder(_ path: String) -> URL? {
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue else { return nil }
+        return URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL
     }
 
     func openFolder() {
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
-        panel.prompt = "Open Project"
-        if panel.runModal() == .OK, let url = panel.url { add(url, save: true) }
+        panel.prompt = "Open"
+        if panel.runModal() == .OK, let url = panel.url { open(path: url.path) }
     }
 
-    func add(_ url: URL, save: Bool) {
+    func open(path: String) {
+        guard let url = Self.canonicalFolder(path) else {
+            recents.removeAll { $0 == path }; UserDefaults.standard.set(recents, forKey: recentsKey); return
+        }
+        add(url, save: true)
+    }
+
+    private func add(_ url: URL, save: Bool) {
         if let existing = tabs.first(where: { $0.folder == url }) { selection = existing.id; return }
         let tab = ProjectTab(folder: url, settings: { [unowned self] in self.settings })
         tabs.append(tab)
         selection = tab.id
-        if save { persist() }
+        if save {
+            recents = Array(([url.path] + recents.filter { $0 != url.path }).prefix(10))
+            UserDefaults.standard.set(recents, forKey: recentsKey)
+            persistTabs()
+        }
     }
 
     func close(_ tab: ProjectTab) {
         tab.close()
         tabs.removeAll { $0.id == tab.id }
         if selection == tab.id { selection = tabs.last?.id }
-        persist()
+        persistTabs()
     }
 
-    private func persist() {
-        UserDefaults.standard.set(tabs.map(\.folder.path), forKey: defaultsKey)
+    private func persistTabs() { UserDefaults.standard.set(tabs.map(\.folder.path), forKey: tabsKey) }
+}
+
+private extension URL {
+    /// The nearest ancestor that exists (free-space queries need a real path).
+    var existsOrParent: URL {
+        var u = self
+        while !FileManager.default.fileExists(atPath: u.path), u.pathComponents.count > 1 { u.deleteLastPathComponent() }
+        return u
     }
 }

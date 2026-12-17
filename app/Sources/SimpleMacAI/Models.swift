@@ -24,6 +24,7 @@ final class ProjectTab: ObservableObject, Identifiable {
     @Published var busy = false
     @Published var permission: ACPClient.PermissionRequest?
     @Published var ready = false
+    @Published var history: [ACPClient.SessionSummary] = []
     var name: String { folder.lastPathComponent }
 
     private var client: ACPClient?
@@ -42,10 +43,11 @@ final class ProjectTab: ObservableObject, Identifiable {
             self.client = client
             client.onEvent = { [weak self] event in Task { @MainActor in self?.handle(event) } }
             try await client.initialize()
-            // Resume the newest stored session of this folder, else start fresh.
-            if let last = try await client.listSessions(cwd: folder.path).first {
-                try await client.loadSession(id: last, cwd: folder.path)
-                sessionID = last
+            // Resume the newest stored conversation of this folder, else start fresh.
+            history = try await client.listSessions(cwd: folder.path)
+            if let last = history.first {
+                try await client.loadSession(id: last.id, cwd: folder.path)
+                sessionID = last.id
             } else {
                 sessionID = try await client.newSession(cwd: folder.path)
             }
@@ -53,6 +55,32 @@ final class ProjectTab: ObservableObject, Identifiable {
         } catch {
             items.append(.init(kind: .notice, text: "Agent unavailable: \(error)"))
         }
+    }
+
+    /// Switches to a stored conversation of this folder (replayed as text; tools are not re-run).
+    func open(_ summary: ACPClient.SessionSummary) {
+        guard let client, !busy, summary.id != sessionID else { return }
+        Task {
+            do {
+                items = []
+                try await client.loadSession(id: summary.id, cwd: folder.path)
+                sessionID = summary.id
+            } catch { items.append(.init(kind: .notice, text: "\(error)")) }
+        }
+    }
+
+    func newChat() {
+        guard let client, !busy else { return }
+        Task {
+            do {
+                items = []
+                sessionID = try await client.newSession(cwd: folder.path)
+            } catch { items.append(.init(kind: .notice, text: "\(error)")) }
+        }
+    }
+
+    private func refreshHistory() async {
+        if let client, let h = try? await client.listSessions(cwd: folder.path) { history = h }
     }
 
     func send(_ text: String) {
@@ -68,6 +96,7 @@ final class ProjectTab: ObservableObject, Identifiable {
             }
             busy = false
             permission = nil
+            await refreshHistory()
         }
     }
 
@@ -121,7 +150,7 @@ struct AgentSettings {
     var executable: URL
     var dataDir: URL
     var endpoint: String
-    var model: String
+    var model: String = "qwen4"
 
     static func resolve() -> AgentSettings {
         let env = ProcessInfo.processInfo.environment
@@ -132,8 +161,7 @@ struct AgentSettings {
         return AgentSettings(
             executable: exe,
             dataDir: support.appendingPathComponent("zerostack", isDirectory: true),
-            endpoint: env["SIMPLEMACAI_ENDPOINT"] ?? "http://127.0.0.1:18080/v1",
-            model: env["SIMPLEMACAI_MODEL"] ?? "qwen4")
+            endpoint: env["SIMPLEMACAI_ENDPOINT"] ?? "http://127.0.0.1:18080/v1")
     }
 
     /// Writes a minimal config (local endpoint, nothing else) and starts the
