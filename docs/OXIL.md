@@ -77,6 +77,8 @@ Findings behind the code change:
 - Same prompt, temp 0: the cold-prefill run differs from cached reruns even at 256 slots, so that difference is not caused by reduced slots. Reduced-slot output differs from the fused full-resident output (different kernel path and f32 group accumulation), so equality with 256 slots is not claimed.
 - Not changed because not measured as a cost: LRFU policy, 30 s cooldown and the halving step. Prefill at small tiers works but re-reads experts in slot-sized groups (about 2.6-4.6 s for a 1300-token prompt at 32-96 slots versus 1.5 s fully resident).
 
+Concurrent clients (64 slots, isolated engine, 4 simultaneous streamed requests of 150 tokens): requests are served one after another in arrival order (ttft 0.9, 6.9, 12.8, 16.3 s), all finished, 23-28 tok/s each, no errors. This is engine-level queuing only; ZeroStack/ACP tabs through the app against this engine were not run.
+
 ## Not done (open)
 
 - Several tabs on the slot path; 96/192 with the batched path; real 4/6/8 GiB headroom scenarios; the real `Hard` path and retryable stop on a real model.
