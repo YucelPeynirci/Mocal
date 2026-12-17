@@ -3,7 +3,7 @@
 ## MVP
 
 - [x] Select GPL-3.0-only and upstream ZeroStack with ACP/stdio.
-- [ ] Pin and test a minimal ZeroStack build (ACP only where supported); verify local Qwen4 tool calling, permissions, cancellation, resume and project isolation.
+- [ ] Pin and test a minimal ZeroStack build (partial: build and ACP prompt/tool flow verified, see docs/UPSTREAM.md; permissions, cancel, resume and isolation open) (ACP only where supported); verify local Qwen4 tool calling, permissions, cancellation, resume and project isolation.
 - [ ] Benchmark Oxil first. Inspect existing memory, expert and KV cache mechanisms before writing code. Compare compatible alternatives only if required; ship one backend.
 - [ ] Implement automatic model setup using supported checkpoints, quantization, storage and current usable memory. Avoid installed-RAM-based runtime presets.
 - [ ] Share model weights across all tabs; reuse backend scheduling and session mechanisms. Queue fairly when concurrent inference would exceed safe headroom.
