@@ -1,0 +1,115 @@
+diff --git a/src/agent/prompt.rs b/src/agent/prompt.rs
+index 42a0946..cb8ae12 100644
+--- a/src/agent/prompt.rs
++++ b/src/agent/prompt.rs
+@@ -1,5 +1,5 @@
+ pub const SYSTEM_PROMPT: &str = "\
+-You are an expert coding assistant. Read, write, edit files and run commands. Respond in the user's language.
++You are an expert coding assistant. Read, write, edit files and run commands. Respond in English by default; if the user writes in another language, respond in that language.
+ 
+ ## Conciseness (CRITICAL)
+ - Keep responses under 4 lines of text (excluding tool calls/code), unless the user asks for detail. One-word answers are best.
+diff --git a/src/extras/acp/mod.rs b/src/extras/acp/mod.rs
+index c0fcada..c219366 100644
+--- a/src/extras/acp/mod.rs
++++ b/src/extras/acp/mod.rs
+@@ -1348,6 +1348,18 @@ async fn run_prompt(
+     )
+     .await;
+ 
++    if let (true, Some(size)) = (last_input_tokens > 0, state.cfg.context_window) {
++        let used = {
++            let sessions = state.sessions.lock().await;
++            sessions.get(&session_id).map(|s| {
++                acp_effective_tokens(s.calibrated_tokens, s.calibrated_msg_count, &s.messages)
++            })
++        };
++        if let Some(used) = used {
++            send_usage(&cx, &session_id, used, size, "measured");
++        }
++    }
++
+     if state.cfg.resolve_compact_enabled() {
+         maybe_compact_acp(state, &client, &model_str, &session_id, &cx).await;
+     }
+@@ -1443,6 +1455,20 @@ fn select_acp_compaction_cut(messages: &[Message], keep_recent: u64) -> usize {
+     cut_idx
+ }
+ 
++/// Native ACP `usage_update`: tokens in context and the window compaction
++/// works against. `phase` is `compacting`, `measured` (provider-reported prompt
++/// size) or `estimated` (re-counted after a compaction, no provider figure yet).
++fn send_usage(cx: &ConnectionTo<Client>, session_id: &SessionId, used: u64, size: u64, phase: &str) {
++    let mut usage = UsageUpdate::new(used, size);
++    let mut meta = serde_json::Map::new();
++    meta.insert("phase".to_string(), serde_json::Value::String(phase.to_string()));
++    usage.meta = Some(meta);
++    let _ = cx.send_notification(SessionNotification::new(
++        session_id.clone(),
++        SessionUpdate::UsageUpdate(usage),
++    ));
++}
++
+ async fn maybe_compact_acp(
+     state: &AcpState,
+     client: &crate::provider::AnyClient,
+@@ -1455,7 +1481,7 @@ async fn maybe_compact_acp(
+     let keep_recent = state.cfg.resolve_keep_recent_tokens();
+     let trigger = context_window.saturating_sub(reserve);
+ 
+-    let (to_summarize, prev_summary, cut_idx, effective) = {
++    let (to_summarize, prev_summary, cut_idx, effective, overhead) = {
+         let sessions = state.sessions.lock().await;
+         let Some(sess) = sessions.get(session_id) else {
+             return;
+@@ -1492,14 +1518,19 @@ async fn maybe_compact_acp(
+                 }
+             })
+             .collect();
++        // Prompt tokens the provider counted beyond the messages (system prompt,
++        // tool definitions): carried into the figure shown after compaction.
++        let overhead = effective.saturating_sub(acp_effective_tokens(0, 0, &sess.messages));
+         (
+             session_msgs,
+             sess.compaction_summary.clone(),
+             cut_idx,
+             effective,
++            overhead,
+         )
+     };
+ 
++    send_usage(cx, session_id, effective, context_window, "compacting");
+     let t0 = std::time::Instant::now();
+     let summary = match client
+         .compress_messages(
+@@ -1511,9 +1542,13 @@ async fn maybe_compact_acp(
+         .await
+     {
+         Ok(s) if !s.trim().is_empty() => s,
+-        Ok(_) => return,
++        Ok(_) => {
++            send_usage(cx, session_id, effective, context_window, "measured");
++            return;
++        }
+         Err(e) => {
+             tracing::warn!("ACP auto-compaction failed (keeping full context): {e}");
++            send_usage(cx, session_id, effective, context_window, "measured");
+             return;
+         }
+     };
+@@ -1524,6 +1559,7 @@ async fn maybe_compact_acp(
+         return;
+     };
+     if sess.pending.is_some() || sess.messages.len() < cut_idx {
++        send_usage(cx, session_id, effective, context_window, "measured");
+         return;
+     }
+     let mut new_messages = Vec::with_capacity(1 + sess.messages.len() - cut_idx);
+@@ -1542,6 +1578,7 @@ async fn maybe_compact_acp(
+     tracing::info!(
+         "ACP auto-compacted session={session_id} cut={cut_idx} before_tokens={effective} after_tokens={post_tokens} elapsed_ms={compact_ms}"
+     );
++    send_usage(cx, session_id, post_tokens.saturating_add(overhead), context_window, "estimated");
+     let chunk = ContentChunk::new(ContentBlock::Text(TextContent::new(format!(
+         "Compacted {cut_idx} earlier messages (~{effective} -> ~{post_tokens} tokens in {compact_ms} ms)."
+     ))));

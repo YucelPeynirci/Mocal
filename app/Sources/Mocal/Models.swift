@@ -97,6 +97,22 @@ func chatRows(_ items: [ChatItem]) -> [ChatRow] {
     return rows
 }
 
+/// What the agent last reported about its context window.
+struct ContextUsage: Equatable {
+    var used: UInt64
+    var size: UInt64
+    var compacting = false
+    var estimated = false
+}
+
+/// Bottom-bar text. Unknown values are shown as such.
+func contextLabel(_ c: ContextUsage?) -> String {
+    guard let c else { return "Context: unknown" }
+    if c.compacting { return "Compacting context…" }
+    let f = { (n: UInt64) in n.formatted(.number.grouping(.automatic).locale(Locale(identifier: "en_US"))) }
+    return "Context: \(c.estimated ? "~" : "")\(f(c.used)) / \(f(c.size)) tokens"
+}
+
 /// One project tab: one agent process, one ACP session.
 @MainActor
 final class ProjectTab: ObservableObject, Identifiable {
@@ -119,6 +135,9 @@ final class ProjectTab: ObservableObject, Identifiable {
     @Published var permission: ACPClient.PermissionRequest?
     @Published var ready = false
     @Published private(set) var needsReconnect = false
+    /// Context of this tab's conversation, from the agent's native usage events.
+    /// `nil` until the agent has reported one; never guessed.
+    @Published private(set) var context: ContextUsage?
     @Published var draft = ""
     /// Chosen in the composer; takes effect with the next message of this tab only.
     @Published var reasoning: ReasoningLevel = .off
@@ -162,7 +181,7 @@ final class ProjectTab: ObservableObject, Identifiable {
             return
         }
         let previousItems = items
-        if needsReconnect { items = [] }
+        if needsReconnect { items = []; context = nil }
         needsReconnect = false
         appliedReasoning = reasoning
         client = connection
@@ -235,6 +254,7 @@ final class ProjectTab: ObservableObject, Identifiable {
         Task {
             do {
                 items = []
+                context = nil
                 try await client.loadSession(id: summary.id, cwd: folder.path)
                 sessionID = summary.id
             } catch { items.append(.init(kind: .notice, text: "\(error)")) }
@@ -246,6 +266,7 @@ final class ProjectTab: ObservableObject, Identifiable {
         Task {
             do {
                 items = []
+                context = nil
                 sessionID = try await client.newSession(cwd: folder.path)
             } catch { items.append(.init(kind: .notice, text: "\(error)")) }
         }
@@ -309,6 +330,9 @@ final class ProjectTab: ObservableObject, Identifiable {
         case .message(let t):
             if case .assistant = items.last?.kind { items[items.count - 1].text += t }
             else { items.append(.init(kind: .assistant, text: t)) }
+        case .userMessage(let t):
+            if case .user = items.last?.kind { items[items.count - 1].text += t }
+            else { items.append(.init(kind: .user, text: t)) }
         case .thought(let t):
             if case .thought = items.last?.kind { items[items.count - 1].text += t }
             else { items.append(.init(kind: .thought, text: t)) }
@@ -323,6 +347,9 @@ final class ProjectTab: ObservableObject, Identifiable {
             }
         case .permission(let request):
             permission = request
+        case .usage(let used, let size, let phase):
+            context = ContextUsage(used: used, size: size, compacting: phase == "compacting",
+                                   estimated: phase == "estimated")
         case .exited:
             if ready {
                 ready = false
@@ -330,6 +357,7 @@ final class ProjectTab: ObservableObject, Identifiable {
                 permission = nil
                 client = nil
                 sessionID = nil
+                context = nil
                 needsReconnect = true
             }
         }
@@ -342,6 +370,9 @@ struct AgentSettings {
     var dataDir: URL
     var endpoint: String
     var model: String = "qwen4"
+    /// The engine's real context limit, when it reported one. The agent then
+    /// summarizes older messages only as the conversation nears this limit.
+    var contextWindow: UInt64?
 
     static func resolve() -> AgentSettings {
         let env = ProcessInfo.processInfo.environment
@@ -364,11 +395,13 @@ struct AgentSettings {
         let configDir = dataDir.appendingPathComponent("config-\(reasoning.rawValue)", isDirectory: true)
         try FileManager.default.createDirectory(at: configDir, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
+        let window = contextWindow.map { "compact_enabled = true\ncontext_window = \($0)\n" } ?? ""
         let config = """
         provider = "local"
         model = "\(model)"
         reasoning = "\(reasoning.rawValue)"
         enable-exa-mcp = false
+        \(window)
         [custom_providers.local]
         provider_type = "openai"
         base_url = "\(endpoint)"

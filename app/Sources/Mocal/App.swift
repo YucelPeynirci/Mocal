@@ -248,7 +248,11 @@ final class Store: ObservableObject {
         await engine.start(executable: Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/oxil-server"),
                            modelDir: ModelDownloader.directory(of: m, in: models),
                            cacheDir: Self.support.appendingPathComponent("cache", isDirectory: true))
-        if engine.state == .ready { settings.endpoint = engine.endpoint; setup = .ready }
+        if engine.state == .ready {
+            settings.endpoint = engine.endpoint
+            settings.contextWindow = await engine.contextWindow()
+            setup = .ready
+        }
         else if case .failed(let why) = engine.state { setup = .unavailable("The model could not start (\(why)). Please try again.") }
     }
 

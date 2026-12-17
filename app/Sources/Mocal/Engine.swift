@@ -74,6 +74,18 @@ final class Engine: ObservableObject {
         process = nil
     }
 
+    /// The engine's real context limit, asked once after startup (no polling).
+    /// `nil` when it does not report one.
+    func contextWindow() async -> UInt64? {
+        guard let url = URL(string: "http://127.0.0.1:\(port)/health") else { return nil }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 2
+        guard let (data, _) = try? await URLSession.shared.data(for: req),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let n = (json["max_context_tokens"] as? NSNumber)?.uint64Value, n > 0 else { return nil }
+        return n
+    }
+
     func healthy() async -> Bool {
         guard let url = URL(string: "http://127.0.0.1:\(port)/health") else { return false }
         var req = URLRequest(url: url)

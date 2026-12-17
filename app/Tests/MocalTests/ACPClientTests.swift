@@ -52,6 +52,32 @@ final class ProjectTabTests: XCTestCase {
         XCTAssertEqual(tab.draft, "Keep this unsent message")
     }
 
+    func testTabReportsNativeContextUsage() async throws {
+        guard let exe = ProcessInfo.processInfo.environment["MOCAL_ZEROSTACK"] else {
+            throw XCTSkip("MOCAL_ZEROSTACK not set")
+        }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let folder = root.appendingPathComponent("ctx")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        var settings = AgentSettings(executable: URL(fileURLWithPath: exe), dataDir: root.appendingPathComponent("data"),
+                                     endpoint: "http://127.0.0.1:18999/v1", model: "stub")
+        settings.contextWindow = 262_144
+        let tab = ProjectTab(folder: folder, settings: { settings })
+        defer { tab.close() }
+        await tab.start()
+        XCTAssertNil(tab.context, "unknown until the agent reports")
+        tab.send("count?")
+        for _ in 0..<100 where tab.busy || tab.context == nil { try await Task.sleep(for: .milliseconds(100)) }
+        let c = try XCTUnwrap(tab.context)
+        XCTAssertGreaterThan(c.used, 0)
+        XCTAssertEqual(c.size, 262_144)
+        XCTAssertFalse(c.compacting)
+        tab.newChat()
+        try await Task.sleep(for: .milliseconds(500))
+        XCTAssertNil(tab.context, "a new chat has no measurement yet")
+    }
+
     func testPromptToolPermissionAndResume() async throws {
         guard let exe = ProcessInfo.processInfo.environment["MOCAL_ZEROSTACK"] else {
             throw XCTSkip("MOCAL_ZEROSTACK not set")
@@ -125,6 +151,34 @@ final class ProjectTabTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(500))
         XCTAssertTrue(again.items.isEmpty)
         again.close()
+    }
+}
+
+final class ContextUsageTests: XCTestCase {
+    func testLabelsNeverInventAFigure() {
+        XCTAssertEqual(contextLabel(nil), "Context: unknown")
+        XCTAssertEqual(contextLabel(ContextUsage(used: 1234, size: 262_144)), "Context: 1,234 / 262,144 tokens")
+        XCTAssertEqual(contextLabel(ContextUsage(used: 900, size: 262_144, compacting: false, estimated: true)),
+                       "Context: ~900 / 262,144 tokens")
+        XCTAssertEqual(contextLabel(ContextUsage(used: 250_000, size: 262_144, compacting: true)), "Compacting context…")
+    }
+
+    func testConfigEnablesCompactionOnlyWithTheEnginesRealLimit() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        var settings = AgentSettings(executable: URL(fileURLWithPath: "/usr/bin/false"), dataDir: root,
+                                     endpoint: "http://127.0.0.1:1/v1")
+        let file = root.appendingPathComponent("config-off/config.toml")
+        _ = try? settings.launch(folder: root)
+        let plain = try String(contentsOf: file, encoding: .utf8)
+        XCTAssertFalse(plain.contains("context_window"))
+        XCTAssertFalse(plain.contains("compact_enabled"))
+        settings.contextWindow = 262_144
+        _ = try? settings.launch(folder: root)
+        let sized = try String(contentsOf: file, encoding: .utf8)
+        XCTAssertTrue(sized.contains("context_window = 262144"))
+        XCTAssertTrue(sized.contains("compact_enabled = true"))
+        XCTAssertFalse(sized.contains("reserve_tokens"), "native thresholds stay at the agent's defaults")
     }
 }
 

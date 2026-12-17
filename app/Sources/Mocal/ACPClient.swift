@@ -6,10 +6,15 @@ import Foundation
 final class ACPClient: @unchecked Sendable {
     enum Event {
         case message(String)
+        /// Replay of a stored user message while a conversation is loaded.
+        case userMessage(String)
         case thought(String)
         case toolStarted(id: String, title: String)
         case toolUpdated(id: String, status: String, output: String)
         case permission(PermissionRequest)
+        /// Native `usage_update`: tokens in context, window size, and whether the
+        /// figure is `measured`, `estimated` or a `compacting` run is in progress.
+        case usage(used: UInt64, size: UInt64, phase: String)
         case exited
     }
 
@@ -177,6 +182,8 @@ final class ACPClient: @unchecked Sendable {
         switch kind {
         case "agent_message_chunk":
             if let t = (update["content"] as? [String: Any])?["text"] as? String { onEvent?(.message(t)) }
+        case "user_message_chunk":
+            if let t = (update["content"] as? [String: Any])?["text"] as? String { onEvent?(.userMessage(t)) }
         case "agent_thought_chunk":
             if let t = (update["content"] as? [String: Any])?["text"] as? String { onEvent?(.thought(t)) }
         case "tool_call":
@@ -186,6 +193,11 @@ final class ACPClient: @unchecked Sendable {
                 (($0["content"] as? [String: Any])?["text"]) as? String
             }.joined(separator: "\n") ?? ""
             onEvent?(.toolUpdated(id: update["toolCallId"] as? String ?? "", status: update["status"] as? String ?? "", output: text))
+        case "usage_update":
+            guard let used = (update["used"] as? NSNumber)?.uint64Value,
+                  let size = (update["size"] as? NSNumber)?.uint64Value else { return }
+            let phase = (update["_meta"] as? [String: Any])?["phase"] as? String ?? "measured"
+            onEvent?(.usage(used: used, size: size, phase: phase))
         default: break
         }
     }

@@ -51,3 +51,11 @@ Because `syspolicy_check distribution` can only pass for a Developer ID notarize
 ## v0.0.1 test pre-release evidence
 
 Asset `Mocal.zip` SHA-256 `960254268e01e496ba8726be53fe597c63d8779726fd5b11f3bb0d475122abf2`, pinned in the release `install.sh`. From the real GitHub download, with `env -i`, a clean temporary HOME and stock PATH, without sudo (the test account is in the macOS admin group, so a standard non-admin account on a separate device is still untested): install, reinstall, launcher, signature check, app opened through the launcher with a window, engine ready, real completion, real ZeroStack `write` call with permission through the installed agent (2.2 GiB engine RSS, swap unchanged), SIGTERM leaves no engine. Not covered: click-through of the window, a clean Mac, macOS below 27, sustained memory pressure.
+
+## v0.0.5 pre-release evidence
+
+Built with `scripts/package-app.sh` (ZeroStack patches 0001-0005, Oxil patches 0001-0006; both patch series re-applied to pristine pinned checkouts and compared byte-for-byte with the built trees). `audit-app.py --local` passes (macOS 27.0 minimum) and the bundle signature verifies. Swift tests (31, one skipped without a real agent) and the ZeroStack suite (1,044) pass; `tests/context_e2e.py` passes.
+
+On the 32 GiB development Mac with the real model, from the app's own window: the bottom bar shows `Context: unknown` for a fresh or resumed chat, then `Context: 2,123 / 1,048,576 tokens` style figures after a reply, per tab (a second tab stays `unknown`; switching back restores the first tab's figure). Replies were English to an English request and followed a Turkish and a German request in those languages. The same run with a 13 GiB incompressible allocation (available memory 9-10 GiB, pressure Normal, swap unchanged at 0.4 GiB) behaved the same, with 13 s for the first reply after the allocation versus 7 s without. Real compaction was exercised only with a test-only small window (see ZeroStack integration); the product window (about 1M tokens) was not filled. Resumed chats now show the stored user messages again (they were dropped before).
+
+Not tested: a physical 8 GB Mac (no such machine here; only equivalent live headroom of about 9 GiB on a 32 GiB Mac), sustained Warn/Hard memory pressure, a clean non-admin Mac, a click-through with real mouse input, macOS below 27.

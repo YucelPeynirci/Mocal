@@ -12,7 +12,7 @@ class H(BaseHTTPRequestHandler):
     def do_POST(self):
         n=int(self.headers.get("content-length",0));req=json.loads(self.rfile.read(n))
         msgs=req["messages"];last=msgs[-1]
-        sys.stderr.write("REQ roles=%s stream=%s\n"%([m["role"] for m in msgs],req.get("stream")));sys.stderr.flush()
+        sys.stderr.write("REQ sys=%s roles=%s stream=%s\n"%(str(msgs[0]["content"])[:50],[m["role"] for m in msgs],req.get("stream")));sys.stderr.flush()
         utext=[m for m in msgs if m["role"]=="user"][-1]["content"]
         if isinstance(utext,list): utext=" ".join(p.get("text","") for p in utext)
         effort=req.get("reasoning_effort")
@@ -21,10 +21,28 @@ class H(BaseHTTPRequestHandler):
         for m in reversed(msgs):
             if m["role"]=="user": break
             if m["role"]=="tool": tools_since+=1
-        if utext == "count?":
+        sysm=" ".join(str(m["content"]) for m in msgs if m["role"]=="system")
+        if "conversation summarizer" in sysm:
+            if req.get("stream"):
+                self.send_response(200);self.send_header("content-type","text/event-stream");self.end_headers()
+                for e in (chunk({"role":"assistant","content":"SUMMARY of earlier work"}),chunk({},"stop")): self.wfile.write(("data: "+json.dumps(e)+"\n\n").encode())
+                self.wfile.write(b"data: [DONE]\n\n")
+            else:
+                b=json.dumps({"id":"x","object":"chat.completion","model":"stub","choices":[{"index":0,"message":{"role":"assistant","content":"SUMMARY of earlier work"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}).encode()
+                self.send_response(200);self.send_header("content-type","application/json");self.end_headers();self.wfile.write(b)
+            return
+        if utext == "lang?":
+            self.send_response(200);self.send_header("content-type","text/event-stream");self.end_headers()
+            ok="English by default" in sysm and "another language, respond in that language" in sysm
+            for e in (chunk({"role":"assistant","content":"english_default=%s"%ok}),chunk({},"stop")): self.wfile.write(("data: "+json.dumps(e)+"\n\n").encode())
+            self.wfile.write(b"data: [DONE]\n\n")
+            return
+        if utext.startswith("count?"):
             n=sum(1 for m in msgs if m["role"]=="user")
             self.send_response(200);self.send_header("content-type","text/event-stream");self.end_headers()
-            for e in (chunk({"role":"assistant","content":"users=%d"%n}),chunk({},"stop")): self.wfile.write(("data: "+json.dumps(e)+"\n\n").encode())
+            ptok=max(1,len(json.dumps(msgs))//4)
+            e2=chunk({},"stop"); e2["usage"]={"prompt_tokens":ptok,"completion_tokens":1,"total_tokens":ptok+1}
+            for e in (chunk({"role":"assistant","content":"users=%d"%n}),e2): self.wfile.write(("data: "+json.dumps(e)+"\n\n").encode())
             self.wfile.write(b"data: [DONE]\n\n")
             return
         if utext == "effort?" or utext == "think":
@@ -63,8 +81,11 @@ class H(BaseHTTPRequestHandler):
             delta={"role":"assistant","tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":nm,"arguments":json.dumps(ar)}}]};fin="tool_calls"
         if req.get("stream"):
             self.send_response(200);self.send_header("content-type","text/event-stream");self.end_headers()
+            ptok=max(1,len(json.dumps(msgs))//4)   # fixture figure: about 4 characters per token
             for d,f in ((delta,None),({},fin)):
-                self.wfile.write(("data: "+json.dumps(chunk(d,f))+"\n\n").encode())
+                c=chunk(d,f)
+                if f: c["usage"]={"prompt_tokens":ptok,"completion_tokens":1,"total_tokens":ptok+1}
+                self.wfile.write(("data: "+json.dumps(c)+"\n\n").encode())
             self.wfile.write(b"data: [DONE]\n\n")
         else:
             b=json.dumps({"id":"x","object":"chat.completion","model":"stub","choices":[{"index":0,"message":delta,"finish_reason":fin}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}).encode()

@@ -22,7 +22,7 @@ struct ContentView: View {
                 Welcome()
             }
             Divider()
-            StatusBar()
+            StatusBar(tab: store.tabs.first(where: { $0.id == store.selection }))
         }
     }
 }
@@ -424,6 +424,7 @@ struct PermissionBar: View {
 
 /// Minimal local performance indicators; sampled only while the window exists.
 struct StatusBar: View {
+    let tab: ProjectTab?
     @State private var headroom = Headroom.sample()
     var body: some View {
         HStack(spacing: 12) {
@@ -431,6 +432,7 @@ struct StatusBar: View {
             Text("headroom \(gib(headroom.availableBytes)) GiB")
             Text("swap \(gib(headroom.swapUsedBytes)) GiB")
             Spacer()
+            if let tab { ContextIndicator(tab: tab) }
         }.font(.caption).padding(.horizontal, 8).padding(.vertical, 4)
         .task {
             while !Task.isCancelled {
@@ -442,6 +444,18 @@ struct StatusBar: View {
     private var label: String { headroom.pressure == .normal ? "normal" : headroom.pressure == .warning ? "warning" : "critical" }
     private var color: Color { headroom.pressure == .normal ? .green : headroom.pressure == .warning ? .orange : .red }
     private func gib(_ b: UInt64) -> String { String(format: "%.1f", Double(b) / 1_073_741_824) }
+}
+
+/// This tab's context: updated only by the agent's usage events, no polling.
+struct ContextIndicator: View {
+    @ObservedObject var tab: ProjectTab
+    var body: some View {
+        let text = contextLabel(tab.context)
+        Label(text, systemImage: tab.context?.compacting == true ? "arrow.triangle.2.circlepath" : "text.alignleft")
+            .foregroundStyle(tab.context?.compacting == true ? Color.orange : Color.secondary)
+            .help("Tokens in this chat's context and the window the agent works within. Older messages are summarized automatically when the window fills. “~” marks a count estimated after summarizing; “unknown” means the agent has not reported yet.")
+            .accessibilityLabel(text)
+    }
 }
 
 /// First launch and every state before chat is possible. One model, no options.

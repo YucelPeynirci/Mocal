@@ -9,6 +9,15 @@ Pinned to upstream commit `d6bae22e97f6d95f36d2f5263bc04c8be0a187f0` (v1.8.7, GP
 
 3. **macOS shell isolation.** Mocal requires the native macOS shell backend. The project path is passed literally to a deny-by-default profile. The terminal receives a clean environment and a stock PATH. Commands and subprocesses can read and write the project, read specific macOS runtime paths and use standard shell tools. Network access and workspace symlink escapes stay blocked even when a command is approved.
 
+4. **Native compaction in ACP sessions (0004).** The ACP agent now uses ZeroStack's own compaction (`compress_messages`) when `compact_enabled` is set: after a turn, if the provider-calibrated token count passes `context_window - reserve_tokens`, older messages are summarized and the recent ones stay verbatim (cut aligned to a user turn, with a hysteresis floor). Mocal enables it only with the engine's reported limit (below).
+5. **Context usage and English default (0005).** After each turn the agent sends the native ACP `usage_update` (`used` = provider prompt tokens plus newer messages, `size` = the configured window, `_meta.phase` = `measured`). Compaction sends `phase: compacting` before the summary request, then `estimated` (messages re-counted plus the measured prompt overhead; the next turn replaces it with a measured figure) or `measured` again if compaction fails or is skipped. No window configured or no provider usage means no event, so the app shows "unknown". The base prompt now says to answer in English by default and in the user's language when they write in another.
+
+## Context policy (v0.0.5)
+
+Mocal asks the engine once for `max_context_tokens` (`/health`; 1,048,576 for the shipped model) and gives the agent that window with compaction on. Nothing else is configured: no fixed small window, no RAM percentage, no swap threshold. A 16K/32K window with compaction on was measured and rejected: 40 scripted turns took 183 s with the default policy and 211 s with it, and 143 s versus 262 s with a 13 GiB incompressible competing allocation, with the same swap (406 MiB) and no recall difference. The bar therefore shows the engine's real limit. Memory pressure from long contexts stays with Oxil's own relief and its retryable memory error; KV size and cache reuse are not reported per turn by the engine, so no KV-based compaction trigger was added.
+
+Real Qwen4 check (isolated engine, test-only window of 2,800 tokens, reserve 100): five compactions over ten turns, each `measured -> compacting -> estimated -> measured`, and the code word given in the first message was recalled after them. `tests/context_e2e.py` covers the same events against the stub.
+
 ## Verified (ACP over stdio, scripted OpenAI-compatible stub, isolated HOME)
 
 - Restrictive mode asks for every tool call. Deny and a cancelled permission request both block the tool and nothing is executed.
