@@ -63,3 +63,17 @@ Not tested: a physical 8 GB Mac (no such machine here; only equivalent live head
 ## v0.0.6 pre-release evidence
 
 ZeroStack patches 0001-0006 (0006 re-applied to the pristine pin and compared byte-for-byte with the build tree); Oxil unchanged (0001-0006). New `tests/context_e2e.py` cases against the stub: a large prompt with a warm prefix, a short slow prompt and a large prompt with a cached prefix but a slow first token never compact; a large uncached prompt with a slow first token on consecutive turns compacts once (`measured -> compacting -> estimated`) and then waits out the cooldown. Unit tests cover the slow-prefill and gain/cooldown rules. ZeroStack suite 1,046 passed, Swift tests 31 (one skipped without a real agent) with 0 failures. A real Qwen4 compaction with a test-only window recalled the first-message code word afterwards. Early compaction itself was exercised only against the stub (a real 24K+ uncached repeated prefill takes minutes per turn and was not reproduced); the real-engine prefill measurements are in the ZeroStack integration notes. Without a measured slowdown the v0.0.5 behaviour is unchanged. Still not tested: a physical 8 GB Mac, sustained Warn/Hard pressure, a clean non-admin Mac, a click-through with real mouse input, macOS below 27, filling the 1M window.
+
+### v0.0.6 low-memory competition test (32 GiB Mac, not an 8 GB device)
+
+Isolated engine and cache on the SSD2 test volume, real agent over ACP (1M window, compaction on), a fresh engine started *after* an incompressible, touched allocation sized to leave Mocal a given working area. A watchdog killed the allocation at pressure level 4, swap growth above 3 GiB or under 1 GiB available. Ten turns (code word, four-sentence answers, two pasted-text turns, recall; context grew to about 4K tokens):
+
+| Working area left | Median / max turn | Engine GPU memory | Swap delta | Pressure | Compactions | Recall |
+|---|---|---|---|---|---|---|
+| none (about 25 GiB) | 2.6 s / 7.7 s | 16.5 GiB | 0 | 1 | 0 | correct |
+| about 16 GiB (8 GiB held) | 3.9 s / 8.8 s | 16.0 GiB | 0 | 1 | 0 | correct |
+| about 11 GiB (16 GiB held) | 8.5 s / 13.0 s | 7-8 GiB (engine shed) | 0 | up to 2 (warn) | 0 | correct |
+| about 8 GiB (20 GiB held) | first turn 17.7 s | 4.4-4.9 GiB | +3.0 GiB | up to 2 | 0 | correct, but see below |
+
+Direct decode speed was 20-35 tok/s with no competition and 8-10 tok/s at 11 GiB; KV mode was `tq4` throughout and no KV footprint figure beyond total GPU memory is reported. The 8 GiB run was cut short by the safety watchdog: starting the engine under a 20 GiB allocation pushed 3 GiB of other processes to swap, so the allocation was released after the first turn and the remaining nine turns ran unconstrained; they are not evidence for 8 GiB. Only the first turn (17.7 s, 8 tok/s, `soft` engine pressure, no failure) was measured at that level. No compaction fired in any run, as intended, since memory pressure alone does not compact. A 32 GiB Mac with a synthetic allocation does not reproduce an 8 GB device (different OS footprint, GPU wired limit and compressor behavior); no physical 8 GB device was tested. Sustained 8 GiB operation remains unverified.
+
