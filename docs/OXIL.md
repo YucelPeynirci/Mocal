@@ -25,7 +25,7 @@ After the 3 GiB allocation was freed, `available` did not recover within 5 s (7 
 - **No fixed ceiling in live mode.** Without `--memory-ceiling-gib`, the ceiling follows live headroom only (an explicit value still caps it). The tier tables for hot-pool bytes, slots and checkpoints (and the "needs N GiB" RAM warning) are used only with `--no-live-headroom`.
 - **Hot pool sized from headroom.** Before each turn `pool_limits(available, pool_bytes, reserve)` gives a quarter of what the pool could occupy (1-32 GiB), one slot per GiB (1-4), 3-4 checkpoints. Equal headroom gives equal limits on any Mac. Limits shrink at once and grow again only after a 30 s quiet period and a >=25% step, so pressure that comes and goes does not make the pool evict and refill repeatedly.
 - **Relief while generating.** Every emitted token calls a tick; at most every 250 ms it reads the live level. While pressure lasts it performs one bounded release per reading in the existing order (Metal cache and SSD handles, RAM chunks, media cache, rewind checkpoints, idle LRU slots) and resets when pressure clears. The running generation's own KV/GDN state is never touched. If critical (Hard) pressure persists for three more readings after every step is spent, the turn ends with a retryable memory-pressure error instead of a silently truncated answer.
-- **Tested:** the policy (`live_budget.rs`) is pure and unit tested: equal headroom, bounds, shrink-at-once/grow-after-cooldown, step order, reset, throttle, stop only on persistent Hard. 32 + 13 library tests pass and both patches apply in order to a fresh pinned checkout. **Not tested:** the wiring inside a real generation, because no Qwen4 could be run (below). The numbers (quarter of spare, 250 ms, 3 readings, 30 s) are initial values, not measurements.
+- **Tested:** the policy (`live_budget.rs`) is pure and unit tested: equal headroom, bounds, shrink-at-once/grow-after-cooldown, step order, reset, throttle, stop only on persistent Hard. 32 + 13 library tests pass and both patches apply in order to a fresh pinned checkout. The real-model checks below cover release during generation. The numbers (quarter of spare, 250 ms, 3 readings, 30 s) are initial policy values.
 
 ## Expert offload: what was established
 
@@ -55,6 +55,14 @@ Measured on a 32 GiB Mac, Qwen4-35B-A3B-oQ3e-mtp, checkpoint read in place (not 
 Limits, stated plainly:
 - The 6.0 GiB minimum working set in the manifest stays provisional. Measured below: peak RSS 3.8-4.3 GB while generating at the 32-slot tier. It was never run against a real 4/6/8 GiB competing-headroom scenario, so it is not confirmed.
 - A deliberately creeping 15 GB allocation test was stopped by its own guard after the system reached Warn and swap rose by about 540 MB. It did not reach the engine floor, so the ladder below 128 slots, `Hard` handling and the retryable stop are untested on a real model. Simulations are not claimed as benchmarks.
+
+### Growing memory pressure during generation
+
+Two streamed requests with a 2,500-token limit ran against the same live-sized engine while a competing process progressively allocated incompressible memory.
+
+- The first request completed all 2,500 tokens at 33.3 tok/s (5.5 s to first token). The engine ran cache, RAM-chunk and media release steps, then halved expert residency from 256 to 128 slots. Sampled swap stayed at 750 MB for the duration of the request.
+- The second request was submitted after the competing allocation reached 10 GiB. The engine grew experts from 128 to 215 slots at request start. The watchdog sampled macOS Warn and swap rising from 750 to 3,288 MB, then killed the engine. The allocator also hit its swap guard and freed its buffers. The client received an incomplete HTTP stream and there was no completed-request telemetry.
+- The request-start resize precedes the worker's pressure evaluation. This is a path to investigate before increasing residency under competing load. The logs show the resize and swap spike in the same window, with insufficient sampling to attribute the swap increase to either process. The run leaves sustained `Hard`, a retryable stop and post-pressure recovery unverified.
 
 ### Slot-tier benchmark (`OXIL_EXPERT_SLOTS=N`, test-only pin)
 
