@@ -53,12 +53,31 @@ Measured on a 32 GiB Mac, Qwen4-35B-A3B-oQ3e-mtp, checkpoint read in place (not 
 - `available` (free + inactive + purgeable + speculative) can read several GiB while the kernel already reports Warn, so the kernel level, not `available` alone, must drive in-generation relief; it does.
 
 Limits, stated plainly:
-- The 6.0 GiB minimum working set in the manifest is provisional: 3.5 GiB resident at the smallest tier was measured at start, but generation at 32 slots (throughput, hit rate) was **not** benchmarked.
-- A deliberately creeping 15 GB allocation test was stopped by its own guard after the system reached Warn and swap rose by about 540 MB (from 0.6 to 1.1 GB). It did not reach the engine floor, so the ladder below 128 slots, `Hard` handling and the retryable stop are untested on a real model.
-- Quality at reduced slots is exact up to accumulation order (grouped routing) by design, but no output-equivalence run was done on the real model.
-- Slot hit rates and throughput at 32/64 slots, and concurrent tabs, are not measured.
+- The 6.0 GiB minimum working set in the manifest stays provisional. Measured below: peak RSS 3.8-4.3 GB while generating at the 32-slot tier. It was never run against a real 4/6/8 GiB competing-headroom scenario, so it is not confirmed.
+- A deliberately creeping 15 GB allocation test was stopped by its own guard after the system reached Warn and swap rose by about 540 MB. It did not reach the engine floor, so the ladder below 128 slots, `Hard` handling and the retryable stop are untested on a real model. Simulations are not claimed as benchmarks.
+
+### Slot-tier benchmark (`OXIL_EXPERT_SLOTS=N`, test-only pin)
+
+`OXIL_EXPERT_SLOTS=N` pins every layer to N slots (no live sizing) so small tiers are measured without creating memory pressure. Same checkpoint, temp 0, streamed client, 200-token replies, OS page cache warm (the cold first read took 9.9 s of SSD reads at 32 slots; later reads 1-2 s). Other workload idle, swap unchanged unless noted. Per-request counters (hits, misses, bytes read, read and stall time) are one `info` log line; no other telemetry.
+
+| Slots | tok/s (old miss path) | tok/s (batched) | p50 ms (old / batched) | p95 ms (batched) | miss rate | peak RSS GB |
+|---|---|---|---|---|---|---|
+| 32 | 12-19 | 19-22 | 72-91 / 67-76 | 87-118 | 36-42% | 3.8 / 4.3 |
+| 64 | 15-24 | 26-28 | 55-62 / 55-61 | 65-90 | 17-27% | 5.6 / 5.8 (6.1 unbounded batch) |
+| 96 | 21-31 | not run | 48-53 / - | - | 8-12% | 7.4 |
+| 128 | 28-34 | 30-36 | 43-47 / 45-48 | 59-75 | 5-14% | 9.1 / 9.8 |
+| 192 | 29-38 | not run | 38-52 / - | - | 1-11% | 12.6 |
+| 256 (fused, all resident) | 37-46 | 38-46 | 31-34 / 31-41 | 43-65 | - | footprint about 18 GB |
+
+Findings behind the code change:
+- Misses cost little in disk time (warm reads 1-2 s per 200 tokens) but stalled generation 4-6 s per 200 tokens. Cause: each miss did six separate reads, tensor uploads and slice updates, with a one-thread spawn per read. Read and write time was not the policy, it was the per-miss overhead.
+- Change: all misses of a layer step are read in one parallel pass for the six projections, and consecutive victim slots are written with one update; batches are capped at 16 experts so the transient host copy stays small (an uncapped version cost 0.5-0.7 GB more peak RSS). Hit/miss counts are unchanged (replacement policy untouched).
+- A/B result: miss stall 6.0 to 3.7-4.1 s at 32 slots and 4-6 to 2-2.8 s at 64; decode +25-60% at 32/64, small at 128, none at 256. Every output hash is bit-identical between old and new at 32, 64, 128 and 256 (5 prompts each), and unit tests (scattered multi-miss rotation vs full restore) pass on Metal.
+- A 32-slot re-run with the 16-expert cap was disturbed by another engine loading on the same Mac (cold page cache, swap +108 MB on the shared machine); its speed is not used. The 64-slot re-run was clean: same speed as uncapped, peak RSS 5.8 GB.
+- Same prompt, temp 0: the cold-prefill run differs from cached reruns even at 256 slots, so that difference is not caused by reduced slots. Reduced-slot output differs from the fused full-resident output (different kernel path and f32 group accumulation), so equality with 256 slots is not claimed.
+- Not changed because not measured as a cost: LRFU policy, 30 s cooldown and the halving step. Prefill at small tiers works but re-reads experts in slot-sized groups (about 2.6-4.6 s for a 1300-token prompt at 32-96 slots versus 1.5 s fully resident).
 
 ## Not done (open)
 
-- Benchmark at small slot counts and with several tabs; the real `Hard` path and retryable stop on a real model.
+- Several tabs on the slot path; 96/192 with the batched path; real 4/6/8 GiB headroom scenarios; the real `Hard` path and retryable stop on a real model.
 - Loading the checkpoint in place already avoids a copy; making expert pages OS-managed (mmap spike above) remains unneeded unless slot reads prove too slow.

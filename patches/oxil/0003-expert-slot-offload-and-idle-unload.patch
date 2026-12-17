@@ -1,8 +1,8 @@
 diff --git a/crates/oxil-engine/src/live_budget.rs b/crates/oxil-engine/src/live_budget.rs
-index 5f14f0d..a46d425 100644
+index 5f14f0d..32e36e1 100644
 --- a/crates/oxil-engine/src/live_budget.rs
 +++ b/crates/oxil-engine/src/live_budget.rs
-@@ -64,6 +64,56 @@ impl PoolSizer {
+@@ -64,6 +64,63 @@ impl PoolSizer {
      }
  }
  
@@ -10,6 +10,13 @@ index 5f14f0d..a46d425 100644
 +pub(crate) const EXPERT_MIN_DIVISOR: usize = 8;
 +/// Slots per layer a live-headroom engine loads with (`256 / 8`); the first request grows it.
 +pub(crate) const EXPERT_START_SLOTS: usize = 32;
++
++/// Test-only: `OXIL_EXPERT_SLOTS=N` pins every layer to N slots (no live sizing, no growth) so
++/// small tiers can be benchmarked without creating real memory pressure.
++pub(crate) fn pinned_expert_slots() -> Option<usize> {
++    static PIN: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
++    *PIN.get_or_init(|| std::env::var("OXIL_EXPERT_SLOTS").ok().and_then(|v| v.parse().ok()))
++}
 +
 +/// Experts per layer the live headroom can hold: what they occupy now plus what the system can
 +/// still give above the reserve, three quarters of it (the rest stays for the conversation).
@@ -59,7 +66,7 @@ index 5f14f0d..a46d425 100644
  /// One bounded release, in ascending order of disruption. The active generation's own KV/GDN
  /// state is never touched.
  #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-@@ -71,14 +121,17 @@ pub(crate) enum ReliefStep {
+@@ -71,14 +128,17 @@ pub(crate) enum ReliefStep {
      CacheFlush,
      RamChunks,
      MediaCache,
@@ -78,7 +85,7 @@ index 5f14f0d..a46d425 100644
      ReliefStep::Checkpoints,
      ReliefStep::IdleSlots,
  ];
-@@ -114,7 +167,12 @@ impl Relief {
+@@ -114,7 +174,12 @@ impl Relief {
          self.stopped
      }
  
@@ -92,7 +99,7 @@ index 5f14f0d..a46d425 100644
          self.last_ms = Some(now_ms);
          if level == MemoryPressureLevel::Ok {
              self.next = 0;
-@@ -122,6 +180,9 @@ impl Relief {
+@@ -122,6 +187,9 @@ impl Relief {
              return ReliefAction::Nothing;
          }
          if let Some(step) = STEPS.get(self.next) {
@@ -102,7 +109,7 @@ index 5f14f0d..a46d425 100644
              self.next += 1;
              return ReliefAction::Step(*step);
          }
-@@ -187,32 +248,73 @@ mod tests {
+@@ -187,32 +255,73 @@ mod tests {
          let mut r = Relief::default();
          let mut t = 0;
          for step in STEPS {
@@ -188,7 +195,7 @@ diff --git a/crates/oxil-engine/src/orker.rs b/crates/oxil-engine/src/orker.rs
 new file mode 100644
 index 0000000..e69de29
 diff --git a/crates/oxil-engine/src/reclaim.rs b/crates/oxil-engine/src/reclaim.rs
-index 5d55f3a..6f01c02 100644
+index 5d55f3a..d60bc0d 100644
 --- a/crates/oxil-engine/src/reclaim.rs
 +++ b/crates/oxil-engine/src/reclaim.rs
 @@ -3,13 +3,13 @@
@@ -262,7 +269,7 @@ index 5d55f3a..6f01c02 100644
 +/// grows (re-reading experts from the read-only checkpoint) only here, when a request is about
 +/// to use them, after a quiet period and by a meaningful step. Idle never restores experts.
 +pub(crate) fn resize_experts_from_headroom(rt: &mut WorkerRuntime) {
-+    if !rt.expert_offload {
++    if !rt.expert_offload || crate::live_budget::pinned_expert_slots().is_some() {
 +        return;
 +    }
 +    let Some((per_index, ne, cap)) = rt.model.expert_residency() else {
@@ -294,7 +301,7 @@ index 5d55f3a..6f01c02 100644
  pub(crate) fn resize_pool_from_headroom(rt: &mut WorkerRuntime) {
      if !rt.memory_guard.live_headroom() {
 diff --git a/crates/oxil-engine/src/runtime.rs b/crates/oxil-engine/src/runtime.rs
-index b6c2962..14ae9a2 100644
+index b6c2962..ba7f29f 100644
 --- a/crates/oxil-engine/src/runtime.rs
 +++ b/crates/oxil-engine/src/runtime.rs
 @@ -23,6 +23,7 @@ use crate::reclaim::COMPACT_CEILING_IDLE_THRESHOLD_BYTES;
@@ -314,12 +321,14 @@ index b6c2962..14ae9a2 100644
      pub(crate) started: Instant,
      pub(crate) media_cache: MediaCache,
      pub(crate) media_cfg: MediaConfig,
-@@ -100,6 +103,13 @@ pub(crate) fn init_runtime(
+@@ -100,6 +103,15 @@ pub(crate) fn init_runtime(
              ple_backing,
              ple_row_cache_bytes: cfg.ple_row_cache_bytes,
              vision_mode: requested_vision,
 +            // Start at the smallest tier; the first request grows to what the headroom allows.
-+            expert_capacity: if cfg.expert_offload && cfg.memory_guard.live_headroom() {
++            expert_capacity: if let Some(n) = crate::live_budget::pinned_expert_slots() {
++                n
++            } else if cfg.expert_offload && cfg.memory_guard.live_headroom() {
 +                crate::live_budget::EXPERT_START_SLOTS
 +            } else {
 +                usize::MAX
@@ -328,7 +337,7 @@ index b6c2962..14ae9a2 100644
          },
          cfg.enable_mtp,
      )?;
-@@ -182,6 +192,8 @@ pub(crate) fn init_runtime(
+@@ -182,6 +194,8 @@ pub(crate) fn init_runtime(
              cfg.hot_pool_max_checkpoints,
          ),
          pool_sizer: crate::live_budget::PoolSizer::default(),
@@ -355,7 +364,7 @@ index 36cb9e5..09e8652 100644
  
  /// Static metadata about the loaded model exposed to `/health` and `/v1/models`.
 diff --git a/crates/oxil-engine/src/worker.rs b/crates/oxil-engine/src/worker.rs
-index 5e73b43..d9a73c9 100644
+index 5e73b43..c98a99d 100644
 --- a/crates/oxil-engine/src/worker.rs
 +++ b/crates/oxil-engine/src/worker.rs
 @@ -20,10 +20,11 @@ use crate::hot_prefill::{run_adaptive_prefill, save_hot_session};
@@ -477,15 +486,18 @@ index 5e73b43..d9a73c9 100644
  }
  
  #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
-@@ -333,6 +383,7 @@ fn execute_chat_job(
+@@ -331,8 +381,10 @@ fn execute_chat_job(
+         return Err(EngineError::Cancelled(req.id));
+     }
      let t_start = Instant::now();
++    let ex0 = oxil_models::expert_stats();
      let queue_wait_ms = t_start.duration_since(job.submitted_at).as_secs_f64() * 1_000.0;
  
 +    resize_experts_from_headroom(rt);
      resize_pool_from_headroom(rt);
      let has_req_media = !collect_message_media(&req.messages).is_empty();
      let (gpu_now, phys_now) = (rt.backend.memory_stats().active, current_phys_footprint());
-@@ -450,15 +501,21 @@ fn execute_chat_job(
+@@ -450,15 +502,21 @@ fn execute_chat_job(
              return true;
          }
          let (gpu, phys) = (rt.backend.memory_stats().active, current_phys_footprint());
@@ -508,6 +520,24 @@ index 5e73b43..d9a73c9 100644
                  );
                  true
              }
+@@ -523,6 +581,17 @@ fn execute_chat_job(
+         rt.backend.memory_stats(),
+         current_phys_footprint().as_bytes(),
+     );
++    let ex1 = oxil_models::expert_stats();
++    if ex1.hits + ex1.misses > ex0.hits + ex0.misses {
++        tracing::info!(
++            hits = ex1.hits - ex0.hits,
++            misses = ex1.misses - ex0.misses,
++            read_mib = (ex1.read_bytes - ex0.read_bytes) >> 20,
++            read_ms = (ex1.read_ns - ex0.read_ns) / 1_000_000,
++            stall_ms = (ex1.stall_ns - ex0.stall_ns) / 1_000_000,
++            "expert slots served request"
++        );
++    }
+     let timings = PhaseTimings {
+         queue_wait_ms,
+         tokenize_ms,
 diff --git a/crates/oxil-models/src/lib.rs b/crates/oxil-models/src/lib.rs
 index f961209..bd25605 100644
 --- a/crates/oxil-models/src/lib.rs
@@ -599,10 +629,10 @@ index 69f4cac..9625374 100644
          if row >= self.num_rows {
 diff --git a/crates/oxil-models/src/qwen4/expert_slots.rs b/crates/oxil-models/src/qwen4/expert_slots.rs
 new file mode 100644
-index 0000000..f19bc8f
+index 0000000..4c533df
 --- /dev/null
 +++ b/crates/oxil-models/src/qwen4/expert_slots.rs
-@@ -0,0 +1,746 @@
+@@ -0,0 +1,853 @@
 +//! Low-memory `MoE` expert residency: a bounded per-layer slot pool streamed from the read-only
 +//! checkpoint.
 +//!
@@ -625,6 +655,8 @@ index 0000000..f19bc8f
 +static HITS: AtomicU64 = AtomicU64::new(0);
 +static MISSES: AtomicU64 = AtomicU64::new(0);
 +static READ_BYTES: AtomicU64 = AtomicU64::new(0);
++static READ_NS: AtomicU64 = AtomicU64::new(0);
++static STALL_NS: AtomicU64 = AtomicU64::new(0);
 +/// Shrink-only capacity request applied by each layer at its next forward (`0` = none).
 +static SHRINK_TO: AtomicUsize = AtomicUsize::new(0);
 +
@@ -637,6 +669,10 @@ index 0000000..f19bc8f
 +    pub misses: u64,
 +    /// Bytes read from the checkpoint for misses and full reloads.
 +    pub read_bytes: u64,
++    /// Wall time spent inside checkpoint reads (summed over reader threads).
++    pub read_ns: u64,
++    /// Wall time the forward pass waited on miss handling (reads plus slot writes).
++    pub stall_ns: u64,
 +}
 +
 +/// Returns cumulative slot hit/miss/read counters.
@@ -646,6 +682,8 @@ index 0000000..f19bc8f
 +        hits: HITS.load(Ordering::Relaxed),
 +        misses: MISSES.load(Ordering::Relaxed),
 +        read_bytes: READ_BYTES.load(Ordering::Relaxed),
++        read_ns: READ_NS.load(Ordering::Relaxed),
++        stall_ns: STALL_NS.load(Ordering::Relaxed),
 +    }
 +}
 +
@@ -772,6 +810,9 @@ index 0000000..f19bc8f
 +    }
 +}
 +
++/// Most experts read and uploaded per slot-write batch.
++const WRITE_BATCH: usize = 16;
++
 +/// LRFU decay factor: balances recency and frequency (`half-life ≈ 67` forward steps).
 +const LRFU_LAMBDA: f32 = 0.015;
 +
@@ -892,12 +933,14 @@ index 0000000..f19bc8f
 +    std::thread::scope(|sc| -> Result<(), ModelError> {
 +        let handles: Vec<_> = buf.chunks_mut(per * stride).zip(experts.chunks(per)).map(|(chunk, ids)| {
 +            sc.spawn(move || -> Result<(), ModelError> {
++                let t0 = std::time::Instant::now();
 +                for (i, &expert) in ids.iter().enumerate() {
 +                    for (j, row) in rows.iter().enumerate() {
 +                        let offset = i * stride + j * rb;
 +                        row.read_row_into(expert, &mut chunk[offset..offset + rb])?;
 +                    }
 +                }
++                READ_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
 +                Ok(())
 +            })
 +        }).collect();
@@ -909,6 +952,60 @@ index 0000000..f19bc8f
 +    READ_BYTES.fetch_add(buf.len() as u64, Ordering::Relaxed);
 +    let dims = dims_of(rows[0], rows.len(), experts.len());
 +    Ok(backend.tensor_from_raw_bytes(&buf, &TensorShape::new(dims), rows[0].dtype())?)
++}
++
++/// Reads `experts` of all six projections in one parallel pass (gate+up fused per row pair),
++/// returning one `[m, ...]` tensor per projection in `[gu_w, gu_s, gu_b, dn_w, dn_s, dn_b]` order.
++fn read_expert_batch(
++    backend: &MlxBackend,
++    parts: &[&[&MmapTensor2D]; 6],
++    experts: &[usize],
++) -> Result<[Tensor; 6], ModelError> {
++    let strides: Vec<usize> = parts.iter().map(|p| p[0].row_bytes() * p.len()).collect();
++    let mut bufs: Vec<Vec<u8>> = strides.iter().map(|st| vec![0u8; st * experts.len()]).collect();
++    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 8).min(experts.len().max(1));
++    let per = experts.len().div_ceil(threads).max(1);
++    let t0 = std::time::Instant::now();
++    let read_chunk = |chunks: &mut [&mut [u8]], ids: &[usize]| -> Result<(), ModelError> {
++        for (p, chunk) in chunks.iter_mut().enumerate() {
++            let rb = parts[p][0].row_bytes();
++            for (i, &expert) in ids.iter().enumerate() {
++                for (j, row) in parts[p].iter().enumerate() {
++                    let off = i * strides[p] + j * rb;
++                    row.read_row_into(expert, &mut chunk[off..off + rb])?;
++                }
++            }
++        }
++        Ok(())
++    };
++    if threads == 1 {
++        let mut chunks: Vec<&mut [u8]> = bufs.iter_mut().map(|b| b.as_mut_slice()).collect();
++        read_chunk(&mut chunks, experts)?;
++    } else {
++        let mut iters: Vec<_> = bufs.iter_mut().enumerate().map(|(p, b)| b.chunks_mut(per * strides[p])).collect();
++        std::thread::scope(|sc| -> Result<(), ModelError> {
++            let mut handles = Vec::new();
++            for ids in experts.chunks(per) {
++                let mut mine: Vec<&mut [u8]> = iters.iter_mut().filter_map(Iterator::next).collect();
++                let rc = &read_chunk;
++                handles.push(sc.spawn(move || rc(&mut mine, ids)));
++            }
++            for h in handles {
++                h.join().map_err(|_| ModelError::InvalidShape("expert read thread panicked".into()))??;
++            }
++            Ok(())
++        })?;
++    }
++    READ_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
++    READ_BYTES.fetch_add(bufs.iter().map(|b| b.len() as u64).sum::<u64>(), Ordering::Relaxed);
++    let mut out: [Option<Tensor>; 6] = Default::default();
++    for (p, (buf, o)) in bufs.iter().zip(out.iter_mut()).enumerate() {
++        let dims = dims_of(parts[p][0], parts[p].len(), experts.len());
++        *o = Some(backend.tensor_from_raw_bytes(buf, &TensorShape::new(dims), parts[p][0].dtype())?);
++    }
++    let [a, b, c, d, e, f] = out;
++    let miss = || ModelError::InvalidShape("batch tensor missing".into());
++    Ok([a.ok_or_else(miss)?, b.ok_or_else(miss)?, c.ok_or_else(miss)?, d.ok_or_else(miss)?, e.ok_or_else(miss)?, f.ok_or_else(miss)?])
 +}
 +
 +impl SlotPool {
@@ -1189,6 +1286,7 @@ index 0000000..f19bc8f
 +        HITS.fetch_add((group.len() - misses.len()) as u64, Ordering::Relaxed);
 +        MISSES.fetch_add(misses.len() as u64, Ordering::Relaxed);
 +        if misses.is_empty() { return Ok(0); }
++        let t_miss = std::time::Instant::now();
 +        let mut victims: Vec<_> = (0..self.capacity())
 +            .filter(|&s| self.last_use[s] < tick)
 +            .map(|s| {
@@ -1204,8 +1302,9 @@ index 0000000..f19bc8f
 +            .then_with(|| a.2.total_cmp(&b.2))
 +            .then_with(|| a.3.cmp(&b.3))
 +            .then_with(|| a.0.cmp(&b.0)));
-+        for (&e, &(victim, _, _, _)) in misses.iter().zip(&victims) {
-+            self.write_slot(backend, src, e, victim)?;
++        let slots: Vec<usize> = victims.iter().take(misses.len()).map(|v| v.0).collect();
++        self.write_slots(backend, src, &misses, &slots)?;
++        for (&e, &victim) in misses.iter().zip(&slots) {
 +            if let Ok(old) = usize::try_from(self.expert_of[victim]) {
 +                self.slot_of[old] = -1;
 +            }
@@ -1213,36 +1312,69 @@ index 0000000..f19bc8f
 +            self.expert_of[victim] = i32::try_from(e).unwrap_or(-1);
 +            self.last_use[victim] = tick;
 +        }
++        STALL_NS.fetch_add(t_miss.elapsed().as_nanos() as u64, Ordering::Relaxed);
 +        Ok(misses.len())
 +    }
 +
-+    fn write_slot(
++    /// Streams `experts` from the checkpoint into `slots` (same length): one parallel read pass
++    /// for all six projections, then one in-place update per run of consecutive slots.
++    fn write_slots(
 +        &mut self,
 +        backend: &MlxBackend,
 +        src: &ExpertSource,
-+        expert: usize,
-+        slot: usize,
++        experts: &[usize],
++        slots: &[usize],
 +    ) -> Result<(), ModelError> {
-+        let parts: [(&[&MmapTensor2D], usize); 6] = [
-+            (&[&src.gate.w, &src.up.w], 0),
-+            (&[&src.gate.s, &src.up.s], 1),
-+            (&[&src.gate.b, &src.up.b], 2),
-+            (&[&src.down.w], 3),
-+            (&[&src.down.s], 4),
-+            (&[&src.down.b], 5),
++        let parts: [&[&MmapTensor2D]; 6] = [
++            &[&src.gate.w, &src.up.w], &[&src.gate.s, &src.up.s],
++            &[&src.gate.b, &src.up.b], &[&src.down.w], &[&src.down.s], &[&src.down.b],
 +        ];
-+        let s = i32::try_from(slot).map_err(|_| ModelError::InvalidShape("slot overflow".into()))?;
-+        for (rows, idx) in parts {
-+            let dims = dims_of(rows[0], rows.len(), 1);
-+            let update = read_expert_rows(backend, rows, &[expert])?;
-+            let mut stop = i32s(&dims)?;
-+            stop[0] = s + 1;
-+            let mut start = vec![0; stop.len()];
-+            start[0] = s;
-+            let pool = self.t[idx]
-+                .take()
-+                .ok_or_else(|| ModelError::InvalidShape("slot tensor missing".into()))?;
-+            self.t[idx] = Some(backend.slice_update_inplace(pool, &update, &start, &stop)?);
++        // Bounded batches keep the transient host copy (and the allocator's shape-keyed cache) small.
++        for (es, ss) in experts.chunks(WRITE_BATCH).zip(slots.chunks(WRITE_BATCH)) {
++            self.write_batch(backend, &parts, es, ss)?;
++        }
++        Ok(())
++    }
++
++    fn write_batch(
++        &mut self,
++        backend: &MlxBackend,
++        parts: &[&[&MmapTensor2D]; 6],
++        experts: &[usize],
++        slots: &[usize],
++    ) -> Result<(), ModelError> {
++        let updates = read_expert_batch(backend, parts, experts)?;
++        let mut i = 0;
++        while i < slots.len() {
++            let mut j = i + 1;
++            while j < slots.len() && slots[j] == slots[j - 1] + 1 {
++                j += 1;
++            }
++            let (s0, s1) = (
++                i32::try_from(slots[i]).map_err(|_| ModelError::InvalidShape("slot overflow".into()))?,
++                i32::try_from(slots[j - 1] + 1).map_err(|_| ModelError::InvalidShape("slot overflow".into()))?,
++            );
++            for (idx, update) in updates.iter().enumerate() {
++                let mut stop = i32s(&update.shape())?;
++                let mut start = vec![0; stop.len()];
++                let piece = if i == 0 && j == slots.len() {
++                    None
++                } else {
++                    let mut ustop = stop.clone();
++                    start[0] = i32::try_from(i).unwrap_or(0);
++                    ustop[0] = i32::try_from(j).unwrap_or(0);
++                    let p = backend.slice(update, &start, &ustop)?;
++                    start[0] = 0;
++                    Some(p)
++                };
++                start[0] = s0;
++                stop[0] = s1;
++                let pool = self.t[idx]
++                    .take()
++                    .ok_or_else(|| ModelError::InvalidShape("slot tensor missing".into()))?;
++                self.t[idx] = Some(backend.slice_update_inplace(pool, piece.as_ref().unwrap_or(update), &start, &stop)?);
++            }
++            i = j;
 +        }
 +        Ok(())
 +    }
@@ -1333,6 +1465,11 @@ index 0000000..f19bc8f
 +        assert_eq!(pool.expert_of,vec![1,4,2,-1]);
 +        assert_eq!(pool.ensure_weighted(&backend,&src,&[(1,1),(3,2),(0,1)])?,2);
 +        assert!(pool.slot_of(1)>=0 && pool.slot_of(3)>=0 && pool.slot_of(0)>=0);
++        // Rotate scattered multi-miss groups (non-adjacent victim slots, batched writes).
++        for g in [&[(5,1),(2,1),(4,1)][..], &[(0,1),(3,1),(1,1),(5,1)], &[(2,1),(4,1)], &[(3,1),(0,1)]] {
++            pool.ensure_weighted(&backend,&src,g)?;
++            for &(e,_) in g { assert!(pool.slot_of(e)>=0); }
++        }
 +        // Four resident experts; two missing. Restoration must read only two rows per projection.
 +        let before = expert_stats().read_bytes;
 +        let (restored_gu, restored_dn) = pool.restore_full(&backend,&src)?;
