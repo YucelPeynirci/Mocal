@@ -98,6 +98,13 @@ Persistent critical pressure returns a retryable memory error before saving the 
 ### Deterministic checks and real-model measurements
 
 - Clean pin plus patches 0001–0004 applied in order. Release-mode engine, model and server library suites passed 86 tests, with one host-allocation test ignored. Policy and fault tests covered native Warn/critical samples, a rising versus stable swap sample above 1 GiB, transient headroom, persistent Hard, an incomplete stream and the retry hint. These tests inject conditions in-process.
+
+## Patch 0005: idle expert relief
+
+While loaded and idle, the worker checks live memory pressure every 5 s (`IDLE_WATCH_MS`). When pressure is `Soft` or `Hard`, `IdleRelief` drains cheap caches (`CacheFlush`, `RamChunks`, `MediaCache`, skipping wait on 0-byte no-ops) and steps `Experts` down by 25% per interval (`IDLE_RELEASE_MS` = 1 s) until pressure returns to `Ok` or the 32-slot floor is reached. Hot sessions and checkpoints are touched only under `Hard` pressure. As soon as pressure clears, eviction stops and experts are never reloaded while idle; they restore on demand on subsequent requests.
+
+- **Unit tests:** `cargo test -p oxil-engine -p oxil-server --lib` passes 37 + 15 tests (1 ignored), including `idle_release_is_staged_keeps_conversations_and_stops_when_pressure_clears`.
+- **Real-model measurement:** With Qwen4-35B-A3B-oQ3e-mtp grown to 224 slots (`14.93 GiB` physical footprint) and held idle, 13.5 GiB of incompressible contention raised macOS pressure to level 2 (`Soft`). The idle worker stepped experts `224 → 168 → 126 → 95 → 72` at ~1.4 s intervals (`14.97 → 6.98 GiB`), stopped immediately when kernel pressure returned to level 1 (`Ok`), held `6.96 GiB` steady after contention was released, and completed the next request (`ready`).
 - Sequential A/B on the same 32 GiB host, fixed Qwen4, same 200-token prompt and one process at a time. These are first requests to each engine. The OS page cache was shared across the sequential runs.
 
 | First request | TTFT | Token/s | Client p95 gap | Final physical footprint | Final active GPU | Restore | Swap delta |

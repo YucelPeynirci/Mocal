@@ -1,0 +1,270 @@
+diff --git a/crates/oxil-engine/src/live_budget.rs b/crates/oxil-engine/src/live_budget.rs
+index b1d3b01..ce61fc2 100644
+--- a/crates/oxil-engine/src/live_budget.rs
++++ b/crates/oxil-engine/src/live_budget.rs
+@@ -206,6 +206,63 @@ impl Relief {
+     }
+ }
+ 
++/// Pressure reading cadence while the engine is idle and releasing, and while it only watches.
++/// A reading is a few syscalls, so watching costs nothing measurable.
++pub(crate) const IDLE_RELEASE_MS: u64 = 1_000;
++pub(crate) const IDLE_WATCH_MS: u64 = 5_000;
++
++const IDLE_STEPS: [ReliefStep; 4] = [
++    ReliefStep::CacheFlush,
++    ReliefStep::RamChunks,
++    ReliefStep::MediaCache,
++    ReliefStep::Experts,
++];
++
++/// What an idle reading asks for.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(crate) enum IdleAction {
++    /// Pressure is normal, or nothing releasable is left: keep watching.
++    Watch,
++    Step(ReliefStep),
++}
++
++/// Staged release while no request is running. Same order as during generation, one step per
++/// reading, repeated until pressure clears or experts are at their floor. Conversation state
++/// (hot sessions, checkpoints) is only touched under critical pressure. Nothing is restored here:
++/// experts return only when a request needs them.
++#[derive(Debug, Default)]
++pub(crate) struct IdleRelief {
++    next: usize,
++}
++
++impl IdleRelief {
++    pub(crate) fn on_level(&mut self, level: MemoryPressureLevel, experts_at_floor: bool) -> IdleAction {
++        if level == MemoryPressureLevel::Ok {
++            self.next = 0;
++            return IdleAction::Watch;
++        }
++        let step = IDLE_STEPS.get(self.next).copied().or_else(|| {
++            (level == MemoryPressureLevel::Hard)
++                .then(|| STEPS.get(self.next).copied())
++                .flatten()
++        });
++        let Some(step) = step else {
++            return IdleAction::Watch;
++        };
++        if step != ReliefStep::Experts || experts_at_floor {
++            self.next += 1;
++        }
++        IdleAction::Step(step)
++    }
++
++    pub(crate) fn wait_ms(action: IdleAction) -> u64 {
++        match action {
++            IdleAction::Watch => IDLE_WATCH_MS,
++            IdleAction::Step(_) => IDLE_RELEASE_MS,
++        }
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -325,4 +382,30 @@ mod tests {
+         assert!(!r.due(100));
+         assert!(r.due(250));
+     }
++
++    #[test]
++    fn idle_release_is_staged_keeps_conversations_and_stops_when_pressure_clears() {
++        let mut r = IdleRelief::default();
++        assert_eq!(r.on_level(Fine, false), IdleAction::Watch);
++        assert_eq!(r.on_level(Soft, false), IdleAction::Step(ReliefStep::CacheFlush));
++        assert_eq!(r.on_level(Soft, false), IdleAction::Step(ReliefStep::RamChunks));
++        assert_eq!(r.on_level(Soft, false), IdleAction::Step(ReliefStep::MediaCache));
++        // Experts repeat until the floor, one bounded step per reading.
++        for _ in 0..5 {
++            assert_eq!(r.on_level(Soft, false), IdleAction::Step(ReliefStep::Experts));
++        }
++        assert_eq!(r.on_level(Soft, true), IdleAction::Step(ReliefStep::Experts));
++        // Soft pressure never reaches checkpoints or sessions.
++        assert_eq!(r.on_level(Soft, true), IdleAction::Watch);
++        assert_eq!(r.on_level(Soft, true), IdleAction::Watch);
++        // Critical pressure may.
++        assert_eq!(r.on_level(Hard, true), IdleAction::Step(ReliefStep::Checkpoints));
++        assert_eq!(r.on_level(Hard, true), IdleAction::Step(ReliefStep::IdleSlots));
++        assert_eq!(r.on_level(Hard, true), IdleAction::Watch);
++        // Pressure clears: stop, and start over from the cheapest step next time.
++        assert_eq!(r.on_level(Fine, true), IdleAction::Watch);
++        assert_eq!(r.on_level(Soft, false), IdleAction::Step(ReliefStep::CacheFlush));
++        assert_eq!(IdleRelief::wait_ms(IdleAction::Watch), IDLE_WATCH_MS);
++        assert_eq!(IdleRelief::wait_ms(IdleAction::Step(ReliefStep::Experts)), IDLE_RELEASE_MS);
++    }
+ }
+diff --git a/crates/oxil-engine/src/reclaim.rs b/crates/oxil-engine/src/reclaim.rs
+index 4915221..f3cc154 100644
+--- a/crates/oxil-engine/src/reclaim.rs
++++ b/crates/oxil-engine/src/reclaim.rs
+@@ -9,7 +9,9 @@ use oxil_backend::MlxBackend;
+ use oxil_kv::HypicStore;
+ 
+ use crate::hot_pool::HotSessionPool;
+-use crate::live_budget::{EXPERT_MIN_DIVISOR, ReliefStep, expert_target, pool_limits};
++use crate::live_budget::{
++    EXPERT_MIN_DIVISOR, IdleAction, IdleRelief, ReliefStep, expert_target, pool_limits,
++};
+ use crate::media_cache::MediaCache;
+ use crate::memory::{
+     MemoryPressureLevel, current_phys_footprint, live_reserve, physical_memory_bytes,
+@@ -172,6 +174,12 @@ pub(crate) fn reclaim_memory(
+         rt.expert_sizer.note_shrink(u64::try_from(rt.started.elapsed().as_millis()).unwrap_or(u64::MAX));
+     }
+ 
++    // Soft pressure stops here: conversation state is only released when critical. Experts were
++    // already reduced above and come back on demand, so a conversation keeps its hot state.
++    if !hard {
++        return finish_reclaim(rt, hard, stats);
++    }
++
+     // Step 4: drop older unshared rewind checkpoints while keeping every HotLive slot alive.
+     stats.checkpoints_trimmed = rt.hot_pool.trim_checkpoints_all();
+     if stats.checkpoints_trimmed > 0 {
+@@ -370,6 +378,67 @@ pub(crate) fn relieve(
+     tracing::info!(?step, "released memory during generation");
+ }
+ 
++/// One reading while no request is running. Releases one bounded step if pressure persists and
++/// returns how long to wait for the next reading. Does not restore anything.
++pub(crate) fn idle_relief(rt: &mut WorkerRuntime, idle: &mut IdleRelief) -> u64 {
++    loop {
++        let (gpu, phys) = measure_and_publish(rt);
++        let level = rt.memory_guard.evaluate(gpu, phys);
++        let action = idle.on_level(level, experts_at_floor(&rt.model));
++        let IdleAction::Step(step) = action else {
++            return IdleRelief::wait_ms(action);
++        };
++        let freed_something = match step {
++            ReliefStep::Experts => {
++                let mut should_wait = false;
++                if let Some((_, ne, cap)) = rt.model.expert_residency() {
++                    let to = smaller_expert_tier(cap, ne);
++                    if to < cap {
++                        if rt.model.shrink_experts(&rt.backend, to).is_ok() {
++                            rt.expert_sizer.note_shrink(
++                                u64::try_from(rt.started.elapsed().as_millis()).unwrap_or(u64::MAX),
++                            );
++                            tracing::info!(from = cap, to, ?level, "idle pressure: experts reduced");
++                        }
++                        should_wait = true;
++                    }
++                }
++                rt.backend.clear_cache();
++                should_wait
++            }
++            ReliefStep::CacheFlush => {
++                let n = rt.store.drain_completed_ssd_writes();
++                rt.backend.clear_cache();
++                n > 0
++            }
++            ReliefStep::RamChunks => {
++                let n = rt.store.evict_ram_for_pressure();
++                rt.backend.clear_cache();
++                n > 0
++            }
++            ReliefStep::MediaCache => {
++                let n = rt.media_cache.clear();
++                rt.backend.clear_cache();
++                n > 0
++            }
++            ReliefStep::Checkpoints => {
++                let n = rt.hot_pool.trim_checkpoints_all();
++                rt.backend.clear_cache();
++                n > 0
++            }
++            ReliefStep::IdleSlots => {
++                let n = rt.hot_pool.evict_lru_keeping_mru();
++                rt.backend.clear_cache();
++                n > 0
++            }
++        };
++        let _ = measure_and_publish(rt);
++        if freed_something {
++            return IdleRelief::wait_ms(action);
++        }
++    }
++}
++
+ /// Smallest expert tier per layer.
+ pub(crate) fn expert_floor(num_experts: usize) -> usize {
+     (num_experts / EXPERT_MIN_DIVISOR).max(1)
+diff --git a/crates/oxil-engine/src/worker.rs b/crates/oxil-engine/src/worker.rs
+index e167e2e..58279db 100644
+--- a/crates/oxil-engine/src/worker.rs
++++ b/crates/oxil-engine/src/worker.rs
+@@ -20,10 +20,10 @@ use crate::hot_prefill::{run_adaptive_prefill, save_hot_session};
+ use crate::media_cache::{prepare_multimodal_inputs, run_multimodal_prefill};
+ use crate::media_predecode::predecode_uncached_media;
+ use crate::memory::{MemoryGuard, MemoryPressureLevel, current_phys_footprint};
+-use crate::live_budget::{Relief, ReliefAction, ReliefStep};
++use crate::live_budget::{IDLE_RELEASE_MS, IDLE_WATCH_MS, IdleRelief, Relief, ReliefAction, ReliefStep};
+ use crate::reclaim::{
+     evict_vision_if_tight_after_encode, finish_turn_housekeeping, measure_and_publish,
+-    experts_at_floor, reclaim_memory, relieve, restore_experts_for_request,
++    experts_at_floor, idle_relief, reclaim_memory, relieve, restore_experts_for_request,
+     resize_pool_from_headroom,
+ };
+ use crate::runtime::{InitResult, WorkerJoinGuard, WorkerRuntime, WorkerShared, init_runtime};
+@@ -286,27 +286,36 @@ fn worker_main(
+         return;
+     };
+ 
++    let mut idle_relief_state = IdleRelief::default();
++    let mut idle_since = Instant::now();
++    let mut wait_ms = IDLE_WATCH_MS;
+     loop {
+-        // A single timer armed only while the model is loaded and idle: no polling, and the
+-        // process is not woken again after the unload until a real request arrives.
+-        let next = match (idle, loaded.is_some()) {
+-            (Some(limit), true) => {
+-                match waiter.block_on(async { tokio::time::timeout(limit, cmd_rx.recv()).await }) {
+-                    Ok(cmd) => cmd,
+-                    Err(_) => {
++        // While loaded and idle the worker wakes for a pressure reading (a few syscalls) and for
++        // the idle unload; any request cancels the wait. After the unload nothing wakes it until
++        // a real request arrives.
++        let next = if loaded.is_some() {
++            let unload_in = idle.map(|limit| limit.saturating_sub(idle_since.elapsed()));
++            let wait = Duration::from_millis(wait_ms).min(unload_in.unwrap_or(Duration::MAX));
++            match waiter.block_on(async { tokio::time::timeout(wait, cmd_rx.recv()).await }) {
++                Ok(cmd) => cmd,
++                Err(_) => {
++                    if idle.is_some_and(|limit| idle_since.elapsed() >= limit) {
+                         if let Some(gone) = loaded.take() {
+                             let mut gone = gone;
+                             let _ = gone.store.flush_ssd();
+                             gone.backend.clear_cache();
+                             drop(gone);
+                             shared.gpu_active_bytes.store(0, Ordering::Relaxed);
+-                            tracing::info!(idle_secs = limit.as_secs(), "model unloaded after idle");
++                            tracing::info!(idle_secs = idle_since.elapsed().as_secs(), "model unloaded after idle");
+                         }
+-                        continue;
++                    } else if let Some(rt) = loaded.as_mut() {
++                        wait_ms = idle_relief(rt, &mut idle_relief_state);
+                     }
++                    continue;
+                 }
+             }
+-            _ => waiter.block_on(cmd_rx.recv()),
++        } else {
++            waiter.block_on(cmd_rx.recv())
+         };
+         let Some(cmd) = next else { break };
+         if loaded.is_none() {
+@@ -362,6 +371,10 @@ fn worker_main(
+                 }
+             }
+         }
++        // The idle clock and the release cadence restart after every request.
++        idle_relief_state = IdleRelief::default();
++        idle_since = Instant::now();
++        wait_ms = IDLE_RELEASE_MS;
+     }
+     if let Some(rt) = loaded.as_mut() {
+         let _ = rt.store.flush_ssd();
