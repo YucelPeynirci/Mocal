@@ -2,19 +2,19 @@
 
 A minimal native AI agent for Apple Silicon Macs, designed for anyone, including students with no local AI experience. Open a folder, chat and let the agent work on local files and run commands.
 
-**Status:** Public source code, early development. No installable release has been published.
+**Status:** Early development. The first test pre-release, [v0.0.1](https://github.com/YucelPeynirci/Mocal/releases/tag/v0.0.1), is for friends and testers.
 
 ## Installation
 
-> **No binary release yet.** The source is public, but the command below is a pre-release **example**, not a working installation command. The release tag and pinned archive checksum will be set when an installable release passes macOS distribution checks (see [Installation](docs/RELEASE.md)).
-
-Paste one line into Terminal (planned form):
+Requires an Apple Silicon Mac on **macOS 27 or newer** and a normal user account. Paste one line into Terminal:
 
 ```sh
-curl -fsSL --proto '=https' --tlsv1.2 https://github.com/YucelPeynirci/Mocal/releases/download/<tag>/install.sh | /bin/sh
+curl -fsSL --proto '=https' --tlsv1.2 https://github.com/YucelPeynirci/Mocal/releases/download/v0.0.1/install.sh | /bin/sh
 ```
 
-It needs a normal user account on an Apple Silicon Mac and nothing else: no `git clone`, GitHub CLI, administrator password, `sudo`, Homebrew, Xcode or Command Line Tools, Rust or Python, and no URL, hash or environment variable to type. The installer comes from the pinned release tag and has that release's archive URL and SHA-256 built in. macOS's own `curl` downloads the app over HTTPS. The installer then checks the SHA-256, the code signature, the package's minimum macOS version and macOS distribution policy before it installs into `~/Applications` and opens Mocal. It does not bypass Gatekeeper. On first launch, Mocal asks before downloading the AI model.
+No `git clone`, GitHub CLI, administrator password, `sudo`, Homebrew, Xcode or Command Line Tools, Rust or Python, and no URL or hash to type. The installer comes from the pinned release and has that release's archive URL and SHA-256 built in. macOS's own `curl` downloads over HTTPS; the installer checks the hash, the code signature and the package's minimum macOS version, then installs `~/Applications/Mocal.app` and a `~/.local/bin/mocal` launcher. It does not start the app: run `open ~/Applications/Mocal.app` (or `~/.local/bin/mocal`) when you are ready. On first launch Mocal asks before downloading the 28.7 GiB AI model.
+
+**Not notarized.** Mocal is open source and signed ad hoc, not with a paid Apple Developer ID, so Apple has not reviewed it. A file fetched with `curl` carries no quarantine mark, so macOS opens it without the browser-download prompt; Mocal never adds or removes that mark and does not touch Gatekeeper, XProtect or any other system check. If you download `Mocal.zip` with a browser instead, macOS will warn you and the installer refuses it. If macOS ever shows a warning, read it and decide yourself; approval is in System Settings > Privacy & Security. Read `install.sh` first if you prefer: it is short. Source for every shipped binary: [docs/SOURCE.md](docs/SOURCE.md). Details: [docs/RELEASE.md](docs/RELEASE.md).
 
 ## Core principle
 
