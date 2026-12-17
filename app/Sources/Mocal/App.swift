@@ -47,8 +47,20 @@ final class Store: ObservableObject {
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.tabs.forEach { $0.close() }; self?.engine.stop() }
         }
+        // Terminal-style quits (kill, logout) skip willTerminate; stop children first.
+        for sig in [SIGTERM, SIGHUP, SIGINT] {
+            signal(sig, SIG_IGN)
+            let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
+            source.setEventHandler { [weak self] in
+                MainActor.assumeIsolated { self?.tabs.forEach { $0.close() }; self?.engine.stop() }
+                exit(0)
+            }
+            source.resume()
+            signalSources.append(source)
+        }
         Task { await prepare() }
     }
+    private var signalSources: [DispatchSourceSignal] = []
 
     enum Setup: Equatable {
         case checking, external

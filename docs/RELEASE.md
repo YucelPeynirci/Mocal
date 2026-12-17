@@ -27,3 +27,11 @@ The digest pins the expected bytes. The installer checks the archive, free space
 - Complete redistributable notices and source materials before distributing binaries. See [Third-party components](THIRD_PARTY.md).
 
 - Pre-release builds used another name. On first launch Mocal renames that user-owned Application Support directory to `Mocal` (no copy, so the downloaded model stays in place) and copies recent and open folders from the old preferences domain into empty keys (`app/Sources/Mocal/LegacyMigration.swift`, unit-tested). An app installed under the old name is not removed; delete it by hand.
+
+## Local test package (2026-12-17, not distributable)
+
+Built from the pinned, patched ZeroStack and Oxil and MLX 0.32.5 (JACCL, Metal) with `scripts/package-app.sh`; ad-hoc signed. `audit-app.py --local` reports a package minimum of **macOS 27.0**: `libmlx` and `libjaccl` are built for 27.0, the Swift app for 14.0 and the Rust binaries for 11.0. All Mach-O files are arm64 and no Homebrew path remains. **Supported macOS is 27.0 or newer**; older systems need MLX rebuilt for their target.
+
+Verified on a 32 GiB Mac with the real 28.7 GiB model (every file matched its manifest SHA-256): launching the packaged app with the model present started the bundled engine without a click; a real completion returned; a real ZeroStack ACP `write` call asked permission and wrote the file through the packaged agent; the engine was 2.1-2.3 GiB resident at idle and during that call, swap was unchanged and memory pressure normal. A clean-HOME, stock-PATH, non-admin install, reinstall, corrupt-archive rejection and tampered-bundle rejection all behaved. Killing the app with SIGTERM now stops the engine and agents; an engine orphaned by SIGKILL is stopped (only this bundle's exact binary) at the next start.
+
+Not done: GUI click-through (no screen or input automation here), `syspolicy_check distribution` (fails: ad-hoc signature, no Developer ID or notarization; only an Apple Development identity exists on this Mac), Apache-2.0 NOTICE and per-crate notices in the bundle, Corresponding Source offer. No release was created.

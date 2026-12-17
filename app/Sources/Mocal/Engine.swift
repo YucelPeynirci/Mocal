@@ -17,6 +17,7 @@ final class Engine: ObservableObject {
     func start(executable: URL, modelDir: URL, cacheDir: URL) async {
         guard state == .stopped || { if case .failed = state { return true } else { return false } }() else { return }
         state = .starting
+        Self.stopStale(executable)
         do {
             try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true,
                                                     attributes: [.posixPermissions: 0o700])
@@ -55,6 +56,16 @@ final class Engine: ObservableObject {
         } catch {
             state = .failed("\(error)")
         }
+    }
+
+    /// An engine left behind by a killed app still holds the model and the port.
+    /// Only a process running this exact bundled binary is signalled.
+    private static func stopStale(_ executable: URL) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
+        p.arguments = ["-U", "\(getuid())", "-f", "^" + NSRegularExpression.escapedPattern(for: executable.path) + " "]
+        try? p.run()
+        p.waitUntilExit()
     }
 
     func stop() {
