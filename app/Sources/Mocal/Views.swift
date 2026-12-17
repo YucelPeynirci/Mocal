@@ -26,6 +26,7 @@ struct Welcome: View {
     @EnvironmentObject var store: Store
     var body: some View {
         VStack(spacing: 14) {
+            Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 96, height: 96)
             Text("Choose a folder to work in").font(.title3)
             Button("Choose Folder…") { store.openFolder() }.buttonStyle(.borderedProminent).controlSize(.large)
             if !store.recents.isEmpty {

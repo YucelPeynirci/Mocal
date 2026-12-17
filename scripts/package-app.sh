@@ -14,6 +14,7 @@ APP="$OUT/Mocal.app"
 rm -rf "$APP"; mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Helpers" "$APP/Contents/Resources/mlx" "$APP/Contents/Resources/licenses"
 (cd "$ROOT/app" && swift build -c release)
 cp "$ROOT/app/.build/release/Mocal" "$APP/Contents/MacOS/"
+cp "$ROOT/app/Resources/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 cp "$ZS" "$APP/Contents/Helpers/zerostack"
 cp "$OX" "$APP/Contents/Helpers/oxil-server"
 cp "$MLX/libmlx.dylib" "$MLX/libjaccl.dylib" "$MLX/mlx.metallib" "$APP/Contents/Resources/mlx/"
@@ -56,6 +57,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <key>CFBundleIdentifier</key><string>org.mocal.app</string>
 <key>CFBundleName</key><string>Mocal</string>
 <key>CFBundleExecutable</key><string>Mocal</string>
+<key>CFBundleIconFile</key><string>AppIcon</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>0.0.1</string>
 <key>CFBundleVersion</key><string>1</string>

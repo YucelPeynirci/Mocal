@@ -1,12 +1,70 @@
 import SwiftUI
 import AppKit
 
+/// Mocal is one window: closing it quits the app (after asking), so the model
+/// engine and agents never keep running unseen in the background.
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    /// What a quit would interrupt; set by the Store.
+    @MainActor static var quitImpact: () -> (working: Int, downloading: Bool) = { (0, false) }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+
+    @MainActor func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        // Shutdown, restart and log-out must never be held up by a question.
+        let reason = NSAppleEventManager.shared().currentAppleEvent?
+            .attributeDescriptor(forKeyword: AEKeyword(kAEQuitReason))?.enumCodeValue
+        if let reason, [OSType(kAEShutDown), OSType(kAERestart), OSType(kAEReallyLogOut)].contains(reason) { return .terminateNow }
+        let impact = Self.quitImpact()
+        let alert = NSAlert()
+        alert.messageText = "Quit Mocal?"
+        var lines = ["This closes Mocal and stops the AI model. Your chats are saved."]
+        if impact.working > 0 {
+            lines.insert("\(impact.working) task\(impact.working == 1 ? " is" : "s are") still running and will be stopped.", at: 0)
+        }
+        if impact.downloading { lines.insert("The model download will pause; it resumes next time.", at: 0) }
+        alert.informativeText = lines.joined(separator: " ")
+        alert.alertStyle = impact.working > 0 ? .warning : .informational
+        alert.addButton(withTitle: "Quit")
+        alert.addButton(withTitle: "Cancel")
+        return alert.runModal() == .alertFirstButtonReturn ? .terminateNow : .terminateCancel
+    }
+}
+
+/// Turns the window's close button and ⌘W into "ask, then quit".
+struct CloseAsksToQuit: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView {
+        let v = NSView()
+        DispatchQueue.main.async { if let w = v.window { context.coordinator.attach(w) } }
+        return v
+    }
+    func updateNSView(_ v: NSView, context: Context) {}
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    final class Coordinator: NSObject, NSWindowDelegate {
+        private weak var original: NSWindowDelegate?
+        func attach(_ w: NSWindow) {
+            guard w.delegate !== self else { return }
+            original = w.delegate
+            w.delegate = self
+        }
+        func windowShouldClose(_ sender: NSWindow) -> Bool {
+            NSApp.terminate(nil)        // asks once; the window stays open if cancelled
+            return false
+        }
+        // Everything else still goes to SwiftUI's own window delegate.
+        override func responds(to s: Selector!) -> Bool { super.responds(to: s) || original?.responds(to: s) == true }
+        override func forwardingTarget(for s: Selector!) -> Any? { original?.responds(to: s) == true ? original : super.forwardingTarget(for: s) }
+    }
+}
+
 @main
 struct MocalApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @StateObject private var store = Store()
     var body: some Scene {
         WindowGroup("Mocal") {
             ContentView().environmentObject(store).frame(minWidth: 640, minHeight: 440)
+                .background(CloseAsksToQuit())
         }
         .commands {
             CommandGroup(replacing: .newItem) {
@@ -41,6 +99,12 @@ final class Store: ObservableObject {
             if let url = Self.canonicalFolder(path) { add(url, save: false) }
         }
         selection = tabs.first?.id
+        AppDelegate.quitImpact = { [weak self] in
+            guard let self else { return (0, false) }
+            var downloading = false
+            if case .downloading = self.setup { downloading = true }
+            return (self.tabs.filter(\.busy).count, downloading)
+        }
         engine.onUnexpectedExit = { [weak self] in
             self?.setup = .unavailable("The model stopped. Try again to restart it and continue your conversation.")
         }
