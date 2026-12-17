@@ -18,4 +18,9 @@ Pinned to upstream commit `d6bae22e97f6d95f36d2f5263bc04c8be0a187f0` (v1.8.7, GP
 
 - `bash` subprocesses are not confined: upstream's sandbox is Linux-only (bwrap). Safety on macOS relies on asking before every shell command (Guarded or Restrictive mode). A macOS `sandbox-exec` profile is a possible follow-up.
 - Tools run in the agent process's launch directory, not the `cwd` given to `session/new` (verified: a session created for project B wrote into project A's folder). SimpleMacAI therefore starts one agent process per project tab, launched inside that project folder; the tabs share only the inference endpoint.
-- Tool calling with a real Qwen4 model is not yet verified here.
+- Engine death mid-turn is not yet re-tested after an engine restart (only the failure itself, below).
+
+## Verified with the real Qwen4 engine (isolated Oxil, 64 expert slots, checkpoint read in place)
+
+- Two agent processes (two project folders) ran at the same time through ACP `--guarded`. Each model reply made a real `write` tool call, guarded mode asked for permission once per tab, and after approval each file appeared only in its own folder with the requested content. Both turns ended `end_turn` in about 16 s while sharing the one engine.
+- The engine was killed (by PID) during a streaming turn: the turn ended with a clean `refusal` stop reason within seconds, the agent process stayed alive and did not hang or replay anything.
