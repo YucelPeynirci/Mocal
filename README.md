@@ -27,6 +27,12 @@ One native window, browser-style project tabs, folder selection, chat, tool acti
 
 Use a local-only inference endpoint and start only necessary processes. No separate gateway, resource-control daemon, supervisor, custom session database, mandatory cloud service or telemetry service. Prefer upstream dependencies without forks.
 
+## Installation requirement
+
+A supported Apple Silicon Mac must be able to install and launch SimpleMacAI with one documented terminal command, using only standard macOS utilities and a normal user account. No administrator privileges, sudo, Homebrew, Xcode, Command Line Tools, Git, Rust, Python or other separately installed runtime or build tools may be required by end users.
+
+Distribute a prebuilt, signed and notarized native app with its required runtime dependencies bundled. Install entirely in user-owned locations (such as ~/Applications and ~/Library/Application Support), with automatic model setup. Verify downloaded release artifacts before installing. Do not disable Gatekeeper, modify system settings or require privileged services. Normal macOS user-consent prompts remain applicable.
+
 ## Development
 
 See [TODO.md](TODO.md). The application is not yet available to build or install.

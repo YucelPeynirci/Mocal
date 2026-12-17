@@ -13,7 +13,9 @@
 - [ ] Reuse ZeroStack persistence outside the repository; recover from backend failure without losing sessions or blindly replaying side-effecting tools.
 - [ ] Validate project-scoped tool permissions, including paths, symlinks and subprocesses; request explicit authorization for access outside allowed scope.
 - [ ] Run real CPU/GPU and memory contention tests, including changing external application workloads and concurrent tabs. Verify recovery, idle overhead, throughput, responsiveness and swap/SSD writes.
-- [ ] Package a native macOS app with automatic setup; audit dependencies, model licenses, source distribution obligations and repository privacy before release.
+- [ ] Package a prebuilt, signed and notarized native arm64 app with bundled runtime dependencies and automatic model setup; publish a single-command user-space installer using standard macOS utilities only, with release integrity verification.
+- [ ] Release gate: install and launch from a clean supported Mac using a standard non-admin account, without sudo, Homebrew, developer tools, package managers or separately installed runtimes. Test repeat installation and ensure no system-wide changes or security bypasses.
+- [ ] Audit dependencies, model licenses, source distribution obligations and repository privacy before release.
 
 ## Resource policy
 
@@ -24,6 +26,8 @@
 - Compare different physical RAM capacities at equivalent usable headroom, and the same Mac under changing external loads. Test both pressure onset and recovery during inference; publish measured limitations rather than claiming universal support.
 
 ## Guardrails
+
+- Single-command installation without admin rights, Homebrew or external prerequisites is mandatory; reject dependencies that cannot be bundled or used in unprivileged user space.
 
 - Prefer Rust and Swift; reuse upstream code instead of duplicating working infrastructure.
 - No custom agent loop, persistence layer, gateway, resource daemon, supervisor or ML-based resource controller.
