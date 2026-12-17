@@ -21,7 +21,19 @@ final class ProjectTab: ObservableObject, Identifiable {
     let id = UUID()
     let folder: URL
     @Published var items: [ChatItem] = []
-    @Published var busy = false
+    @Published var busy = false {
+        didSet {
+            guard busy != oldValue else { return }
+            // Long agent tasks must survive the Mac's idle sleep; the display may still sleep.
+            if busy {
+                activity = ProcessInfo.processInfo.beginActivity(options: .idleSystemSleepDisabled,
+                                                                 reason: "Agent task in \(name)")
+            } else if let a = activity {
+                ProcessInfo.processInfo.endActivity(a); activity = nil
+            }
+        }
+    }
+    private var activity: NSObjectProtocol?
     @Published var permission: ACPClient.PermissionRequest?
     @Published var ready = false
     @Published var history: [ACPClient.SessionSummary] = []
@@ -115,6 +127,7 @@ final class ProjectTab: ObservableObject, Identifiable {
     }
 
     func close() {
+        busy = false
         client?.terminate()
         client = nil
     }
