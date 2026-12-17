@@ -87,7 +87,29 @@ Findings behind the code change:
 
 Concurrent clients (64 slots, isolated engine, 4 simultaneous streamed requests of 150 tokens): requests are served one after another in arrival order (ttft 0.9, 6.9, 12.8, 16.3 s), all finished, 23-28 tok/s each, no errors. This is engine-level queuing only; ZeroStack/ACP tabs through the app against this engine were not run.
 
+## Patch 0004: admission before expert restore
+
+The worker checks pressure and reclaims before trying to grow expert residency. The restore checks a fresh macOS sample, the greater of physical footprint and active GPU bytes, reclaimable headroom, and the projected resident growth plus the largest layer's temporary allocation. Native Warn and critical pressure block growth, as does new swap growth above 1 GiB. Stable swap alone permits growth under normal pressure. The swap reading keeps an increase visible across repeated admission and reclaim samples for two seconds.
+
+Growth happens on request start in increments of up to 64 slots, with an eight-slot minimum increment except when reaching full residency. Each growing layer checks pressure and its estimated transient allocation again before replacing its tensors. An interruption leaves completed layers usable. Reclaim reduces the larger layers by roughly a quarter per step, keeping each replacement bounded to one layer and leaving active KV alone. The existing 30-second cooldown and 600-second idle unload remain in effect. The tests verify the cooldown boundary. The live run below did not produce enough post-shrink data to tune it.
+
+Persistent critical pressure returns a retryable memory error before saving the interrupted turn's hot KV. Streaming responses report overload with a retry hint and omit the successful terminal marker. A closed event channel without a finish event fails both the streaming and JSON paths.
+
+### Deterministic checks and real-model measurements
+
+- Clean pin plus patches 0001–0004 applied in order. Release-mode engine, model and server library suites passed 86 tests, with one host-allocation test ignored. Policy and fault tests covered native Warn/critical samples, a rising versus stable swap sample above 1 GiB, transient headroom, persistent Hard, an incomplete stream and the retry hint. These tests inject conditions in-process.
+- Sequential A/B on the same 32 GiB host, fixed Qwen4, same 200-token prompt and one process at a time. These are first requests to each engine. The OS page cache was shared across the sequential runs.
+
+| First request | TTFT | Token/s | Client p95 gap | Final physical footprint | Final active GPU | Restore | Swap delta |
+|---|---:|---:|---:|---:|---:|---|---:|
+| Patch 0003 | 5.65 s | 40.0 | 64.8 ms | 18.28 GB | 17.37 GB | 32 → 256 before first token | 0 MiB |
+| Patch 0004 | 1.81 s | 27.3 | 82.3 ms | 8.94 GB | 8.56 GB | 32 → 96 in 329 ms | 0 MiB |
+
+- With 1,152 MiB of controlled incompressible RAM and CPU work, the next request grew 96 → 160 in 536 ms, then decoded at 22.2 token/s (TTFT 710 ms, p95 103.7 ms). After release the following request grew 160 → 224 in 771 ms and decoded at 35.6 token/s (TTFT 917 ms, p95 71.0 ms). An attempted 224 → 256 restore then stopped partway through as per-layer admission tightened. Both concurrent ACP prompts ended on the shared engine.
+- The host stayed at native pressure level 1 with zero change in swap usage and swapouts. Sampled reclaimable headroom reached 6.25 GiB across the patched run. This was a transient sample, with controlled-load release requested below 8 GiB. Sustained 4/6/8 GiB targets, real Warn/Hard, GPU contention and the provisional 6 GiB model floor remain unverified.
+- Both first requests reported two cache writes and no cache hydration. The patched CPU/RAM request logged 2,611 MiB of expert reads, then 153 MiB after the competing allocation was released. These are logical engine reads and cache-operation counts. Physical SSD read/write bytes, baseline restore duration in isolation and peak footprint were not captured.
+
 ## Not done (open)
 
-- Several tabs on the slot path; 96/192 with the batched path; real 4/6/8 GiB headroom scenarios; the real `Hard` path and retryable stop on a real model.
+- GPU contention, fixed 96/192-tier benchmark parity, sustained 4/6/8 GiB headroom scenarios, and the retryable stop under real sustained kernel `Hard`.
 - Loading the checkpoint in place already avoids a copy; making expert pages OS-managed (mmap spike above) remains unneeded unless slot reads prove too slow.

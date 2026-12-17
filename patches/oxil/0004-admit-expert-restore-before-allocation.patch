@@ -1,0 +1,600 @@
+diff --git a/crates/oxil-engine/src/live_budget.rs b/crates/oxil-engine/src/live_budget.rs
+--- a/crates/oxil-engine/src/live_budget.rs
++++ b/crates/oxil-engine/src/live_budget.rs
+@@ -104,7 +104,7 @@
+ }
+ 
+ impl ExpertSizer {
+-    pub(crate) fn next(&mut self, cap: usize, target: usize, now_ms: u64) -> Option<usize> {
++    pub(crate) fn next(&mut self, cap: usize, target: usize, num_experts: usize, now_ms: u64) -> Option<usize> {
+         if target < cap {
+             self.note_shrink(now_ms);
+             return Some(target);
+@@ -112,7 +112,7 @@
+         let quiet = self
+             .last_shrink_ms
+             .is_none_or(|t| now_ms.saturating_sub(t) >= GROW_COOLDOWN_MS);
+-        (quiet && target.saturating_mul(4) >= cap.saturating_mul(5)).then_some(target)
++        (quiet && target > cap && target >= cap.saturating_add(8).min(num_experts)).then_some(target)
+     }
+ 
+     /// Records a shrink made elsewhere (in-generation relief or critical-pressure reclaim).
+@@ -299,14 +299,14 @@
+     #[test]
+     fn expert_sizer_shrinks_at_once_and_grows_after_quiet() {
+         let mut s = ExpertSizer::default();
+-        assert_eq!(s.next(200, 100, 1_000), Some(100));
+-        assert_eq!(s.next(100, 200, 2_000), None, "no regrow right after pressure");
+-        assert_eq!(s.next(100, 105, 90_000), None, "small step ignored");
+-        assert_eq!(s.next(100, 200, 90_000), Some(200));
++        assert_eq!(s.next(200, 100, 256, 1_000), Some(100));
++        assert_eq!(s.next(100, 200, 256, 2_000), None, "no regrow right after pressure");
++        assert_eq!(s.next(100, 105, 256, 90_000), None, "small step ignored");
++        assert_eq!(s.next(100, 200, 256, 90_000), Some(200));
+         // Shrunk by in-generation relief: the quiet period counts from that moment.
+         s.note_shrink(100_000);
+-        assert_eq!(s.next(120, 200, 110_000), None);
+-        assert_eq!(s.next(120, 200, 131_000), Some(200));
++        assert_eq!(s.next(120, 200, 256, 110_000), None);
++        assert_eq!(s.next(120, 200, 256, 131_000), Some(200));
+     }
+ 
+     #[test]
+diff --git a/crates/oxil-engine/src/memory.rs b/crates/oxil-engine/src/memory.rs
+--- a/crates/oxil-engine/src/memory.rs
++++ b/crates/oxil-engine/src/memory.rs
+@@ -66,10 +66,14 @@
+     pub swap_prev: u64,
+ }
+ 
++impl LiveSample {
++    pub(crate) fn swap_growing(&self) -> bool {
++        self.swap_used > SWAP_SOFT_BYTES && self.swap_used > self.swap_prev
++    }
++}
++
+ /// Swap beyond this is only tolerated while it is not growing.
+ pub const SWAP_SOFT_BYTES: u64 = 1024 * 1024 * 1024;
+-/// Growth between samples that counts as "swap is being written".
+-pub const SWAP_GROWTH_BYTES: u64 = 64 * 1024 * 1024;
+ 
+ /// Memory kept free for the rest of the system: 5 % of physical, 1-4 GiB.
+ #[must_use]
+@@ -110,13 +114,12 @@
+             MemoryPressureLevel::Ok
+         }
+     };
+-    let swap_growing = sample.swap_used > SWAP_SOFT_BYTES
+-        && sample.swap_used >= sample.swap_prev.saturating_add(SWAP_GROWTH_BYTES);
+-    if swap_growing && level == MemoryPressureLevel::Ok {
+-        level = MemoryPressureLevel::Soft;
+-    }
+     if sample.kernel_level >= 4 {
+         level = MemoryPressureLevel::Hard;
++    } else if (sample.kernel_level >= 2 || sample.swap_growing())
++        && level == MemoryPressureLevel::Ok
++    {
++        level = MemoryPressureLevel::Soft;
+     }
+     level
+ }
+@@ -178,6 +181,25 @@
+         } else {
+             MemoryPressureLevel::Ok
+         }
++    }
++
++    /// Checks a transient allocation against the current pressure and the original ceiling.
++    pub(crate) fn permits_growth(
++        &self,
++        observed: u64,
++        reserve: u64,
++        sample: LiveSample,
++        additional: u64,
++    ) -> bool {
++        sample.kernel_level == 1
++            && !sample.swap_growing()
++            && additional <= sample.available.saturating_sub(reserve)
++            && live_level(
++                &self.config,
++                observed.saturating_add(additional),
++                &LiveSample { available: sample.available - additional, ..sample },
++                reserve,
++            ) == MemoryPressureLevel::Ok
+     }
+ 
+     /// Rejects incoming work with [`EngineError::MemoryPressure`] only on `Hard` saturation.
+@@ -200,8 +222,9 @@
+     }
+ }
+ 
+-/// Previous swap reading and when it was taken, for growth detection.
+-static SWAP_HISTORY: std::sync::Mutex<Option<(std::time::Instant, u64)>> =
++/// Last reading, recent baseline and time of the last increase.
++#[cfg(target_os = "macos")]
++static SWAP_HISTORY: std::sync::Mutex<Option<(u64, u64, std::time::Instant)>> =
+     std::sync::Mutex::new(None);
+ 
+ /// Reads system memory state from the kernel (a few cheap syscalls).
+@@ -232,7 +255,7 @@
+ 
+         let mut level: i32 = 1;
+         let mut size = std::mem::size_of::<i32>();
+-        libc::sysctlbyname(
++        let level_rc = libc::sysctlbyname(
+             c"kern.memorystatus_vm_pressure_level".as_ptr(),
+             (&raw mut level).cast(),
+             &raw mut size,
+@@ -249,23 +272,24 @@
+             std::ptr::null_mut(),
+             0,
+         );
+-        let swap_used = if swap_rc == 0 { swap.assume_init().xsu_used } else { 0 };
+-
+-        // Compare against a reading at least 2 s old so repeated calls inside
+-        // one reclaim pass do not hide a slow, steady increase.
++        if swap_rc != 0 || level_rc != 0 {
++            return None;
++        }
++        let swap_used = swap.assume_init().xsu_used;
++
++        // Keep an increase visible across repeated reads by admission and reclamation.
+         let now = std::time::Instant::now();
+         let mut hist = SWAP_HISTORY.lock().ok()?;
+-        let swap_prev = match *hist {
+-            Some((t, v)) if now.duration_since(t) >= std::time::Duration::from_secs(2) => {
+-                *hist = Some((now, swap_used));
+-                v
++        let (swap_prev, last_growth) = match *hist {
++            Some((last, baseline, _)) if swap_used > last => (baseline.min(last), now),
++            Some((_, baseline, growth))
++                if now.duration_since(growth) < std::time::Duration::from_secs(2) =>
++            {
++                (baseline.min(swap_used), growth)
+             }
+-            Some((_, v)) => v,
+-            None => {
+-                *hist = Some((now, swap_used));
+-                swap_used
+-            }
++            _ => (swap_used, now),
+         };
++        *hist = Some((swap_used, swap_prev, last_growth));
+         Some(LiveSample {
+             available: pages * page,
+             kernel_level: u8::try_from(level).unwrap_or(1),
+@@ -560,3 +584,27 @@
+         // `available` can stay low after a release (measured 9 -> 7 -> 7 GiB).
+     }
+ }
++
++
++#[cfg(test)]
++mod restore_tests {
++    use super::*;
++
++    #[test]
++    fn restore_requires_normal_pressure_and_room_for_peak() {
++        const GIB: u64 = 1 << 30;
++        let guard = MemoryGuard::new(MemoryGuardConfig::with_ceiling(ByteBudget(0))
++            .with_live_headroom(true));
++        let sample = LiveSample {
++            available: 12 * GIB, kernel_level: 1, swap_used: 2 * GIB, swap_prev: 2 * GIB,
++        };
++        assert!(guard.permits_growth(8 * GIB, GIB, sample, 3 * GIB));
++        assert!(!guard.permits_growth(8 * GIB, GIB, sample, 9 * GIB));
++        for kernel_level in [2, 4] {
++            let pressure = LiveSample { kernel_level, ..sample };
++            assert!(!guard.permits_growth(8 * GIB, GIB, pressure, 1));
++        }
++        let writing_swap = LiveSample { swap_used: sample.swap_used + 4096, ..sample };
++        assert!(!guard.permits_growth(8 * GIB, GIB, writing_swap, 1));
++    }
++}
+diff --git a/crates/oxil-engine/src/reclaim.rs b/crates/oxil-engine/src/reclaim.rs
+--- a/crates/oxil-engine/src/reclaim.rs
++++ b/crates/oxil-engine/src/reclaim.rs
+@@ -160,12 +160,13 @@
+         }
+     }
+ 
+-    // Step 3b: under critical pressure halve routed-expert slots (between generations: safe).
+-    if hard
++    // Step 3b: under sustained pressure reduce routed-expert slots (between generations: safe).
++    if !is_ok(rt)
+         && rt.expert_offload
++        && crate::live_budget::pinned_expert_slots().is_none()
+         && let Some((_, ne, cap)) = rt.model.expert_residency()
+         && cap > expert_floor(ne)
+-        && rt.model.set_expert_capacity(&rt.backend, (cap / 2).max(expert_floor(ne))).is_ok()
++        && rt.model.shrink_experts(&rt.backend, smaller_expert_tier(cap, ne)).is_ok()
+     {
+         rt.backend.clear_cache();
+         rt.expert_sizer.note_shrink(u64::try_from(rt.started.elapsed().as_millis()).unwrap_or(u64::MAX));
+@@ -344,8 +345,9 @@
+         ReliefStep::Experts => {
+             // Applied by each layer at its next forward, so a running generation keeps going
+             // on the slower slot path instead of being stopped.
+-            if let Some((_, ne, cap)) = model.expert_residency() {
+-                request_shrink((cap / 2).max(expert_floor(ne)));
++            if crate::live_budget::pinned_expert_slots().is_none()
++                && let Some((_, ne, cap)) = model.expert_residency() {
++                request_shrink(smaller_expert_tier(cap, ne));
+             }
+         }
+         ReliefStep::CacheFlush => {
+@@ -375,39 +377,77 @@
+ 
+ /// `true` when routed experts cannot be shrunk any further (or are not offloadable).
+ pub(crate) fn experts_at_floor(model: &Qwen4MoeModel) -> bool {
+-    model
++    crate::live_budget::pinned_expert_slots().is_some() || model
+         .expert_residency()
+         .is_none_or(|(_, ne, cap)| cap <= expert_floor(ne))
+ }
+ 
+-/// Sizes routed-expert residency from live headroom at the start of a turn. Shrinks at once;
+-/// grows (re-reading experts from the read-only checkpoint) only here, when a request is about
+-/// to use them, after a quiet period and by a meaningful step. Idle never restores experts.
+-pub(crate) fn resize_experts_from_headroom(rt: &mut WorkerRuntime) {
++fn smaller_expert_tier(cap: usize, ne: usize) -> usize {
++    (cap - (cap / 4).max(1)).max(expert_floor(ne))
++}
++
++/// Growth happens only after request admission, and memory is rechecked between layers.
++pub(crate) fn restore_experts_for_request(rt: &mut WorkerRuntime) {
+     if !rt.expert_offload || crate::live_budget::pinned_expert_slots().is_some() {
+         return;
+     }
+-    let Some((per_index, ne, cap)) = rt.model.expert_residency() else {
++    let (Some((per_index, ne, max_cap)), Some((min_cap, layer_bytes)), Some(sample)) =
++        (rt.model.expert_residency(), rt.model.expert_growth_geometry(), read_live_sample())
++    else {
+         return;
+     };
+-    let Some(sample) = read_live_sample() else {
++    let reserve = live_reserve(physical_memory_bytes());
++    let (gpu, phys) = measure_and_publish(rt);
++    let observed = gpu.as_bytes().max(phys.as_bytes());
++    let target = expert_target(max_cap, ne, per_index, sample.available, reserve);
++    // Reserve both the permanent increase and the largest layer's materialization peak.
++    // The per-layer recheck catches competing allocations during a restore.
++    let Some(to) = (max_cap..=target.min(max_cap.saturating_add(64))).rev().find(|&to| {
++        to > min_cap && rt.memory_guard.permits_growth(
++            observed,
++            reserve,
++            sample,
++            ((to - min_cap) as u64).saturating_mul(per_index)
++                .saturating_add((to as u64).saturating_mul(layer_bytes).saturating_mul(4)),
++        )
++    }) else {
++        tracing::debug!(
++            capacity = max_cap, target, observed, available = sample.available,
++            pressure = sample.kernel_level, swap_used = sample.swap_used,
++            swap_delta = sample.swap_used.saturating_sub(sample.swap_prev),
++            "expert restore admission deferred"
++        );
+         return;
+     };
+-    let target = expert_target(
+-        cap,
+-        ne,
+-        per_index,
+-        sample.available,
+-        live_reserve(physical_memory_bytes()),
+-    );
+     let now_ms = u64::try_from(rt.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+-    if let Some(to) = rt.expert_sizer.next(cap, target, now_ms) {
+-        match rt.model.set_expert_capacity(&rt.backend, to) {
+-            Ok(_) => {
+-                rt.backend.clear_cache();
+-                tracing::info!(from = cap, to, of = ne, "expert slots resized to live headroom");
++    if rt.expert_sizer.next(min_cap, to, ne, now_ms).is_none() {
++        return;
++    }
++
++    let started = std::time::Instant::now();
++    let result = rt.model.resize_experts(&rt.backend, to, |peak| {
++        let (gpu, phys) = measure_and_publish(rt);
++        read_live_sample().is_some_and(|live| {
++            rt.memory_guard.permits_growth(
++                gpu.as_bytes().max(phys.as_bytes()), reserve, live, peak,
++            )
++        })
++    });
++    rt.backend.clear_cache();
++    let (_, after) = measure_and_publish(rt);
++    let elapsed_ms = started.elapsed().as_millis() as u64;
++    match result {
++        Ok((complete, _)) => {
++            tracing::info!(from = min_cap, to, complete, elapsed_ms,
++                phys_before = phys.as_bytes(), phys_after = after.as_bytes(),
++                "request expert restore");
++            if !complete {
++                rt.expert_sizer.note_shrink(now_ms);
+             }
+-            Err(err) => tracing::warn!(%err, "expert resize failed; keeping current slots"),
++        }
++        Err(err) => {
++            rt.expert_sizer.note_shrink(now_ms);
++            tracing::warn!(%err, from = min_cap, to, elapsed_ms, "expert restore interrupted");
+         }
+     }
+ }
+diff --git a/crates/oxil-engine/src/worker.rs b/crates/oxil-engine/src/worker.rs
+--- a/crates/oxil-engine/src/worker.rs
++++ b/crates/oxil-engine/src/worker.rs
+@@ -23,7 +23,7 @@
+ use crate::live_budget::{Relief, ReliefAction, ReliefStep};
+ use crate::reclaim::{
+     evict_vision_if_tight_after_encode, finish_turn_housekeeping, measure_and_publish,
+-    experts_at_floor, reclaim_memory, relieve, resize_experts_from_headroom,
++    experts_at_floor, reclaim_memory, relieve, restore_experts_for_request,
+     resize_pool_from_headroom,
+ };
+ use crate::runtime::{InitResult, WorkerJoinGuard, WorkerRuntime, WorkerShared, init_runtime};
+@@ -384,14 +384,25 @@
+     let ex0 = oxil_models::expert_stats();
+     let queue_wait_ms = t_start.duration_since(job.submitted_at).as_secs_f64() * 1_000.0;
+ 
+-    resize_experts_from_headroom(rt);
+-    resize_pool_from_headroom(rt);
+     let has_req_media = !collect_message_media(&req.messages).is_empty();
+     let (gpu_now, phys_now) = (rt.backend.memory_stats().active, current_phys_footprint());
+     let pre_level = rt.memory_guard.evaluate(gpu_now, phys_now);
+     let pending = rt.reclaim_pending.swap(false, Ordering::AcqRel);
+     if pending || pre_level != MemoryPressureLevel::Ok {
+         let _ = reclaim_memory(rt, pre_level == MemoryPressureLevel::Hard, has_req_media, 0);
++    }
++
++    let (gpu, phys) = (rt.backend.memory_stats().active, current_phys_footprint());
++    rt.memory_guard.check_admission(gpu, phys)?;
++    if pre_level == MemoryPressureLevel::Ok && !pending {
++        restore_experts_for_request(rt);
++        let (gpu, phys) = (rt.backend.memory_stats().active, current_phys_footprint());
++        rt.memory_guard.check_admission(gpu, phys)?;
++        if rt.memory_guard.evaluate(gpu, phys) == MemoryPressureLevel::Ok {
++            resize_pool_from_headroom(rt);
++        } else {
++            let _ = reclaim_memory(rt, false, has_req_media, 0);
++        }
+     }
+ 
+     let (phys_before, gpu_before) = (
+@@ -545,7 +556,16 @@
+     } else {
+         None
+     };
+-    let pressure_stop = relief.stopped();
++    if relief.stopped() {
++        let observed = current_phys_footprint().as_bytes()
++            .max(rt.backend.memory_stats().active.as_bytes());
++        tracing::warn!(request = ?req.id, observed, "generation stopped under persistent pressure");
++        return Err(EngineError::MemoryPressure {
++            observed: ByteBudget(observed),
++            ceiling: rt.memory_guard.ceiling(),
++            retry_after_secs: rt.memory_guard.retry_after_secs(),
++        });
++    }
+     let (decode_secs, cancelled) = (t_dec.elapsed().as_secs_f64(), req.cancel.is_cancelled());
+     if !cancelled {
+         emitter.flush();
+@@ -570,7 +590,7 @@
+         committed_tokens,
+         flat_tokens,
+         prefill_snap,
+-        cancelled || draft_desynced || pressure_stop,
++        cancelled || draft_desynced,
+     )?;
+     rt.backend.clear_cache();
+     let materialize_ms = t_mat.elapsed().as_secs_f64() * 1_000.0;
+@@ -627,16 +647,6 @@
+     if cancelled {
+         return Err(EngineError::Cancelled(req.id));
+     }
+-    if pressure_stop {
+-        // Critical pressure persisted with nothing left to release: end the turn with a
+-        // retryable error rather than a silently truncated answer.
+-        return Err(EngineError::MemoryPressure {
+-            observed: ByteBudget(phys_after.max(mem_after.active.as_bytes())),
+-            ceiling: rt.memory_guard.ceiling(),
+-            retry_after_secs: rt.memory_guard.retry_after_secs(),
+-        });
+-    }
+-
+     let finished_ev = TelemetrySink::build_finished_event(
+         cache_summary,
+         ttft_ms,
+diff --git a/crates/oxil-models/src/qwen4/mod.rs b/crates/oxil-models/src/qwen4/mod.rs
+--- a/crates/oxil-models/src/qwen4/mod.rs
++++ b/crates/oxil-models/src/qwen4/mod.rs
+@@ -323,12 +323,54 @@
+         backend: &MlxBackend,
+         capacity: usize,
+     ) -> Result<u64, ModelError> {
++        self.resize_experts(backend, capacity, |_| true).map(|(_, bytes)| bytes)
++    }
++
++    /// Recheck admission before each growing layer. A stopped resize keeps the layers already
++    /// committed. Each layer evaluates its replacement before releasing the old tensors.
++    pub fn resize_experts(
++        &self,
++        backend: &MlxBackend,
++        capacity: usize,
++        mut admit_growth: impl FnMut(u64) -> bool,
++    ) -> Result<(bool, u64), ModelError> {
+         expert_slots::clear_shrink();
+         let mut total = 0u64;
+         for layer in &self.layers {
++            if let Some((bytes, _)) = layer.mlp.expert_geometry()
++                && capacity > layer.mlp.expert_capacity()
++                && !admit_growth((bytes as u64).saturating_mul(capacity as u64).saturating_mul(4))
++            {
++                return Ok((false, total));
++            }
+             total += layer.mlp.set_expert_capacity(backend, capacity)? as u64;
+         }
+-        Ok(total)
++        Ok((true, total))
++    }
++
++    /// Release memory one layer at a time, including after a partially admitted restore.
++    pub fn shrink_experts(&self, backend: &MlxBackend, capacity: usize) -> Result<(), ModelError> {
++        expert_slots::clear_shrink();
++        for layer in &self.layers {
++            if layer.mlp.expert_capacity() > capacity {
++                layer.mlp.set_expert_capacity(backend, capacity)?;
++            }
++        }
++        Ok(())
++    }
++
++    /// Lowest current per-layer capacity and largest bytes per expert of any single layer.
++    #[must_use]
++    pub fn expert_growth_geometry(&self) -> Option<(usize, u64)> {
++        let mut min_capacity = usize::MAX;
++        let mut max_bytes = 0;
++        for layer in &self.layers {
++            if let Some((bytes, _)) = layer.mlp.expert_geometry() {
++                min_capacity = min_capacity.min(layer.mlp.expert_capacity());
++                max_bytes = max_bytes.max(bytes as u64);
++            }
++        }
++        (min_capacity != usize::MAX).then_some((min_capacity, max_bytes))
+     }
+ 
+     /// `(bytes per expert index across all offloadable layers, num_experts, current capacity)`.
+@@ -342,7 +384,11 @@
+                 ne = n;
+             }
+         }
+-        let cap = self.layers.first().map_or(0, |l| l.mlp.expert_capacity());
++        let cap = self.layers.iter()
++            .filter(|l| l.mlp.expert_geometry().is_some())
++            .map(|l| l.mlp.expert_capacity())
++            .max()
++            .unwrap_or(0);
+         (ne > 0).then_some((per_index, ne, cap.min(ne)))
+     }
+ 
+diff --git a/crates/oxil-server/src/openai.rs b/crates/oxil-server/src/openai.rs
+--- a/crates/oxil-server/src/openai.rs
++++ b/crates/oxil-server/src/openai.rs
+@@ -214,11 +214,10 @@
+     let mut content = String::new();
+     let mut reasoning = String::new();
+     let mut tool_calls = Vec::new();
+-    let mut finish_reason = FinishReason::Length;
+-    let mut usage = UsageStats::default();
+-    let mut metrics = oxil_engine::InferenceMetrics::default();
+-
+-    while let Some(ev) = rx.recv().await {
++    let (finish_reason, usage, metrics) = loop {
++        let ev = rx.recv().await.ok_or_else(|| ApiError(EngineError::Backend(oxil_backend::BackendError::MlxFault(
++            "generation stream ended before completion".into(),
++        ))))?;
+         match ev {
+             GenerationEvent::Delta {
+                 content: c,
+@@ -242,14 +241,11 @@
+                 usage: u,
+                 metrics: m,
+             } => {
+-                finish_reason = fr;
+-                usage = u;
+-                metrics = m;
+-                break;
++                break (fr, u, m);
+             }
+             GenerationEvent::Error(err) => return Err(ApiError(err)),
+         }
+-    }
++    };
+ 
+     let content_opt = if content.is_empty() && !tool_calls.is_empty() {
+         None
+@@ -290,8 +286,16 @@
+     tokio::spawn(async move {
+         let mut sent_role = false;
+         let mut tc_index = 0usize;
+-        while let Some(ev) = rx.recv().await {
+-            match ev {
++        loop {
++            match rx.recv().await {
++                None => {
++                    let payload = serde_json::json!({
++                        "error": { "message": "generation stream ended before completion" }
++                    });
++                    let _ = sse_tx.send(Ok(Event::default().data(payload.to_string())));
++                    break;
++                }
++                Some(ev) => match ev {
+                 GenerationEvent::Delta { content, reasoning } => {
+                     let role = if sent_role {
+                         None
+@@ -393,11 +397,17 @@
+                     break;
+                 }
+                 GenerationEvent::Error(err) => {
+-                    let payload = serde_json::json!({ "error": { "message": err.to_string() } });
++                    let mut error = serde_json::json!({ "message": err.to_string() });
++                    if let EngineError::MemoryPressure { retry_after_secs, .. } = err {
++                        error["type"] = "overloaded_error".into();
++                        error["code"] = "overloaded".into();
++                        error["retry_after_secs"] = retry_after_secs.into();
++                    }
++                    let payload = serde_json::json!({ "error": error });
+                     let _ = sse_tx.send(Ok(Event::default().data(payload.to_string())));
+-                    let _ = sse_tx.send(Ok(Event::default().data("[DONE]")));
+                     break;
+                 }
++                },
+             }
+         }
+     });
+@@ -406,3 +416,45 @@
+         .keep_alive(KeepAlive::default())
+         .into_response()
+ }
++
++
++#[cfg(test)]
++mod fault_tests {
++    use super::*;
++    use axum::body::to_bytes;
++    use oxil_backend::ByteBudget;
++
++    #[tokio::test]
++    async fn missing_terminal_event_fails_json_and_stream_responses() {
++        let (tx, rx) = mpsc::unbounded_channel();
++        drop(tx);
++        assert!(collect_json_response(rx, "test".into(), 0, "test".into()).await.is_err());
++
++        let (tx, rx) = mpsc::unbounded_channel();
++        tx.send(GenerationEvent::Delta { content: "partial".into(), reasoning: String::new() }).unwrap();
++        drop(tx);
++        let response = build_sse_response(rx, CancellationToken::new(), "test".into(), 0, "test".into());
++        let body = to_bytes(response.into_body(), 8192).await.unwrap();
++        let body = std::str::from_utf8(&body).unwrap();
++        assert!(body.contains("partial"));
++        assert!(body.contains("generation stream ended before completion"));
++        assert!(!body.contains("[DONE]"));
++    }
++
++    #[tokio::test]
++    async fn pressure_stop_reports_retry_hint_without_success_marker() {
++        let (tx, rx) = mpsc::unbounded_channel();
++        tx.send(GenerationEvent::Error(EngineError::MemoryPressure {
++            observed: ByteBudget(100),
++            ceiling: ByteBudget(80),
++            retry_after_secs: 2,
++        })).unwrap();
++        drop(tx);
++        let response = build_sse_response(rx, CancellationToken::new(), "test".into(), 0, "test".into());
++        let body = to_bytes(response.into_body(), 8192).await.unwrap();
++        let body = std::str::from_utf8(&body).unwrap();
++        assert!(body.contains("overloaded"));
++        assert!(body.contains("\"retry_after_secs\":2"));
++        assert!(!body.contains("[DONE]"));
++    }
++}

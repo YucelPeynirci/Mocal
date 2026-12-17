@@ -9,6 +9,22 @@ final class HeadroomTests: XCTestCase {
     }
 }
 
+@MainActor
+final class EngineTests: XCTestCase {
+    func testImmediateExitAllowsRetry() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let engine = Engine(port: 18997)
+        for _ in 0..<2 {
+            await engine.start(executable: URL(fileURLWithPath: "/usr/bin/false"),
+                               modelDir: dir, cacheDir: dir)
+            guard case .failed = engine.state else {
+                return XCTFail("An immediate engine exit must finish startup with a failure")
+            }
+        }
+    }
+}
+
 /// End-to-end against a real ZeroStack binary and tests/support/stub_openai.py
 /// (port 18999). Skipped unless SIMPLEMACAI_ZEROSTACK is set.
 @MainActor
@@ -36,6 +52,8 @@ final class ProjectTabTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: folder.appendingPathComponent("out.txt").path))
         XCTAssertTrue(tab.items.contains { if case .tool(let a) = $0.kind { return a.status == "completed" } else { return false } })
         tab.close()
+        let output = folder.appendingPathComponent("out.txt")
+        try "edited after tool completion".write(to: output, atomically: true, encoding: .utf8)
 
         let again = ProjectTab(folder: folder, settings: { settings })    // new process, same folder
         await again.start()
@@ -44,6 +62,7 @@ final class ProjectTabTests: XCTestCase {
         for _ in 0..<100 where again.busy || again.items.count < 2 { try await Task.sleep(for: .milliseconds(100)) }
         XCTAssertEqual(again.history.first?.title, "bash", "the first message titles the stored conversation")
         XCTAssertTrue(again.items.contains { if case .user = $0.kind { return true } else { return false } }, "old chat replayed")
+        XCTAssertEqual(try String(contentsOf: output, encoding: .utf8), "edited after tool completion")
         again.newChat()
         try await Task.sleep(for: .milliseconds(500))
         XCTAssertTrue(again.items.isEmpty)

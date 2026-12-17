@@ -39,6 +39,9 @@ final class Store: ObservableObject {
             if let url = Self.canonicalFolder(path) { add(url, save: false) }
         }
         selection = tabs.first?.id
+        engine.onUnexpectedExit = { [weak self] in
+            self?.setup = .unavailable("The model stopped. Try again to restart it and continue your conversation.")
+        }
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.tabs.forEach { $0.close() }; self?.engine.stop() }
         }
@@ -119,6 +122,10 @@ final class Store: ObservableObject {
 
     private func startEngine() async {
         guard let m = manifest?.model else { return }
+        switch setup {
+        case .starting, .ready: return
+        default: break
+        }
         // Inference safety is separate from download: the model stays fixed, we only explain.
         switch Readiness.inference(model: m, availableBytes: Headroom.sample().availableBytes,
                                    physicalBytes: ProcessInfo.processInfo.physicalMemory) {

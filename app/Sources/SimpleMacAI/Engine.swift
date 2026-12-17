@@ -6,6 +6,7 @@ import Foundation
 final class Engine: ObservableObject {
     enum State: Equatable { case stopped, starting, ready, failed(String) }
     @Published private(set) var state: State = .stopped
+    var onUnexpectedExit: (() -> Void)?
     private var process: Process?
     let port: Int
 
@@ -30,16 +31,26 @@ final class Engine: ObservableObject {
                 Task { @MainActor in
                     guard let self, self.process === proc else { return }
                     self.process = nil
-                    if self.state != .stopped { self.state = .failed("engine exited (\(proc.terminationStatus))") }
+                    let wasReady = self.state == .ready
+                    self.state = .failed("engine exited (\(proc.terminationStatus))")
+                    if wasReady { self.onUnexpectedExit?() }
                 }
             }
             try p.run()
             process = p
             for _ in 0..<600 {                       // model load can take a while
-                if await healthy() { state = .ready; return }
-                if !p.isRunning { return }
+                let responding = await healthy()
+                guard process === p else { return }
+                guard p.isRunning else {
+                    process = nil
+                    state = .failed("engine exited (\(p.terminationStatus))")
+                    return
+                }
+                if responding { state = .ready; return }
                 try await Task.sleep(for: .milliseconds(500))
             }
+            process = nil
+            p.terminate()
             state = .failed("engine did not become ready")
         } catch {
             state = .failed("\(error)")
