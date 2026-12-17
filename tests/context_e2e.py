@@ -6,15 +6,16 @@ import json, os, subprocess, sys, tempfile, time, threading, queue
 
 exe = sys.argv[1]
 here = os.path.dirname(os.path.abspath(__file__))
+os.environ["STUB_SLOW_US_PER_TOKEN"] = "1000"   # simulated cold prefill, 1 ms/token, for prompts >= 24576 tokens
 stub = subprocess.Popen([sys.executable, "-I", os.path.join(here, "support", "stub_openai.py")],
                         stderr=open(os.environ.get("STUBLOG", os.devnull), "w"))
 time.sleep(1)
 
-def run(window):
+def run(window, keep=200):
     root = tempfile.mkdtemp()
     cfg = os.path.join(root, "cfg"); data = os.path.join(root, "data"); proj = os.path.join(root, "proj")
     for d in (cfg, data, proj): os.makedirs(d)
-    extra = f"compact_enabled = true\ncontext_window = {window}\nreserve_tokens = 100\nkeep_recent_tokens = 200\n" if window else ""
+    extra = f"compact_enabled = true\ncontext_window = {window}\nreserve_tokens = 100\nkeep_recent_tokens = {keep}\n" if window else ""
     open(os.path.join(cfg, "config.toml"), "w").write(f'''provider = "local"
 model = "stub"
 reasoning = "off"
@@ -41,7 +42,7 @@ api_style = "completions"
         n[0] += 1
         p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": n[0], "method": method, "params": params}) + "\n"); p.stdin.flush()
         while True:
-            r = q.get(timeout=60)
+            r = q.get(timeout=300)
             if r["id"] == n[0]: return r
     call("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
     sid = call("session/new", {"cwd": proj, "mcpServers": []})["result"]["sessionId"]
@@ -80,6 +81,30 @@ try:
     check("estimated count is below the pre-compaction count", est and comp and est[0][0] < comp[0][0], (comp[:1], est[:1]))
     check("compaction ended in a measured/estimated state", phases[-1] != "compacting", phases[-3:])
     p.kill()
+
+    # Early compaction on a measured, context-caused slowdown (1M window: never near the limit).
+    big = "x " * 50000                      # ~25K stub tokens per message
+    def phases_of(prefix, turns, keep=2000):
+        p, say = run(1_048_576, keep)
+        out = []
+        for i in range(turns):
+            out += [x[2] for x in usage(say("count? " + prefix + big))]
+        p.kill(); return out
+    # A: large prompt, fast first token (warm KV reuse): never compacts.
+    ph = phases_of("WARM ", 5)
+    check("large but fast context is not compacted", "compacting" not in ph, ph)
+    # B: short prompt, slow first token (load/expert reload): never compacts.
+    p, say = run(1_048_576, 200)
+    ph = []
+    for i in range(6): ph += [x[2] for x in usage(say("count? short " + "filler " * 20))]
+    p.kill()
+    check("slow but short context is not compacted", "compacting" not in ph, ph)
+    # B2: large prompt, mostly cached, but a slow first token (load): not a context problem.
+    ph = phases_of("HOT ", 4)
+    check("slow first token with a cached prefix is not compacted", "compacting" not in ph, ph)
+    # C: large prompt and cold first token on consecutive turns: compacts once, then cools down.
+    ph = phases_of("", 4)
+    check("measured slow large context compacts early, once", ph.count("compacting") == 1 and "estimated" in ph, ph)
 finally:
     stub.kill()
 sys.exit(0 if ok else 1)
