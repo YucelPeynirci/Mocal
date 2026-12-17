@@ -6,10 +6,13 @@ import AppKit
 final class AppDelegate: NSObject, NSApplicationDelegate {
     /// What a quit would interrupt; set by the Store.
     @MainActor static var quitImpact: () -> (working: Int, downloading: Bool) = { (0, false) }
+    /// Set by AppUpdater right before relaunching into the updated bundle.
+    @MainActor static var skipQuitConfirmation = false
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
     @MainActor func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if Self.skipQuitConfirmation { return .terminateNow }
         // Shutdown, restart and log-out must never be held up by a question.
         let reason = NSAppleEventManager.shared().currentAppleEvent?
             .attributeDescriptor(forKeyword: AEKeyword(kAEQuitReason))?.enumCodeValue
@@ -88,6 +91,7 @@ final class Store: ObservableObject {
     @Published private(set) var downloadNote: String?
     @Published var settings = AgentSettings.resolve()
     let engine = Engine()
+    let updater = AppUpdater()
     private let tabsKey = "openFolders", recentsKey = "recentFolders"
     private var manifest: Manifest?
     private var downloadTask: Task<Void, Never>?
@@ -123,6 +127,7 @@ final class Store: ObservableObject {
             signalSources.append(source)
         }
         Task { await prepare() }
+        updater.checkOnLaunch()
     }
     private var signalSources: [DispatchSourceSignal] = []
 

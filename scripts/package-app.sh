@@ -59,8 +59,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <key>CFBundleExecutable</key><string>Mocal</string>
 <key>CFBundleIconFile</key><string>AppIcon</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.0.1</string>
-<key>CFBundleVersion</key><string>1</string>
+<key>CFBundleShortVersionString</key><string>${APP_VERSION:-0.0.2}</string>
+<key>CFBundleVersion</key><string>${APP_BUILD:-2}</string>
 <key>LSMinimumSystemVersion</key><string>$MINIMUM</string>
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>

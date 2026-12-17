@@ -3,7 +3,13 @@ import SwiftUI
 struct ContentView: View {
     @EnvironmentObject var store: Store
     var body: some View {
-        if store.setup == .ready || store.setup == .external { workspace } else { SetupView() }
+        VStack(spacing: 0) {
+            UpdateBanner(updater: store.updater) {
+                store.tabs.forEach { $0.close() }
+                store.engine.stop()
+            }
+            if store.setup == .ready || store.setup == .external { workspace } else { SetupView() }
+        }
     }
 
     private var workspace: some View {
@@ -380,4 +386,55 @@ struct SetupView: View {
     }
 
     private func size(_ bytes: Int64) -> String { ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file) }
+}
+
+/// Non-blocking launch update bar with one-click download, verify, replace and relaunch.
+struct UpdateBanner: View {
+    @ObservedObject var updater: AppUpdater
+    var beforeReplace: () -> Void
+
+    var body: some View {
+        if !updater.dismissed {
+            switch updater.state {
+            case .idle, .checking:
+                EmptyView()
+            case .available(let release):
+                HStack(spacing: 10) {
+                    Image(systemName: "arrow.down.circle.fill").foregroundStyle(Color.accentColor)
+                    Text("Mocal v\(release.version.string) is available.")
+                        .font(.callout)
+                    Spacer()
+                    Button("Update Now") { updater.install(release, beforeReplace: beforeReplace) }
+                        .buttonStyle(.borderedProminent).controlSize(.small)
+                    Button { updater.dismissed = true } label: { Image(systemName: "xmark") }
+                        .buttonStyle(.plain).foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 12).padding(.vertical, 8)
+                .background(Color.accentColor.opacity(0.10))
+                Divider()
+            case .updating(let status):
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(status).font(.callout)
+                    Spacer()
+                }
+                .padding(.horizontal, 12).padding(.vertical, 8)
+                .background(Color.accentColor.opacity(0.08))
+                Divider()
+            case .failed(let release, let message):
+                HStack(spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    Text("Update failed: \(message)").font(.callout).lineLimit(1)
+                    Spacer()
+                    Button("Retry") { updater.install(release, beforeReplace: beforeReplace) }
+                        .buttonStyle(.bordered).controlSize(.small)
+                    Button { updater.dismissed = true } label: { Image(systemName: "xmark") }
+                        .buttonStyle(.plain).foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 12).padding(.vertical, 8)
+                .background(Color.orange.opacity(0.10))
+                Divider()
+            }
+        }
+    }
 }
