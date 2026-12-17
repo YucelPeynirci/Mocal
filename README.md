@@ -45,6 +45,8 @@ Closing the window (or quitting with ⌘Q) asks for confirmation and then quits 
 
 Each run of consecutive tool calls and thinking in an assistant turn is one collapsed line ("Completed 6 actions", with failures shown in red; the running action while it works). Opening it shows every action's name, status and selectable output; very long output is bounded with "Show all". The chat follows new content only while it is scrolled to the end.
 
+Assistant replies are rendered as Markdown (headings, emphasis, lists, tables, links, code blocks with a copy button). Raw HTML is shown as text and images are never loaded.
+
 The message box has a reasoning choice: Off, Low, High or Extra high, the levels the shipped Qwen4 engine distinguishes. It is sent to the model as `reasoning_effort` with every request of that tab and is not a prompt label. There is no finer or "auto" setting; "Off" is the default. The choice is per tab and per session (not stored), and applies to the next message; changing it restarts only that tab's agent process and reloads its saved conversation. It is unavailable while a reply is running.
 
 Use a local-only inference endpoint and start only necessary processes. No separate gateway, resource-control daemon, supervisor, custom session database, mandatory cloud service or telemetry service. Prefer upstream dependencies without forks.

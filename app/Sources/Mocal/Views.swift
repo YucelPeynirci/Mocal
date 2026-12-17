@@ -193,7 +193,7 @@ struct ItemView: View {
                 .background(Color.accentColor.opacity(0.15), in: RoundedRectangle(cornerRadius: 8))
                 .frame(maxWidth: .infinity, alignment: .trailing)
         case .assistant:
-            Text(item.text).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+            MarkdownView(source: item.text)
         case .notice:
             Text(item.text).font(.callout).foregroundStyle(.orange).textSelection(.enabled)
         case .thought, .tool:

@@ -219,3 +219,58 @@ final class ReasoningTests: XCTestCase {
         tab.close()
     }
 }
+
+/// The macOS shell sandbox must run the installed toolchains the user already has,
+/// keep everything else out, and say so plainly (no "install developer tools").
+@MainActor
+final class SandboxToolchainTests: XCTestCase {
+    private func run(_ tab: ProjectTab, _ command: String) async throws -> String {
+        let before = tab.items.count
+        tab.send("bash: " + command)
+        for _ in 0..<200 where tab.busy {
+            if let r = tab.permission { tab.answer(r.options.first { $0.kind == "allow_once" }) }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        XCTAssertFalse(tab.busy)
+        return tab.items.dropFirst(before).compactMap { i -> String? in
+            if case .tool(let a) = i.kind { return a.output } else { return nil }
+        }.joined(separator: "\n")
+    }
+
+    func testToolchainsWorkAndOutsideStaysBlockedWithAnExplanation() async throws {
+        guard let exe = ProcessInfo.processInfo.environment["MOCAL_ZEROSTACK"] else { throw XCTSkip("MOCAL_ZEROSTACK not set") }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let folder = root.appendingPathComponent("proj")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let outside = root.appendingPathComponent("outside.txt")
+        try "do-not-leak".write(to: outside, atomically: true, encoding: .utf8)
+        let settings = AgentSettings(executable: URL(fileURLWithPath: exe), dataDir: root.appendingPathComponent("data"),
+                                     endpoint: "http://127.0.0.1:18999/v1", model: "stub")
+        let tab = ProjectTab(folder: folder, settings: { settings })
+        await tab.start()
+
+        let py = try await run(tab, "/usr/bin/python3 -c 'print(6*7)'")
+        XCTAssertTrue(py.contains("42"), "system python3 must run in the sandbox: \(py)")
+        XCTAssertFalse(py.contains("xcode-select"), py)
+        let git = try await run(tab, "git init -q . && git --version")
+        XCTAssertTrue(git.contains("git version"), git)
+
+        // A virtualenv inside the project is found first.
+        let venv = folder.appendingPathComponent(".venv/bin")
+        try FileManager.default.createDirectory(at: venv, withIntermediateDirectories: true)
+        try "#!/bin/sh\necho project-python\n".write(to: venv.appendingPathComponent("python"), atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: venv.appendingPathComponent("python").path)
+        let which = try await run(tab, "python")
+        XCTAssertTrue(which.contains("project-python"), which)
+
+        let blocked = try await run(tab, "cat '\(outside.path)'")
+        XCTAssertFalse(blocked.contains("do-not-leak"), "files outside the project stay unreadable")
+        XCTAssertTrue(blocked.contains("[Mocal sandbox]"), "the agent is told this is a deliberate limit: \(blocked)")
+        _ = try await run(tab, "echo changed > '\(outside.path)'")
+        XCTAssertEqual(try String(contentsOf: outside, encoding: .utf8), "do-not-leak", "no writes outside the project")
+        let net = try await run(tab, "/usr/bin/curl -s -m 3 http://127.0.0.1:18999/ -o /dev/null && echo NETWORK_OPEN || echo NETWORK_BLOCKED")
+        XCTAssertTrue(net.contains("NETWORK_BLOCKED"), net)
+        tab.close()
+    }
+}
