@@ -1,0 +1,63 @@
+import Foundation
+
+/// The one shared inference engine (oxil-server), loopback only. Started on
+/// demand, never restarted behind the user's back, stopped when the app quits.
+@MainActor
+final class Engine: ObservableObject {
+    enum State: Equatable { case stopped, starting, ready, failed(String) }
+    @Published private(set) var state: State = .stopped
+    private var process: Process?
+    let port: Int
+
+    init(port: Int = 18080) { self.port = port }
+
+    var endpoint: String { "http://127.0.0.1:\(port)/v1" }
+
+    func start(executable: URL, modelDir: URL, drafterDir: URL?, cacheDir: URL) async {
+        guard state == .stopped || { if case .failed = state { return true } else { return false } }() else { return }
+        state = .starting
+        do {
+            try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
+            let p = Process()
+            p.executableURL = executable
+            var args = ["--model-dir", modelDir.path, "--host", "127.0.0.1", "--port", "\(port)",
+                        "--ssd-cache-dir", cacheDir.path, "--vision", "off"]
+            if let d = drafterDir { args += ["--dflash-dir", d.path] }
+            p.arguments = args
+            p.standardOutput = FileHandle.nullDevice
+            p.standardError = FileHandle.nullDevice
+            p.terminationHandler = { [weak self] proc in
+                Task { @MainActor in
+                    guard let self, self.process === proc else { return }
+                    self.process = nil
+                    if self.state != .stopped { self.state = .failed("engine exited (\(proc.terminationStatus))") }
+                }
+            }
+            try p.run()
+            process = p
+            for _ in 0..<600 {                       // model load can take a while
+                if await healthy() { state = .ready; return }
+                if !p.isRunning { return }
+                try await Task.sleep(for: .milliseconds(500))
+            }
+            state = .failed("engine did not become ready")
+        } catch {
+            state = .failed("\(error)")
+        }
+    }
+
+    func stop() {
+        state = .stopped
+        process?.terminate()
+        process = nil
+    }
+
+    func healthy() async -> Bool {
+        guard let url = URL(string: "http://127.0.0.1:\(port)/health") else { return false }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 1
+        guard let (_, resp) = try? await URLSession.shared.data(for: req) else { return false }
+        return (resp as? HTTPURLResponse)?.statusCode == 200
+    }
+}

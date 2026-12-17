@@ -6,6 +6,7 @@ struct ContentView: View {
         VStack(spacing: 0) {
             TabBar()
             Divider()
+            SetupBanner()
             if let tab = store.tabs.first(where: { $0.id == store.selection }) {
                 ChatView(tab: tab).id(tab.id)
             } else {
@@ -42,6 +43,7 @@ struct TabBar: View {
 }
 
 struct ChatView: View {
+    @EnvironmentObject var store: Store
     @ObservedObject var tab: ProjectTab
     @State private var draft = ""
     var body: some View {
@@ -65,7 +67,9 @@ struct ChatView: View {
                 else { Button("Send", action: submit).disabled(!tab.ready || draft.isEmpty) }
             }.padding(8)
         }
-        .task { await tab.start() }
+        .task(id: store.setup) {
+            if store.setup == .ready || store.setup == .external { await tab.start() }
+        }
     }
     private func submit() { tab.send(draft); draft = "" }
 }
@@ -131,4 +135,18 @@ struct StatusBar: View {
     private var label: String { headroom.pressure == .normal ? "normal" : headroom.pressure == .warning ? "warning" : "critical" }
     private var color: Color { headroom.pressure == .normal ? .green : headroom.pressure == .warning ? .orange : .red }
     private func gib(_ b: UInt64) -> String { String(format: "%.1f", Double(b) / 1_073_741_824) }
+}
+
+struct SetupBanner: View {
+    @EnvironmentObject var store: Store
+    var body: some View {
+        switch store.setup {
+        case .idle, .external, .ready: EmptyView()
+        case .downloading(let model, let f):
+            HStack { Text("Downloading \(model)"); ProgressView(value: f); Text("\(Int(f * 100))%") }.padding(8)
+        case .starting: HStack { ProgressView().controlSize(.small); Text("Loading model…") }.padding(8)
+        case .waitingForMemory(let m), .failed(let m):
+            HStack { Text(m).foregroundStyle(.orange); Spacer(); Button("Retry") { Task { await store.prepareEngine() } } }.padding(8)
+        }
+    }
 }

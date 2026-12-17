@@ -24,7 +24,7 @@ final class ProjectTabTests: XCTestCase {
         let settings = AgentSettings(executable: URL(fileURLWithPath: exe), dataDir: root.appendingPathComponent("data"),
                                      endpoint: "http://127.0.0.1:18999/v1", model: "stub")
 
-        let tab = ProjectTab(folder: folder, settings: settings)
+        let tab = ProjectTab(folder: folder, settings: { settings })
         await tab.start()
         XCTAssertTrue(tab.ready)
         tab.send("bash")                       // stub answers with a bash tool call
@@ -37,7 +37,7 @@ final class ProjectTabTests: XCTestCase {
         XCTAssertTrue(tab.items.contains { if case .tool(let a) = $0.kind { return a.status == "completed" } else { return false } })
         tab.close()
 
-        let again = ProjectTab(folder: folder, settings: settings)    // new process, same folder
+        let again = ProjectTab(folder: folder, settings: { settings })    // new process, same folder
         await again.start()
         XCTAssertTrue(again.ready)
         again.send("read:out.txt")

@@ -28,9 +28,9 @@ final class ProjectTab: ObservableObject, Identifiable {
 
     private var client: ACPClient?
     private var sessionID: String?
-    private let settings: AgentSettings
+    private let settings: () -> AgentSettings
 
-    init(folder: URL, settings: AgentSettings) {
+    init(folder: URL, settings: @escaping () -> AgentSettings) {
         self.folder = folder
         self.settings = settings
     }
@@ -38,7 +38,7 @@ final class ProjectTab: ObservableObject, Identifiable {
     func start() async {
         guard client == nil else { return }
         do {
-            let client = try settings.launch(folder: folder)
+            let client = try settings().launch(folder: folder)
             self.client = client
             client.onEvent = { [weak self] event in Task { @MainActor in self?.handle(event) } }
             try await client.initialize()
