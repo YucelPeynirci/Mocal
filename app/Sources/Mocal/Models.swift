@@ -15,6 +15,88 @@ struct ChatItem: Identifiable {
     var text: String = ""
 }
 
+/// How long the model thinks before it answers. These are the levels the
+/// shipped engine really distinguishes (Qwen4 chat template: off / low / high /
+/// xhigh); each is sent to the model as `reasoning_effort` on every request.
+enum ReasoningLevel: String, CaseIterable, Identifiable {
+    case off, low, high, xhigh
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .off: "Off"
+        case .low: "Low"
+        case .high: "High"
+        case .xhigh: "Extra high"
+        }
+    }
+}
+
+/// Consecutive tool calls and thoughts of one assistant turn, shown as one line.
+struct ActivityGroup: Identifiable {
+    var entries: [ChatItem]
+    var id: UUID { entries[0].id }
+
+    var tools: [ToolActivity] {
+        entries.compactMap { if case .tool(let a) = $0.kind { return a } else { return nil } }
+    }
+    var thoughtCount: Int { entries.filter { if case .thought = $0.kind { return true } else { return false } }.count }
+    var failed: Int { tools.filter { $0.status == "failed" }.count }
+    var unfinished: [ToolActivity] { tools.filter { $0.status != "completed" && $0.status != "failed" } }
+
+    /// One-line summary. `live` is true only for the newest group of a running turn.
+    func summary(live: Bool) -> String {
+        let n = tools.count
+        if live {
+            if let current = unfinished.last {
+                return n > 1 ? "\(current.title) · \(n) actions" : current.title
+            }
+            return n > 0 ? "Working · \(n) actions" : "Thinking…"
+        }
+        var parts: [String] = []
+        if n > 0 {
+            let done = n - failed - unfinished.count
+            parts.append(done == n ? "Completed \(n) action\(n == 1 ? "" : "s")" : "\(n) action\(n == 1 ? "" : "s")")
+        } else {
+            parts.append("Thought")
+        }
+        if failed > 0 { parts.append("\(failed) failed") }
+        if !unfinished.isEmpty { parts.append("\(unfinished.count) not finished") }
+        if n > 0, thoughtCount > 0 { parts.append("with thinking") }
+        return parts.joined(separator: " · ")
+    }
+}
+
+enum ChatRow: Identifiable {
+    case item(ChatItem)
+    case activity(ActivityGroup)
+    var id: UUID {
+        switch self {
+        case .item(let i): i.id
+        case .activity(let g): g.id
+        }
+    }
+}
+
+/// Folds each run of tool calls and thoughts into one row. Text of the user or
+/// the assistant ends a run, so chronological order is kept.
+func chatRows(_ items: [ChatItem]) -> [ChatRow] {
+    var rows: [ChatRow] = []
+    for item in items {
+        switch item.kind {
+        case .tool, .thought:
+            if case .activity(var g)? = rows.last {
+                g.entries.append(item)
+                rows[rows.count - 1] = .activity(g)
+            } else {
+                rows.append(.activity(ActivityGroup(entries: [item])))
+            }
+        default:
+            rows.append(.item(item))
+        }
+    }
+    return rows
+}
+
 /// One project tab: one agent process, one ACP session.
 @MainActor
 final class ProjectTab: ObservableObject, Identifiable {
@@ -36,8 +118,28 @@ final class ProjectTab: ObservableObject, Identifiable {
     private var activity: NSObjectProtocol?
     @Published var permission: ACPClient.PermissionRequest?
     @Published var ready = false
+    /// Chosen in the composer; takes effect with the next message of this tab only.
+    @Published var reasoning: ReasoningLevel = .off
+    /// Bumped when the user sends, so the chat can jump to their message.
+    @Published var sendCount = 0
+    /// Groups the user opened (they stay open while the chat changes).
+    @Published var expanded: Set<UUID> = []
+    private var appliedReasoning: ReasoningLevel = .off
+    private var stopRequested = false
     @Published var history: [ACPClient.SessionSummary] = []
     var name: String { folder.lastPathComponent }
+
+    /// Changes whenever the visible chat content changes (new item, streamed text, tool output).
+    var contentVersion: Int {
+        var h = Hasher()
+        h.combine(items.count)
+        if let last = items.last {
+            h.combine(last.text.utf8.count)
+            if case .tool(let a) = last.kind { h.combine(a.output.utf8.count); h.combine(a.status) }
+        }
+        h.combine(permission != nil)
+        return h.finalize()
+    }
 
     private var client: ACPClient?
     private var sessionID: String?
@@ -51,9 +153,10 @@ final class ProjectTab: ObservableObject, Identifiable {
     func start() async {
         guard client == nil else { return }
         do {
-            let client = try settings().launch(folder: folder)
+            let client = try settings().launch(folder: folder, reasoning: reasoning)
+            appliedReasoning = reasoning
             self.client = client
-            client.onEvent = { [weak self] event in Task { @MainActor in self?.handle(event) } }
+            attach(client)
             try await client.initialize()
             // Resume the newest stored conversation of this folder, else start fresh.
             history = try await client.listSessions(cwd: folder.path)
@@ -66,6 +169,42 @@ final class ProjectTab: ObservableObject, Identifiable {
             ready = true
         } catch {
             items.append(.init(kind: .notice, text: "Agent unavailable: \(error)"))
+        }
+    }
+
+    /// Only the agent this tab currently owns may change the chat.
+    private func attach(_ c: ACPClient) {
+        c.onEvent = { [weak self, weak c] event in
+            Task { @MainActor in
+                guard let self, let c, self.client === c else { return }
+                self.handle(event)
+            }
+        }
+    }
+
+    /// The reasoning level is part of how the agent process is started, so a new
+    /// level means a new process for this tab only. The stored conversation is
+    /// loaded into it (silently: the chat on screen stays as it is) before the
+    /// old process is retired. Never called while a turn is running.
+    private func applyReasoning() async throws {
+        guard let old = client, let current = sessionID else { return }
+        let level = reasoning
+        let fresh = try settings().launch(folder: folder, reasoning: level)
+        do {
+            try await fresh.initialize()
+            var id = current
+            do { try await fresh.loadSession(id: current, cwd: folder.path) }
+            catch { id = try await fresh.newSession(cwd: folder.path) }   // nothing stored yet
+            old.onEvent = nil
+            client = fresh
+            sessionID = id
+            appliedReasoning = level
+            attach(fresh)
+            old.terminate()
+        } catch {
+            fresh.terminate()
+            reasoning = appliedReasoning
+            throw error
         }
     }
 
@@ -96,11 +235,19 @@ final class ProjectTab: ObservableObject, Identifiable {
     }
 
     func send(_ text: String) {
-        guard let client, let sessionID, !busy, !text.isEmpty else { return }
+        guard client != nil, sessionID != nil, !busy, !text.isEmpty else { return }
         items.append(.init(kind: .user, text: text))
+        sendCount += 1
+        stopRequested = false
         busy = true
         Task {
             do {
+                if reasoning != appliedReasoning { try await applyReasoning() }
+                guard !stopRequested, let client, let sessionID else {
+                    items.append(.init(kind: .notice, text: "Stopped"))
+                    busy = false
+                    return
+                }
                 let stop = try await client.prompt(sessionID: sessionID, text: text)
                 if stop == "cancelled" { items.append(.init(kind: .notice, text: "Stopped")) }
                 if stop == "refusal" {
@@ -116,6 +263,7 @@ final class ProjectTab: ObservableObject, Identifiable {
     }
 
     func stop() {
+        stopRequested = true
         guard let client, let sessionID else { return }
         client.cancel(sessionID: sessionID)
     }
@@ -183,21 +331,25 @@ struct AgentSettings {
     /// Writes a minimal config (local endpoint, nothing else) and starts the
     /// agent in `--guarded` mode: reads inside the project are free, anything
     /// else asks.
-    func launch(folder: URL) throws -> ACPClient {
-        try FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true,
+    func launch(folder: URL, reasoning: ReasoningLevel = .off) throws -> ACPClient {
+        // One read-only config per level, so tabs with different levels never share a file.
+        // Conversations stay in the shared data directory.
+        let configDir = dataDir.appendingPathComponent("config-\(reasoning.rawValue)", isDirectory: true)
+        try FileManager.default.createDirectory(at: configDir, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
         let config = """
         provider = "local"
         model = "\(model)"
+        reasoning = "\(reasoning.rawValue)"
         enable-exa-mcp = false
         [custom_providers.local]
         provider_type = "openai"
         base_url = "\(endpoint)"
         api_style = "completions"
         """
-        try config.write(to: dataDir.appendingPathComponent("config.toml"), atomically: true, encoding: .utf8)
+        try config.write(to: configDir.appendingPathComponent("config.toml"), atomically: true, encoding: .utf8)
         return try ACPClient(executable: executable, folder: folder,
-                             environment: ["ZS_DATA_DIR": dataDir.path, "ZS_CONFIG_DIR": dataDir.path],
+                             environment: ["ZS_DATA_DIR": dataDir.path, "ZS_CONFIG_DIR": configDir.path],
                              arguments: ["--guarded", "--sandbox-required", "--sandbox-backend", "macos"])
     }
 }

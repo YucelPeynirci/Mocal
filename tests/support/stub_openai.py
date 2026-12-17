@@ -15,6 +15,32 @@ class H(BaseHTTPRequestHandler):
         sys.stderr.write("REQ roles=%s stream=%s\n"%([m["role"] for m in msgs],req.get("stream")));sys.stderr.flush()
         utext=[m for m in msgs if m["role"]=="user"][-1]["content"]
         if isinstance(utext,list): utext=" ".join(p.get("text","") for p in utext)
+        effort=req.get("reasoning_effort")
+        sys.stderr.write("EFFORT %s\n"%effort);sys.stderr.flush()
+        tools_since=0
+        for m in reversed(msgs):
+            if m["role"]=="user": break
+            if m["role"]=="tool": tools_since+=1
+        if utext == "count?":
+            n=sum(1 for m in msgs if m["role"]=="user")
+            self.send_response(200);self.send_header("content-type","text/event-stream");self.end_headers()
+            for e in (chunk({"role":"assistant","content":"users=%d"%n}),chunk({},"stop")): self.wfile.write(("data: "+json.dumps(e)+"\n\n").encode())
+            self.wfile.write(b"data: [DONE]\n\n")
+            return
+        if utext == "effort?" or utext == "think":
+            self.send_response(200);self.send_header("content-type","text/event-stream");self.end_headers()
+            evs=[]
+            if utext=="think": evs.append(chunk({"role":"assistant","reasoning_content":"considering the question"}))
+            evs += [chunk({"role":"assistant","content":"effort=%s"%effort}), chunk({},"stop")]
+            for e in evs: self.wfile.write(("data: "+json.dumps(e)+"\n\n").encode())
+            self.wfile.write(b"data: [DONE]\n\n")
+            return
+        if utext == "multi" and tools_since < 3:
+            self.send_response(200);self.send_header("content-type","text/event-stream");self.end_headers()
+            d={"role":"assistant","tool_calls":[{"index":0,"id":"m%d"%tools_since,"type":"function","function":{"name":"read","arguments":json.dumps({"path":"out.txt"})}}]}
+            for e in (chunk(d),chunk({},"tool_calls")): self.wfile.write(("data: "+json.dumps(e)+"\n\n").encode())
+            self.wfile.write(b"data: [DONE]\n\n")
+            return
         if utext == "fail-stream":
             self.send_response(200);self.send_header("content-type","text/event-stream");self.end_headers()
             for event in (chunk({"role":"assistant","content":"Partial fixture reply"}),

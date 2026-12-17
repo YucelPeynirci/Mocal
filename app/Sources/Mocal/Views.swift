@@ -81,32 +81,106 @@ struct ChatView: View {
     @EnvironmentObject var store: Store
     @ObservedObject var tab: ProjectTab
     @State private var draft = ""
+    @State private var atBottom = true
+    @State private var unseen = false
+    private let bottom = "bottom"
+
     var body: some View {
         VStack(spacing: 0) {
             ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 8) {
-                        ForEach(tab.items) { ItemView(item: $0).id($0.id) }
-                    }.padding()
+                    LazyVStack(alignment: .leading, spacing: 10) {
+                        let rows = chatRows(tab.items)
+                        ForEach(rows) { row in
+                            RowView(tab: tab, row: row, live: tab.busy && row.id == rows.last?.id)
+                        }
+                        // Visible only while the view is scrolled to the end.
+                        Color.clear.frame(height: 1).id(bottom)
+                            .onAppear { atBottom = true; unseen = false }
+                            .onDisappear { atBottom = false }
+                    }
+                    .padding().frame(maxWidth: 820).frame(maxWidth: .infinity)
                 }
-                .onChange(of: tab.items.last?.text) { _, _ in
-                    if let last = tab.items.last { proxy.scrollTo(last.id, anchor: .bottom) }
+                .overlay(alignment: .bottom) {
+                    if !atBottom {
+                        Button { proxy.scrollTo(bottom, anchor: .bottom) } label: {
+                            Label(unseen ? "New messages" : "Latest", systemImage: "arrow.down")
+                        }
+                        .buttonStyle(.borderedProminent).controlSize(.small).shadow(radius: 2).padding(8)
+                        .accessibilityHint("Scrolls to the end of the conversation")
+                    }
                 }
+                // Follow new content only when the reader is already at the end.
+                .onChange(of: tab.contentVersion) { _, _ in
+                    if atBottom { proxy.scrollTo(bottom, anchor: .bottom) } else { unseen = true }
+                }
+                .onChange(of: tab.sendCount) { _, _ in proxy.scrollTo(bottom, anchor: .bottom) }
             }
             if let request = tab.permission { PermissionBar(tab: tab, request: request) }
-            HStack {
-                TextField("Message", text: $draft, axis: .vertical)
-                    .textFieldStyle(.roundedBorder).lineLimit(1...5)
-                    .onSubmit(submit).disabled(!tab.ready)
-                if tab.busy { Button("Stop") { tab.stop() }.keyboardShortcut(".") }
-                else { Button("Send", action: submit).disabled(!tab.ready || draft.isEmpty) }
-            }.padding(8)
+            Composer(tab: tab, draft: $draft, submit: submit)
         }
         .task(id: store.setup) {
             await tab.start()
         }
     }
-    private func submit() { tab.send(draft); draft = "" }
+    private func submit() {
+        guard tab.ready, !tab.busy, !draft.isEmpty else { return }
+        tab.send(draft); draft = ""
+    }
+}
+
+/// Message field with the reasoning choice and Send/Stop inside one rounded box.
+struct Composer: View {
+    @ObservedObject var tab: ProjectTab
+    @Binding var draft: String
+    let submit: () -> Void
+    var body: some View {
+        VStack(spacing: 6) {
+            TextField("Message", text: $draft, axis: .vertical)
+                .textFieldStyle(.plain).lineLimit(1...8)
+                .onSubmit(submit).disabled(!tab.ready)
+            HStack {
+                Menu {
+                    Picker("Reasoning", selection: $tab.reasoning) {
+                        ForEach(ReasoningLevel.allCases) { Text($0.label).tag($0) }
+                    }.pickerStyle(.inline)
+                } label: {
+                    Label("Reasoning: \(tab.reasoning.label)", systemImage: "brain")
+                }
+                .menuStyle(.borderlessButton).fixedSize()
+                .disabled(tab.busy)
+                .help("How long the model thinks before it answers. Higher levels are slower and can help with harder tasks. Applies to your next message in this tab only.")
+                .accessibilityLabel("Reasoning level")
+                .accessibilityValue(tab.reasoning.label)
+                Spacer()
+                if tab.busy {
+                    Button { tab.stop() } label: { Image(systemName: "stop.circle.fill").font(.title2) }
+                        .buttonStyle(.plain).keyboardShortcut(".")
+                        .help("Stop (⌘.)").accessibilityLabel("Stop")
+                } else {
+                    Button(action: submit) { Image(systemName: "arrow.up.circle.fill").font(.title2) }
+                        .buttonStyle(.plain).disabled(!tab.ready || draft.isEmpty)
+                        .help("Send (Return)").accessibilityLabel("Send")
+                }
+            }
+        }
+        .padding(10)
+        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.quaternary))
+        .frame(maxWidth: 820).frame(maxWidth: .infinity).padding(8)
+    }
+}
+
+struct RowView: View {
+    @ObservedObject var tab: ProjectTab
+    let row: ChatRow
+    let live: Bool
+    var body: some View {
+        switch row {
+        case .item(let item): ItemView(item: item).id(item.id)
+        case .activity(let group): ActivityView(tab: tab, group: group, live: live).id(group.id)
+        }
+    }
 }
 
 struct ItemView: View {
@@ -119,18 +193,104 @@ struct ItemView: View {
                 .frame(maxWidth: .infinity, alignment: .trailing)
         case .assistant:
             Text(item.text).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-        case .thought:
-            Text(item.text).font(.callout).italic().foregroundStyle(.secondary).lineLimit(3)
-        case .tool(let a):
-            DisclosureGroup {
-                Text(a.output.isEmpty ? "—" : a.output).font(.system(.caption, design: .monospaced))
-                    .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-            } label: {
-                Label("\(a.title) · \(a.status)", systemImage: a.status == "completed" ? "checkmark.circle" : a.status == "failed" ? "xmark.octagon" : "gearshape")
-                    .font(.callout)
-            }
         case .notice:
-            Text(item.text).font(.callout).foregroundStyle(.orange)
+            Text(item.text).font(.callout).foregroundStyle(.orange).textSelection(.enabled)
+        case .thought, .tool:
+            EmptyView()   // folded into an ActivityGroup by chatRows
+        }
+    }
+}
+
+/// A run of tool calls and thoughts: one closed line, every detail inside.
+struct ActivityView: View {
+    @ObservedObject var tab: ProjectTab
+    let group: ActivityGroup
+    let live: Bool
+    private var open: Bool { tab.expanded.contains(group.id) }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                if open { tab.expanded.remove(group.id) } else { tab.expanded.insert(group.id) }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "chevron.right").rotationEffect(.degrees(open ? 90 : 0)).font(.caption2.bold())
+                    if live { ProgressView().controlSize(.small) }
+                    else { Image(systemName: group.failed > 0 ? "exclamationmark.triangle.fill" : "checkmark.circle")
+                            .foregroundStyle(group.failed > 0 ? Color.red : Color.secondary) }
+                    Text(group.summary(live: live)).lineLimit(1).truncationMode(.middle)
+                        .foregroundStyle(group.failed > 0 ? Color.red : Color.secondary)
+                    Spacer(minLength: 0)
+                }
+                .font(.callout).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(group.summary(live: live))
+            .accessibilityValue(open ? "expanded" : "collapsed")
+            .accessibilityHint(open ? "Hides the details" : "Shows each action and its output")
+            if open {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(group.entries) { entry in
+                        switch entry.kind {
+                        case .tool(let a): ToolDetail(tool: a)
+                        case .thought: ThoughtDetail(text: entry.text)
+                        default: EmptyView()
+                        }
+                    }
+                }
+                .padding(.leading, 18)
+            }
+        }
+        .padding(.vertical, 2)
+    }
+}
+
+struct ToolDetail: View {
+    let tool: ToolActivity
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Image(systemName: tool.status == "completed" ? "checkmark.circle" : tool.status == "failed" ? "xmark.octagon.fill" : "gearshape")
+                    .foregroundStyle(tool.status == "failed" ? Color.red : Color.secondary)
+                Text(tool.title).font(.callout.weight(.medium)).textSelection(.enabled)
+                Text(tool.status).font(.caption).foregroundStyle(tool.status == "failed" ? Color.red : Color.secondary)
+            }
+            .accessibilityElement(children: .combine)
+            OutputBox(text: tool.output.isEmpty ? "No output" : tool.output)
+        }
+    }
+}
+
+struct ThoughtDetail: View {
+    let text: String
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Label("Thinking", systemImage: "brain").font(.callout.weight(.medium)).foregroundStyle(.secondary)
+            OutputBox(text: text, mono: false)
+        }
+    }
+}
+
+/// Selectable text in a bounded, scrollable box. Very long output shows its
+/// start first; "Show all" reveals the rest (nothing is discarded).
+struct OutputBox: View {
+    let text: String
+    var mono = true
+    @State private var all = false
+    private static let preview = 4000
+    var body: some View {
+        let long = text.count > Self.preview
+        let shown = long && !all ? String(text.prefix(Self.preview)) : text
+        VStack(alignment: .leading, spacing: 2) {
+            ScrollView(.vertical) {
+                Text(shown).font(mono ? .system(.caption, design: .monospaced) : .caption)
+                    .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(6)
+            }
+            .frame(maxHeight: all ? 420 : 160)
+            .background(.background.secondary, in: RoundedRectangle(cornerRadius: 6))
+            if long {
+                Button(all ? "Show less" : "Show all (\(text.count) characters)") { all.toggle() }
+                    .buttonStyle(.link).font(.caption)
+            }
         }
     }
 }

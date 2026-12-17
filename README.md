@@ -43,6 +43,10 @@ After download, automatically initialize the bundled inference engine and make t
 
 One native window with browser-style folder tabs. The user simply picks a folder and starts chatting. No project creation, registration, naming, registry or project management screen. A lightweight recent paths list and local conversation history associated with each canonical folder path are sufficient. Opening a recent path may restore or start a conversation; closing a tab must not delete its files or chats. Keep this state outside user project folders and the source repository. Reuse ZeroStack's tools, permissions, context and session storage; all tabs share one model and inference engine.
 
+Each run of consecutive tool calls and thinking in an assistant turn is one collapsed line ("Completed 6 actions", with failures shown in red; the running action while it works). Opening it shows every action's name, status and selectable output; very long output is bounded with "Show all". The chat follows new content only while it is scrolled to the end.
+
+The message box has a reasoning choice: Off, Low, High or Extra high, the levels the shipped Qwen4 engine distinguishes. It is sent to the model as `reasoning_effort` with every request of that tab and is not a prompt label. There is no finer or "auto" setting; "Off" is the default. The choice is per tab and per session (not stored), and applies to the next message; changing it restarts only that tab's agent process and reloads its saved conversation. It is unavailable while a reply is running.
+
 Use a local-only inference endpoint and start only necessary processes. No separate gateway, resource-control daemon, supervisor, custom session database, mandatory cloud service or telemetry service. Prefer upstream dependencies without forks.
 
 ## Installation requirement

@@ -104,3 +104,118 @@ final class ProjectTabTests: XCTestCase {
         again.close()
     }
 }
+
+final class ActivityGroupingTests: XCTestCase {
+    private func tool(_ id: String, _ status: String, _ title: String = "read") -> ChatItem {
+        .init(kind: .tool(.init(id: id, title: title, status: status, output: "out-\(id)")))
+    }
+
+    func testRunsOfToolsAndThoughtsFoldIntoOneRowAndTextSplitsThem() {
+        let items: [ChatItem] = [
+            .init(kind: .user, text: "go"),
+            .init(kind: .thought, text: "hmm"), tool("1", "completed"), tool("2", "completed"),
+            .init(kind: .assistant, text: "partial"),
+            tool("3", "failed"), tool("4", "running"),
+        ]
+        let rows = chatRows(items)
+        XCTAssertEqual(rows.count, 4)
+        guard case .activity(let first) = rows[1], case .activity(let second) = rows[3] else { return XCTFail("rows: \(rows)") }
+        XCTAssertEqual(first.entries.count, 3, "thought and both tools in one group")
+        XCTAssertEqual(second.entries.count, 2)
+        XCTAssertEqual(rows.flatMap { r -> [UUID] in
+            switch r { case .item(let i): [i.id]; case .activity(let g): g.entries.map(\.id) }
+        }, items.map(\.id), "chronological order and no entry lost")
+        XCTAssertEqual(first.tools.map(\.output), ["out-1", "out-2"], "details stay reachable")
+    }
+
+    func testSummariesStateCountsFailuresAndLiveWork() {
+        let done = ActivityGroup(entries: (1...6).map { tool("\($0)", "completed") })
+        XCTAssertEqual(done.summary(live: false), "Completed 6 actions")
+        let failed = ActivityGroup(entries: [tool("1", "completed"), tool("2", "failed")])
+        XCTAssertEqual(failed.failed, 1)
+        XCTAssertEqual(failed.summary(live: false), "2 actions · 1 failed")
+        let running = ActivityGroup(entries: [tool("1", "completed"), tool("2", "in_progress", "bash: make")])
+        XCTAssertEqual(running.summary(live: true), "bash: make · 2 actions")
+        XCTAssertEqual(running.summary(live: false), "2 actions · 1 not finished", "a stopped turn must not look complete")
+        XCTAssertEqual(ActivityGroup(entries: [.init(kind: .thought, text: "x")]).summary(live: true), "Thinking…")
+        XCTAssertEqual(ActivityGroup(entries: [.init(kind: .thought, text: "x")]).summary(live: false), "Thought")
+    }
+}
+
+/// Real ZeroStack against the stub: the chosen level must reach the model request,
+/// for that tab only, without losing the conversation on screen or in the agent.
+@MainActor
+final class ReasoningTests: XCTestCase {
+    private func settle(_ tab: ProjectTab) async throws {
+        for _ in 0..<150 where tab.busy { try await Task.sleep(for: .milliseconds(100)) }
+        XCTAssertFalse(tab.busy)
+    }
+    private func replies(_ tab: ProjectTab) -> [String] {
+        tab.items.compactMap { if case .assistant = $0.kind { return $0.text } else { return nil } }
+    }
+
+    func testLevelsReachTheModelPerTabAndKeepTheConversation() async throws {
+        guard let exe = ProcessInfo.processInfo.environment["MOCAL_ZEROSTACK"] else { throw XCTSkip("MOCAL_ZEROSTACK not set") }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let one = root.appendingPathComponent("one"), two = root.appendingPathComponent("two")
+        for d in [one, two] { try FileManager.default.createDirectory(at: d, withIntermediateDirectories: true) }
+        defer { try? FileManager.default.removeItem(at: root) }
+        try "line".write(to: one.appendingPathComponent("out.txt"), atomically: true, encoding: .utf8)
+        let settings = AgentSettings(executable: URL(fileURLWithPath: exe), dataDir: root.appendingPathComponent("data"),
+                                     endpoint: "http://127.0.0.1:18999/v1", model: "stub")
+        let a = ProjectTab(folder: one, settings: { settings }), b = ProjectTab(folder: two, settings: { settings })
+        await a.start(); await b.start()
+        XCTAssertTrue(a.ready && b.ready)
+
+        a.send("effort?"); try await settle(a)
+        XCTAssertEqual(replies(a), ["effort=none"], "default is an explicit off")
+
+        a.reasoning = .high                                   // chosen while idle, used by the next message
+        a.send("effort?"); try await settle(a)
+        XCTAssertEqual(replies(a), ["effort=none", "effort=high"])
+        XCTAssertEqual(a.items.filter { if case .user = $0.kind { return true } else { return false } }.count, 2, "chat stays on screen")
+
+        b.send("effort?"); try await settle(b)                // the other tab is unaffected
+        XCTAssertEqual(replies(b), ["effort=none"])
+        b.reasoning = .xhigh
+        b.send("effort?"); try await settle(b)
+        XCTAssertEqual(replies(b).last, "effort=xhigh")
+        a.send("effort?"); try await settle(a)
+        XCTAssertEqual(replies(a).last, "effort=high", "tab A keeps its own level")
+
+        a.reasoning = .low
+        a.send("effort?"); try await settle(a)
+        XCTAssertEqual(replies(a).last, "effort=low")
+        a.reasoning = .off
+        a.send("count?"); try await settle(a)
+        XCTAssertEqual(replies(a).last, "users=5", "after three restarts the agent still holds the 4 earlier turns")
+        XCTAssertEqual(a.history.count, 1, "one stored conversation across all restarts")
+        a.close(); b.close()
+    }
+
+    func testSwitchingLevelBeforeAnyMessageAndThoughtsAndToolRunsAreGrouped() async throws {
+        guard let exe = ProcessInfo.processInfo.environment["MOCAL_ZEROSTACK"] else { throw XCTSkip("MOCAL_ZEROSTACK not set") }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let folder = root.appendingPathComponent("p")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try "line".write(to: folder.appendingPathComponent("out.txt"), atomically: true, encoding: .utf8)
+        let settings = AgentSettings(executable: URL(fileURLWithPath: exe), dataDir: root.appendingPathComponent("data"),
+                                     endpoint: "http://127.0.0.1:18999/v1", model: "stub")
+        let tab = ProjectTab(folder: folder, settings: { settings })
+        await tab.start()
+        tab.reasoning = .xhigh                                // nothing stored yet: must still work
+        tab.send("think"); try await settle(tab)
+        XCTAssertEqual(replies(tab), ["effort=xhigh"])
+        XCTAssertEqual(tab.reasoning, .xhigh)
+        let rows = chatRows(tab.items)
+        guard case .activity(let g) = rows[1] else { return XCTFail("thinking should be an activity row: \(rows)") }
+        XCTAssertEqual(g.thoughtCount, 1)
+
+        tab.send("multi"); try await settle(tab)
+        let groups = chatRows(tab.items).compactMap { r -> ActivityGroup? in if case .activity(let g) = r { return g } else { return nil } }
+        XCTAssertEqual(groups.last?.tools.count, 3, "three consecutive reads form one group")
+        XCTAssertEqual(groups.last?.summary(live: false), "Completed 3 actions")
+        tab.close()
+    }
+}
