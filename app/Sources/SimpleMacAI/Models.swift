@@ -91,6 +91,9 @@ final class ProjectTab: ObservableObject, Identifiable {
             do {
                 let stop = try await client.prompt(sessionID: sessionID, text: text)
                 if stop == "cancelled" { items.append(.init(kind: .notice, text: "Stopped")) }
+                if stop == "refusal" {
+                    items.append(.init(kind: .notice, text: "Reply interrupted. Send a new message to continue."))
+                }
             } catch {
                 items.append(.init(kind: .notice, text: "\(error)"))
             }

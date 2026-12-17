@@ -1,5 +1,10 @@
 import json,sys
 from http.server import BaseHTTPRequestHandler,HTTPServer
+
+def chunk(delta, finish=None):
+    return {"id":"x","object":"chat.completion.chunk","model":"stub",
+            "choices":[{"index":0,"delta":delta,"finish_reason":finish}]}
+
 class H(BaseHTTPRequestHandler):
     def log_message(self,*a): pass
     def do_GET(self):
@@ -10,7 +15,18 @@ class H(BaseHTTPRequestHandler):
         sys.stderr.write("REQ roles=%s stream=%s\n"%([m["role"] for m in msgs],req.get("stream")));sys.stderr.flush()
         utext=[m for m in msgs if m["role"]=="user"][-1]["content"]
         if isinstance(utext,list): utext=" ".join(p.get("text","") for p in utext)
-        if last["role"]=="tool":
+        if utext == "fail-stream":
+            self.send_response(200);self.send_header("content-type","text/event-stream");self.end_headers()
+            for event in (chunk({"role":"assistant","content":"Partial fixture reply"}),
+                          {"error":{"message":"Memory pressure. Retry.","type":"overloaded_error",
+                                    "code":"overloaded","retry_after_secs":2}}):
+                self.wfile.write(("data: "+json.dumps(event)+"\n\n").encode())
+            return
+        if utext == "recover-context":
+            prior = [m["content"] for m in msgs[:-1] if m["role"]=="user"]
+            recovered = any("bash" in str(text) for text in prior) and all("fail-stream" not in str(text) for text in prior)
+            delta={"role":"assistant","content":"Context recovered" if recovered else "Context missing"};fin="stop"
+        elif last["role"]=="tool":
             delta={"role":"assistant","content":"done: "+str(last["content"])[:40]};fin="stop"
         else:
             if utext.startswith("read:"): nm,ar="read",{"path":utext[5:].strip()}
@@ -22,7 +38,7 @@ class H(BaseHTTPRequestHandler):
         if req.get("stream"):
             self.send_response(200);self.send_header("content-type","text/event-stream");self.end_headers()
             for d,f in ((delta,None),({},fin)):
-                self.wfile.write(("data: "+json.dumps({"id":"x","object":"chat.completion.chunk","model":"stub","choices":[{"index":0,"delta":d,"finish_reason":f}]})+"\n\n").encode())
+                self.wfile.write(("data: "+json.dumps(chunk(d,f))+"\n\n").encode())
             self.wfile.write(b"data: [DONE]\n\n")
         else:
             b=json.dumps({"id":"x","object":"chat.completion","model":"stub","choices":[{"index":0,"message":delta,"finish_reason":fin}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}).encode()

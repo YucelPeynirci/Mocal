@@ -8,10 +8,11 @@ used = [False]  # the cap applies to the first full-file request only
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def do_GET(self):
-        p = os.path.join(root, self.path.lstrip("/"))
+        path, _, mode = self.path.partition("?")
+        p = os.path.join(root, path.lstrip("/"))
         if not os.path.isfile(p): self.send_error(404); return
         data = open(p, "rb").read(); start = 0
-        r = self.headers.get("Range")
+        r = None if mode == "ignore-range" else self.headers.get("Range")
         if r: start = int(r.split("=")[1].split("-")[0])
         body = data[start:]
         self.send_response(206 if r else 200)

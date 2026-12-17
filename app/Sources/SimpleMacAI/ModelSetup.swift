@@ -69,16 +69,15 @@ enum ModelSetupError: Error, CustomStringConvertible {
 /// download can never be mistaken for a complete model.
 final class ModelDownloader: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private let baseURL: (Manifest.Model, Manifest.File) -> URL
-    private var session: URLSession!
     private var handle: FileHandle?
     private var continuation: CheckedContinuation<Void, Error>?
     private var status = 0
+    private var writeError: Error?
     var onBytes: (@Sendable (Int64) -> Void)?
 
     init(baseURL: @escaping (Manifest.Model, Manifest.File) -> URL = ModelDownloader.huggingFace) {
         self.baseURL = baseURL
         super.init()
-        session = URLSession(configuration: .ephemeral, delegate: self, delegateQueue: nil)
     }
 
     static func huggingFace(_ m: Manifest.Model, _ f: Manifest.File) -> URL {
@@ -119,9 +118,11 @@ final class ModelDownloader: NSObject, URLSessionDataDelegate, @unchecked Sendab
         let needed = Self.remainingBytes(of: model, in: root)
         let free = Self.free(at: dir)
         if Readiness.diskShortfall(remaining: needed, free: free) > 0 { throw ModelSetupError.insufficientDisk(needed: needed, free: free) }
+        let session = URLSession(configuration: .ephemeral, delegate: self, delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
         for file in missing {
             try Task.checkCancellation()
-            try await fetch(file, of: model, into: dir, onVerify: onVerify)
+            try await fetch(file, of: model, into: dir, session: session, onVerify: onVerify)
         }
     }
 
@@ -132,7 +133,8 @@ final class ModelDownloader: NSObject, URLSessionDataDelegate, @unchecked Sendab
         return true  // completeness is established by the verified rename below
     }
 
-    private func fetch(_ file: Manifest.File, of model: Manifest.Model, into dir: URL, onVerify: (@Sendable () -> Void)?) async throws {
+    private func fetch(_ file: Manifest.File, of model: Manifest.Model, into dir: URL, session: URLSession,
+                       onVerify: (@Sendable () -> Void)?) async throws {
         let final = dir.appendingPathComponent(file.path)
         let part = final.appendingPathExtension("part")
         try FileManager.default.createDirectory(at: final.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -144,9 +146,10 @@ final class ModelDownloader: NSObject, URLSessionDataDelegate, @unchecked Sendab
             var request = URLRequest(url: baseURL(model, file))
             if have > 0 { request.setValue("bytes=\(have)-", forHTTPHeaderField: "Range") }
             handle = try FileHandle(forWritingTo: part)
-            try handle?.seekToEnd()
             defer { try? handle?.close(); handle = nil }
+            try handle?.seekToEnd()
             status = 0
+            writeError = nil
             let task = session.dataTask(with: request)
             try await withTaskCancellationHandler {
                 try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
@@ -182,18 +185,39 @@ final class ModelDownloader: NSObject, URLSessionDataDelegate, @unchecked Sendab
     func urlSession(_ s: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
                     completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
         status = (response as? HTTPURLResponse)?.statusCode ?? 0
-        if status == 200, let h = handle { try? h.truncate(atOffset: 0) }   // server ignored Range: restart
+        if status == 200, let h = handle {
+            do {
+                let previous = try h.offset()
+                if previous > 0 {
+                    // The server sent the full file instead of the requested suffix.
+                    try h.truncate(atOffset: 0)
+                    try h.seek(toOffset: 0)
+                    onBytes?(-Int64(previous))
+                }
+            } catch {
+                writeError = error
+                completionHandler(.cancel)
+                return
+            }
+        }
         completionHandler(status == 200 || status == 206 ? .allow : .cancel)
     }
 
     func urlSession(_ s: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        try? handle?.write(contentsOf: data)
-        onBytes?(Int64(data.count))
+        guard writeError == nil else { return }
+        do {
+            try handle?.write(contentsOf: data)
+            onBytes?(Int64(data.count))
+        } catch {
+            writeError = error
+            dataTask.cancel()
+        }
     }
 
     func urlSession(_ s: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         let c = continuation
         continuation = nil
+        if let writeError { c?.resume(throwing: writeError); return }
         if error != nil, status != 200 && status != 206 && status != 0 { c?.resume(throwing: ModelSetupError.badStatus(status)); return }
         if let error { c?.resume(throwing: error); return }
         c?.resume()

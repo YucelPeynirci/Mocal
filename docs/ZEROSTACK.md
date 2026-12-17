@@ -16,7 +16,7 @@ Pinned to upstream commit `d6bae22e97f6d95f36d2f5263bc04c8be0a187f0` (v1.8.7, GP
 - With the patch, guarded mode asks for an external read, an in-project symlink to an outside file, and an external write; in-project reads are allowed silently.
 - Two sessions with different working directories are listed separately by `session/list` with a `cwd` filter; both survive a process restart and `session/load` replays the transcript; a resumed session accepts a new prompt.
 
-- The Swift tab test completed a permitted write, changed the output externally, reopened the stored session and confirmed the changed file survived the transcript replay.
+- The Swift tab fixture completed an approved write, stopped a command awaiting permission, and drove a partial stream followed by an overload through the real ACP client. The tab marked the reply interrupted, accepted a new prompt in the same session, and preserved the externally edited tool output through recovery and transcript replay.
 
 - A native fixture verified a writable project and subprocess execution, denied external reads, prevented writes through a symlink, blocked a subprocess from reading the external file, blocked external deletion and refused a loopback TCP connection.
 

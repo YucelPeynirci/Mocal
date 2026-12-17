@@ -62,9 +62,22 @@ final class DownloaderTests: XCTestCase {
         XCTAssertFalse(ModelDownloader.isInstalled(model(good), in: root))
         XCTAssertEqual(ModelDownloader.remainingBytes(of: model(good), in: root), Int64(blob.count) - partial)
         XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("t-v/blob.bin").path))
-        try await ModelDownloader(baseURL: url).fetch(model(good), into: root)
+        try await d.fetch(model(good), into: root)
         XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("t-v/blob.bin")), blob)
         XCTAssertTrue(ModelDownloader.isInstalled(model(good), in: root))
+
+        let restart = root.appendingPathComponent("restart")
+        let restartPart = restart.appendingPathComponent("t-v/blob.bin.part")
+        try FileManager.default.createDirectory(at: restartPart.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try blob.prefix(Int(partial)).write(to: restartPart)
+        let restartedDownload = ModelDownloader { _, f in
+            URL(string: "http://127.0.0.1:18998/\(f.path)?ignore-range")!
+        }
+        let byteChanges = Counter()
+        restartedDownload.onBytes = { _ = byteChanges.add($0) }
+        try await restartedDownload.fetch(model(good), into: restart)
+        XCTAssertEqual(try Data(contentsOf: restart.appendingPathComponent("t-v/blob.bin")), blob)
+        XCTAssertEqual(partial + byteChanges.add(0), Int64(blob.count))
 
         // A cancelled download throws and installs nothing.
         let root3 = root.appendingPathComponent("cancel")

@@ -67,9 +67,28 @@ final class ProjectTabTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: folder.appendingPathComponent("inside.txt"), encoding: .utf8), "inside\n")
         XCTAssertEqual(try String(contentsOf: outside, encoding: .utf8), "fixture")
 
-        tab.close()
+        tab.send("bash: echo denied > denied.txt")
+        for _ in 0..<100 where tab.permission == nil { try await Task.sleep(for: .milliseconds(100)) }
+        _ = try XCTUnwrap(tab.permission, "permission must precede the command")
+        tab.stop()
+        for _ in 0..<100 where tab.busy { try await Task.sleep(for: .milliseconds(100)) }
+        XCTAssertFalse(tab.busy)
+        XCTAssertTrue(tab.items.contains { $0.text == "Stopped" })
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("denied.txt").path))
+
         let output = folder.appendingPathComponent("out.txt")
         try "edited after tool completion".write(to: output, atomically: true, encoding: .utf8)
+        tab.send("fail-stream")
+        for _ in 0..<100 where tab.busy { try await Task.sleep(for: .milliseconds(100)) }
+        XCTAssertFalse(tab.busy)
+        XCTAssertTrue(tab.items.contains { $0.text.contains("Reply interrupted") })
+
+        tab.send("recover-context")
+        for _ in 0..<100 where tab.busy { try await Task.sleep(for: .milliseconds(100)) }
+        XCTAssertFalse(tab.busy)
+        XCTAssertTrue(tab.items.contains { $0.text == "Context recovered" })
+        XCTAssertEqual(try String(contentsOf: output, encoding: .utf8), "edited after tool completion")
+        tab.close()
 
         let again = ProjectTab(folder: folder, settings: { settings })    // new process, same folder
         await again.start()
