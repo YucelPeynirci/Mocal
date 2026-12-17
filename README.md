@@ -4,6 +4,18 @@ A minimal native AI agent for Apple Silicon Macs, designed for anyone, including
 
 **Status:** Early development; the design below is not a released application.
 
+## Installation
+
+> **Not released yet.** No repository, release or download exists today, and the command below is a pre-release **example**, not a working address. At release time the real repository, tag and checksum are filled in automatically (see [Installation](docs/RELEASE.md)).
+
+Paste one line into Terminal (planned form):
+
+```sh
+curl -fsSL --proto '=https' --tlsv1.2 https://github.com/<owner>/mocal/releases/download/<tag>/install.sh | /bin/sh
+```
+
+It needs a normal user account on an Apple Silicon Mac and nothing else: no `git clone`, GitHub CLI, administrator password, `sudo`, Homebrew, Xcode or Command Line Tools, Rust or Python, and no URL, hash or environment variable to type. The installer comes from the pinned release tag and has that release's archive URL and SHA-256 built in. macOS's own `curl` downloads the app over HTTPS. The installer then checks the SHA-256, the code signature, the package's minimum macOS version and macOS distribution policy before it installs into `~/Applications` and opens Mocal. It does not bypass Gatekeeper. On first launch, Mocal asks before downloading the AI model.
+
 ## Core principle
 
 Maximize useful local inference throughput within the memory currently available to the application, without sustained system memory pressure or unnecessary swap and SSD writes.

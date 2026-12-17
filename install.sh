@@ -6,10 +6,16 @@ PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH
 umask 077
 
+# Empty in the repository. scripts/make-release-installer.sh writes the pinned
+# release archive URL and its SHA-256 here, so the published installer needs no arguments.
+DEFAULT_URL=""
+DEFAULT_SHA256=""
+
 die() { echo "Mocal: $*" >&2; exit 1; }
 [ "$(id -u)" -ne 0 ] || die "Run as a standard user, without sudo."
 [ "$(uname -s)" = Darwin ] && [ "$(uname -m)" = arm64 ] || die "Apple Silicon is required."
 # The package's own minimum macOS version is checked below, before anything is replaced.
+if [ "$#" -eq 0 ] && [ -n "$DEFAULT_URL" ] && [ -n "$DEFAULT_SHA256" ]; then set -- "$DEFAULT_URL" "$DEFAULT_SHA256"; fi
 [ "$#" -eq 2 ] || die "Usage: sh install.sh https://archive/Mocal.zip EXPECTED_SHA256"
 
 MODE=release
@@ -57,7 +63,7 @@ CHECKSUM="$STAGE/Mocal.zip.sha256"
 
 if [ "$MODE" = release ]; then
     echo "Downloading Mocal…"
-    curl -q --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+    curl -q --fail --silent --show-error --location --proto '=https' --tlsv1.2 --proto-redir '=https' \
         --output "$ZIP" "$URL"
 else
     cp "$BASE/Mocal.zip.sha256" "$CHECKSUM"
