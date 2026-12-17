@@ -1,0 +1,29 @@
+# SimpleMacAI
+
+A minimal, native AI agent for Apple Silicon Macs. Open a project folder, chat with Qwen4, and let it work on your files and run commands locally.
+
+**Status:** Early development. The features below describe the intended MVP, not a released application.
+
+## Goals
+
+- A single native macOS window with browser-style project tabs.
+- Local Qwen4 inference, with automatic model and quantization selection for the available hardware.
+- One shared inference engine, separate conversation state per project, and adaptive concurrency.
+- Maximum practical throughput without sustained memory pressure, excessive swap writes, or unnecessary SSD activity.
+- A small, maintainable codebase using Swift/SwiftUI for the interface and Rust for the agent and resource management.
+
+## Design
+
+Keep the interface limited to opening a folder, chatting, viewing tool activity, and stopping or resuming a task. The agent can read and edit project files and run terminal commands with appropriate permissions. Conversation state stays local, outside the source repository.
+
+Choose the inference backend based on measured Apple Silicon performance and supported Qwen4 variants. Reuse proven open-source components when they outperform a custom implementation. For compatible MoE models, adapt expert residency to actual memory pressure and swap activity; avoid fixed RAM occupancy targets and unnecessary disk writes.
+
+No cloud account, external LLM, background agent hierarchy, or telemetry service is required. Prefer event-driven resource management and one shared model over per-tab model instances.
+
+## Development
+
+The application is not yet available to build or install. See [TODO.md](TODO.md) for the implementation plan.
+
+## Privacy and licensing
+
+Do not commit personal paths, credentials, machine-specific configuration, conversations, model weights, or generated artifacts. The project is intended for open-source distribution; a license must be selected before public release.

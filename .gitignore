@@ -1,0 +1,56 @@
+# macOS / Xcode
+.DS_Store
+.AppleDouble
+.LSOverride
+DerivedData/
+xcuserdata/
+*.xcuserstate
+*.xcworkspace/xcuserdata/
+.swiftpm/xcode/package.xcworkspace/xcuserdata/
+
+# Rust / Swift build output
+target/
+.build/
+build/
+dist/
+*.dSYM/
+*.app
+
+# Local configuration and credentials
+.env
+.env.*
+!.env.example
+*.local
+*.local.*
+*.pem
+*.key
+*.p12
+*.mobileprovision
+secrets/
+credentials/
+KAMIL.md
+AGENTS.local.md
+
+# Runtime data and model artifacts
+models/
+weights/
+cache/
+.cache/
+logs/
+sessions/
+runtime/
+*.log
+*.sqlite
+*.sqlite3
+*.db
+*.db-wal
+*.db-shm
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite3-wal
+*.sqlite3-shm
+*.gguf
+*.safetensors
+*.mlx
+*.onnx
+*.bin
