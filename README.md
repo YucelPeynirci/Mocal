@@ -1,44 +1,38 @@
 # SimpleMacAI
 
-A minimal, native AI agent for Apple Silicon Macs. Open a project folder, chat with Qwen4, and let it work on your files and run commands locally.
+A minimal native AI agent for Apple Silicon Macs. Open a project folder, chat with Qwen4 and let it work on local files and run commands.
 
-**Status:** Early development. The features below describe the intended MVP, not a released application.
+**Status:** Early development; the design below is not a released application.
 
-## Goals
+## Core principle
 
-- A single native macOS window with browser-style project tabs.
-- Local Qwen4 inference, with automatic model and quantization selection for the available hardware.
-- One shared inference engine, separate conversation state per project, and adaptive concurrency.
-- Maximum practical throughput without sustained memory pressure, excessive swap writes, or unnecessary SSD activity.
-- A small, maintainable codebase using Swift/SwiftUI for the interface and Rust for the agent and resource management, reusing ZeroStack.
+Maximize useful local inference throughput within the memory currently available to the application, without sustained system memory pressure or unnecessary swap and SSD writes.
 
-## Design
+A Mac with little physical memory and a larger Mac with most of its memory occupied by other applications present the same resource-management problem when their usable headroom is equivalent. Optimize for changing headroom, not installed RAM tiers. Use macOS memory pressure and reclaimable memory rather than raw free memory or a fixed RAM utilization percentage. Total physical memory is a compatibility bound, not a runtime allocation target.
 
-Keep the interface limited to opening a folder, chatting, viewing tool activity, and stopping or resuming a task. The agent can read and edit project files and run terminal commands with appropriate permissions. Conversation state stays local, outside the source repository.
-
-Choose the inference backend based on measured Apple Silicon performance and supported Qwen4 variants. Reuse proven open-source components when they outperform a custom implementation. For compatible MoE models, adapt expert residency to actual memory pressure and swap activity; avoid fixed RAM occupancy targets and unnecessary disk writes.
-
-No cloud account, external LLM, background agent hierarchy, or telemetry service is required. Prefer event-driven resource management and one shared model over per-tab model instances.
+Keep useful model data resident when resources permit; progressively release reclaimable model resources while pressure persists and restore them on demand when headroom returns. Do not compete aggressively with other applications or promise acceptable inference when the minimum working set cannot fit.
 
 ## Components
 
 | Component | Choice |
 | --- | --- |
-| UI | Swift / SwiftUI |
-| Agent | [ZeroStack](https://github.com/gi-dellav/zerostack) (GPL-3.0-only) |
+| Interface | Swift / SwiftUI |
+| Agent | [ZeroStack](https://github.com/gi-dellav/zerostack), GPL-3.0-only |
 | UI-to-agent transport | ACP over stdio |
-| Model | [Qwen4](https://github.com/QwenLM/Qwen4); verify each checkpoint license and hardware fit |
-| Inference | Benchmark [Oxil](https://github.com/zach0028/oxil) (Rust/Metal, Apache-2.0) first; compare compatible alternatives such as llama.cpp |
-| Resource control | Minimal Rust code using macOS memory-pressure and swap signals |
+| Model | Qwen4; verify checkpoint compatibility and license |
+| Inference | [Oxil](https://github.com/zach0028/oxil) is the first benchmark candidate; select one backend based on results |
+| Resource control | Existing inference-backend mechanisms, with minimal Rust changes only where needed |
 
-Use an upstream ZeroStack build, with default features disabled and ACP enabled as the initial build candidate. Reuse its session, tool and permission mechanisms. Do not add a second agent framework or duplicate its persistence layer. Connect it only to a local inference endpoint; no external provider is required. Verify ACP session isolation, cancellation and tool permissions before committing to the integration.
+One native window, browser-style project tabs, folder selection, chat, tool activity, cancellation and session resume. Reuse ZeroStack's agent loop, tools, permissions, context handling and persistence. Give each project an independent context while sharing one inference engine and model instance.
 
-Keep inference backend selection provisional until real benchmarks pass. If a compatible Qwen4 checkpoint cannot run on a given Mac without sustained pressure, report that limitation rather than forcing it.
+Use a local-only inference endpoint and start only necessary processes. No separate gateway, resource-control daemon, supervisor, custom session database, mandatory cloud service or telemetry service. Prefer upstream dependencies without forks.
 
 ## Development
 
-The application is not yet available to build or install. See [TODO.md](TODO.md) for the implementation plan.
+See [TODO.md](TODO.md). The application is not yet available to build or install.
 
 ## Privacy and licensing
 
-Do not commit personal paths, credentials, machine-specific configuration, conversations, model weights, or generated artifacts. SimpleMacAI is licensed under [GPL-3.0-only](LICENSE). Third-party code and model weights retain their own licenses. Preserve required notices and provide corresponding source for covered components when distributing binaries.
+SimpleMacAI is licensed under [GPL-3.0-only](LICENSE). Third-party code and model weights retain their own licenses. Preserve required notices and provide corresponding source for covered components when distributing binaries.
+
+Never commit personal paths, credentials, machine-specific configuration, conversations, model weights or generated artifacts.
