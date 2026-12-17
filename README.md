@@ -2,17 +2,17 @@
 
 A minimal native AI agent for Apple Silicon Macs, designed for anyone, including students with no local AI experience. Open a folder, chat and let the agent work on local files and run commands.
 
-**Status:** Early development. The first test pre-release, [v0.0.1](https://github.com/YucelPeynirci/Mocal/releases/tag/v0.0.1), is for friends and testers.
+**Status:** Early development. The [published pre-releases](https://github.com/YucelPeynirci/Mocal/releases) are for friends and testers.
 
 ## Installation
 
 Requires an Apple Silicon Mac on **macOS 27 or newer** and a normal user account. Paste one line into Terminal:
 
 ```sh
-curl -fsSL --proto '=https' --tlsv1.2 https://github.com/YucelPeynirci/Mocal/releases/download/v0.0.1/install.sh | /bin/sh
+curl -fsSL --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/YucelPeynirci/Mocal/main/install-latest.sh | /bin/sh
 ```
 
-No `git clone`, GitHub CLI, administrator password, `sudo`, Homebrew, Xcode or Command Line Tools, Rust or Python, and no URL or hash to type. The installer comes from the pinned release and has that release's archive URL and SHA-256 built in. macOS's own `curl` downloads over HTTPS; the installer checks the hash, the code signature and the package's minimum macOS version, then installs `~/Applications/Mocal.app` and a `~/.local/bin/mocal` launcher. It does not start the app: run `open ~/Applications/Mocal.app` (or `~/.local/bin/mocal`) when you are ready. On first launch Mocal asks before downloading the 28.7 GiB AI model.
+No `git clone`, GitHub CLI, administrator password, `sudo`, Homebrew, Xcode or Command Line Tools, Rust or Python, and no URL or hash to type. This permanent command selects the newest complete published release, including pre-releases. It fetches that release's installer, which has the version-specific archive URL and SHA-256 built in. Reuse the same command to update; close Mocal before updating. macOS's own `curl` downloads over HTTPS; the installer checks the hash, the code signature and the package's minimum macOS version, then installs `~/Applications/Mocal.app` and a `~/.local/bin/mocal` launcher. It does not start the app: run `open ~/Applications/Mocal.app` (or `~/.local/bin/mocal`) when you are ready. On first launch Mocal asks before downloading the 28.7 GiB AI model.
 
 **Not notarized.** Mocal is open source and signed ad hoc, not with a paid Apple Developer ID, so Apple has not reviewed it. A file fetched with `curl` carries no quarantine mark, so macOS opens it without the browser-download prompt; Mocal never adds or removes that mark and does not touch Gatekeeper, XProtect or any other system check. If you download `Mocal.zip` with a browser instead, macOS will warn you and the installer refuses it. If macOS ever shows a warning, read it and decide yourself; approval is in System Settings > Privacy & Security. Read `install.sh` first if you prefer: it is short. Source for every shipped binary: [docs/SOURCE.md](docs/SOURCE.md). Details: [docs/RELEASE.md](docs/RELEASE.md).
 
@@ -59,7 +59,7 @@ Use the prebuilt arm64 app with bundled runtime dependencies and automatic model
 
 ## Development
 
-See [TODO.md](TODO.md) for status. Developer notes: [upstream verification](docs/UPSTREAM.md), [ZeroStack](docs/ZEROSTACK.md), [Oxil](docs/OXIL.md), [packaging](docs/RELEASE.md). `scripts/` builds the pinned, patched upstreams and the app bundle; `install.sh` is the end-user installer once a release exists. No distribution archive is available.
+See [TODO.md](TODO.md) for status. Developer notes: [upstream verification](docs/UPSTREAM.md), [ZeroStack](docs/ZEROSTACK.md), [Oxil](docs/OXIL.md), [packaging](docs/RELEASE.md). `scripts/` builds the pinned, patched upstreams and the app bundle; `install.sh` is the end-user installer once a release exists. Published distribution archives are available on [GitHub Releases](https://github.com/YucelPeynirci/Mocal/releases).
 
 ## Privacy and licensing
 

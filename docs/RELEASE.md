@@ -8,7 +8,13 @@ Given `install.sh`, a trusted HTTPS archive URL and its expected SHA-256 digest 
 /bin/sh install.sh "$MOCAL_ZIP_HTTPS_URL" "$MOCAL_ZIP_SHA256"
 ```
 
-**End-user one-liner (planned).** Release steps, none of which is done yet: build and notarize `Mocal.zip`; upload it to a GitHub release tag; run `scripts/make-release-installer.sh Mocal.zip <https URL of that release's Mocal.zip> install.sh` to pin the URL and SHA-256 into a copy of the installer; upload that `install.sh` to the same release. Users then run `curl -fsSL --proto '=https' --tlsv1.2 <release install.sh URL> | /bin/sh`, with no arguments. The tag pins the installer, and the installer pins the archive bytes. Replace the placeholders in the README with the real address and tag only at that point. The installer does not pre-check the macOS version; it reports the package minimum before replacing anything.
+**Permanent end-user one-liner (install or update).** Close Mocal before updating.
+
+```sh
+curl -fsSL --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/YucelPeynirci/Mocal/main/install-latest.sh | /bin/sh
+```
+
+The bootstrap queries public GitHub releases (including pre-releases), skips drafts and incomplete releases, and selects the newest publication with uploaded `Mocal.zip` and `install.sh` assets. It fetches that version-specific installer over HTTPS. Every release must contain the ZIP and its generated installer: run `scripts/make-release-installer.sh Mocal.zip <https URL of that release's Mocal.zip> install.sh` to pin its archive URL and SHA-256, then publish both assets. Do not change the permanent command when publishing. No GitHub CLI or account is needed. The archive hash, bundle verification, rollback, and minimum macOS checks remain in the version-specific installer. The bootstrap relies on the public GitHub API and the trusted repository; it fails without installing if the API or download fails.
 
 The digest pins the expected bytes. The installer checks the archive, free space, bundle signature and macOS distribution policy before moving the installed app. It uses staging, a lock and two renames on the same volume. On ordinary failure or catchable interruption during replacement, it restores the previous app. After an abrupt termination during replacement, the prior app may be at `~/Applications/.Mocal.previous`. If the lock remains, check its PID with `readlink` and verify the installer has exited before removing the stale lock. Restore the backup if the app is missing. If both exist, verify the current app before removing the backup. Model and chat directories are independent of replacement.
 
