@@ -125,3 +125,12 @@ v0.0.9 shipped two engines and two MLX copies (zip 88 MB to 140 MB) to keep the 
 ## v0.0.12: download progress stays visible
 
 The setup screen showed "Checking the download…" without progress during the model transfer. After the first file's checksum check the state stayed `verifying` and later byte updates were ignored. `verifying` now carries the progress, the bar and Pause stay on screen, and new bytes always return to `downloading` (`Store.Setup.afterBytes`, unit-tested). Build and Swift tests pass (32, 7 skipped without env); a full real 28.7 GiB click-through was not repeated.
+
+## v0.0.13 pre-release build
+
+Use `APP_VERSION=0.0.13 APP_BUILD=13` for packaging. Build the locked Rust components with
+`RUSTFLAGS` remapping the release source, Cargo registry, and Rust toolchain directories
+with `--remap-path-prefix`. Build MLX with `MOCAL_RELOCATABLE_METAL_PATH=ON` so it keeps
+the bundle lookup without recording the build directory. Audit the packaged binaries
+for machine-specific paths before publishing. Publish the version-specific installer,
+ZIP, checksum and corresponding-source archives together.

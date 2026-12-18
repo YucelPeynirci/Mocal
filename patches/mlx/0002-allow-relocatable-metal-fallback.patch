@@ -1,0 +1,16 @@
+--- a/mlx/backend/metal/CMakeLists.txt
++++ b/mlx/backend/metal/CMakeLists.txt
+@@ -163,5 +163,11 @@
+
+ add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/kernels)
+
+-target_compile_definitions(mlx
+-                           PRIVATE METAL_PATH="${MLX_METAL_PATH}/mlx.metallib")
++option(MOCAL_RELOCATABLE_METAL_PATH "Omit the local Metal build directory from the library" OFF)
++if(MOCAL_RELOCATABLE_METAL_PATH)
++  # The loader looks beside libmlx before trying this fallback.
++  target_compile_definitions(mlx PRIVATE METAL_PATH="mlx.metallib")
++else()
++  target_compile_definitions(mlx
++                             PRIVATE METAL_PATH="${MLX_METAL_PATH}/mlx.metallib")
++endif()
