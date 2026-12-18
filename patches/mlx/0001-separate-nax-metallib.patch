@@ -1,0 +1,201 @@
+Build the Neural Accelerator (NAX) kernels into a separate mlx_nax.metallib (macOS 26.2 / Metal 4) so one
+libmlx built for macOS 14 can load them at run time, only when the OS and GPU support NAX.
+
+diff -ru a/mlx/backend/metal/kernels/CMakeLists.txt b/mlx/backend/metal/kernels/CMakeLists.txt
+--- a/mlx/backend/metal/kernels/CMakeLists.txt	2026-11-25 02:18:53
++++ b/mlx/backend/metal/kernels/CMakeLists.txt	2026-12-18 10:08:20
+@@ -25,7 +25,9 @@
+   if(CMAKE_BUILD_TYPE STREQUAL "Debug" AND MLX_METAL_VERSION GREATER_EQUAL 320)
+     set(METAL_FLAGS ${METAL_FLAGS} -fmetal-enable-logging)
+   endif()
+-  if(NOT CMAKE_OSX_DEPLOYMENT_TARGET STREQUAL "")
++  if(KERNEL_MIN_OS)
++    set(METAL_FLAGS ${METAL_FLAGS} "-mmacosx-version-min=${KERNEL_MIN_OS}")
++  elseif(NOT CMAKE_OSX_DEPLOYMENT_TARGET STREQUAL "")
+     set(METAL_FLAGS ${METAL_FLAGS}
+                     "-mmacosx-version-min=${CMAKE_OSX_DEPLOYMENT_TARGET}")
+   endif()
+@@ -47,6 +49,19 @@
+       PARENT_SCOPE)
+ endfunction(build_kernel)
+ 
++# Neural Accelerator kernels need Metal 4 / macOS 26.2, so they go in their own
++# mlx_nax.metallib that the (older-target) host library loads only when the OS
++# and GPU support them.
++function(build_nax_kernel KERNEL)
++  set(KERNEL_MIN_OS 26.2)
++  set(SRCFILE ${CMAKE_CURRENT_SOURCE_DIR}/${KERNEL}.metal)
++  cmake_path(GET KERNEL STEM TARGET)
++  build_kernel_base(${TARGET} ${SRCFILE} "${ARGN}")
++  set(NAX_KERNEL_AIR
++      ${TARGET}.air ${NAX_KERNEL_AIR}
++      PARENT_SCOPE)
++endfunction(build_nax_kernel)
++
+ build_kernel(arg_reduce)
+ build_kernel(conv steel/conv/params.h)
+ build_kernel(dot)
+@@ -164,26 +179,24 @@
+   build_kernel(gemv_masked steel/utils.h)
+   build_kernel(steel/attn/kernels/steel_attention ${STEEL_ATTN_HEADERS})
+ 
+-  if(MLX_METAL_VERSION GREATER_EQUAL 400
+-     AND MACOS_SDK_VERSION VERSION_GREATER_EQUAL 26.2
+-     AND CMAKE_OSX_DEPLOYMENT_TARGET VERSION_GREATER_EQUAL 26.2)
++  if(MACOS_SDK_VERSION VERSION_GREATER_EQUAL 26.2)
+ 
+-    build_kernel(steel/gemm/kernels/steel_gemm_fused_nax ${STEEL_NAX_HEADERS})
+-    build_kernel(steel/gemm/kernels/steel_gemm_gather_nax ${STEEL_NAX_HEADERS})
+-    build_kernel(steel/gemm/kernels/steel_gemm_splitk_nax ${STEEL_NAX_HEADERS})
+-    build_kernel(steel/gemm/kernels/steel_gemm_segmented_nax
++    build_nax_kernel(steel/gemm/kernels/steel_gemm_fused_nax ${STEEL_NAX_HEADERS})
++    build_nax_kernel(steel/gemm/kernels/steel_gemm_gather_nax ${STEEL_NAX_HEADERS})
++    build_nax_kernel(steel/gemm/kernels/steel_gemm_splitk_nax ${STEEL_NAX_HEADERS})
++    build_nax_kernel(steel/gemm/kernels/steel_gemm_segmented_nax
+                  ${STEEL_NAX_HEADERS})
+-    build_kernel(steel/gemm/kernels/steel_gemm_thin_nax ${STEEL_NAX_HEADERS})
++    build_nax_kernel(steel/gemm/kernels/steel_gemm_thin_nax ${STEEL_NAX_HEADERS})
+ 
+-    build_kernel(quantized_nax quantized_nax.h ${STEEL_NAX_HEADERS})
+-    build_kernel(gated_delta_update_nax gated_delta_update_nax.h
++    build_nax_kernel(quantized_nax quantized_nax.h ${STEEL_NAX_HEADERS})
++    build_nax_kernel(gated_delta_update_nax gated_delta_update_nax.h
+                  gated_delta_nax_ops.h ${STEEL_NAX_HEADERS})
+-    build_kernel(gated_delta_update_nax_vjp gated_delta_update_nax_vjp.h
++    build_nax_kernel(gated_delta_update_nax_vjp gated_delta_update_nax_vjp.h
+                  gated_delta_nax_ops.h ${STEEL_NAX_HEADERS})
+-    build_kernel(fp_quantized_nax fp4.h fp8.h fp_quantized_nax.h
++    build_nax_kernel(fp_quantized_nax fp4.h fp8.h fp_quantized_nax.h
+                  ${STEEL_NAX_HEADERS})
+ 
+-    build_kernel(steel/attn/kernels/steel_attention_nax
++    build_nax_kernel(steel/attn/kernels/steel_attention_nax
+                  ${STEEL_NAX_ATTN_HEADERS})
+ 
+   else()
+@@ -211,6 +224,23 @@
+   VERBATIM)
+ 
+ add_custom_target(mlx-metallib DEPENDS ${MLX_METAL_PATH}/mlx.metallib)
++
++if(NAX_KERNEL_AIR)
++  add_custom_command(
++    OUTPUT ${MLX_METAL_PATH}/mlx_nax.metallib
++    COMMAND xcrun -sdk macosx metal -mmacosx-version-min=26.2 ${NAX_KERNEL_AIR}
++            -o ${MLX_METAL_PATH}/mlx_nax.metallib
++    DEPENDS ${NAX_KERNEL_AIR}
++    COMMENT "Building mlx_nax.metallib"
++    VERBATIM)
++  add_custom_target(mlx-nax-metallib
++                    DEPENDS ${MLX_METAL_PATH}/mlx_nax.metallib)
++  add_dependencies(mlx mlx-nax-metallib)
++  install(
++    FILES ${MLX_METAL_PATH}/mlx_nax.metallib
++    DESTINATION ${CMAKE_INSTALL_LIBDIR}
++    COMPONENT metallib)
++endif()
+ 
+ add_dependencies(mlx mlx-metallib)
+ 
+diff -ru a/mlx/backend/metal/nojit_kernels.cpp b/mlx/backend/metal/nojit_kernels.cpp
+--- a/mlx/backend/metal/nojit_kernels.cpp	2026-11-25 02:18:53
++++ b/mlx/backend/metal/nojit_kernels.cpp	2026-12-18 10:08:28
+@@ -407,7 +407,7 @@
+     int,
+     int,
+     int) {
+-  return d.get_kernel(kernel_name, hash_name, func_consts);
++  return d.get_kernel(kernel_name, d.get_library("mlx_nax"), hash_name, func_consts);
+ }
+ 
+ MTL::ComputePipelineState* get_steel_gemm_gather_nax_kernel(
+@@ -424,7 +424,7 @@
+     int,
+     int,
+     bool) {
+-  return d.get_kernel(kernel_name, hash_name, func_consts);
++  return d.get_kernel(kernel_name, d.get_library("mlx_nax"), hash_name, func_consts);
+ }
+ 
+ MTL::ComputePipelineState* get_steel_gemm_splitk_nax_kernel(
+@@ -440,7 +440,7 @@
+     int,
+     int,
+     int) {
+-  return d.get_kernel(kernel_name, hash_name, func_consts);
++  return d.get_kernel(kernel_name, d.get_library("mlx_nax"), hash_name, func_consts);
+ }
+ 
+ MTL::ComputePipelineState* get_steel_gemm_segmented_nax_kernel(
+@@ -456,7 +456,7 @@
+     int,
+     int,
+     int) {
+-  return d.get_kernel(kernel_name, hash_name, func_consts);
++  return d.get_kernel(kernel_name, d.get_library("mlx_nax"), hash_name, func_consts);
+ }
+ 
+ MTL::ComputePipelineState* get_steel_gemm_thin_nax_kernel(
+@@ -465,7 +465,7 @@
+     const std::string& hash_name,
+     const metal::MTLFCList& func_consts,
+     const std::string&) {
+-  return d.get_kernel(kernel_name, hash_name, func_consts);
++  return d.get_kernel(kernel_name, d.get_library("mlx_nax"), hash_name, func_consts);
+ }
+ 
+ MTL::ComputePipelineState* get_qmm_nax_kernel(
+@@ -473,7 +473,7 @@
+     const std::string& kernel_name,
+     const std::string&,
+     const std::string&) {
+-  return d.get_kernel(kernel_name);
++  return d.get_kernel(kernel_name, d.get_library("mlx_nax"));
+ }
+ 
+ MTL::ComputePipelineState* get_gather_qmm_nax_kernel(
+@@ -492,7 +492,7 @@
+     int,
+     int,
+     int) {
+-  return d.get_kernel(kernel_name, hash_name, func_consts);
++  return d.get_kernel(kernel_name, d.get_library("mlx_nax"), hash_name, func_consts);
+ }
+ 
+ MTL::ComputePipelineState* get_steel_attention_kernel(
+@@ -525,7 +525,7 @@
+     int,
+     const array&,
+     bool) {
+-  return d.get_kernel(kernel_name, hash_name, func_consts);
++  return d.get_kernel(kernel_name, d.get_library("mlx_nax"), hash_name, func_consts);
+ }
+ 
+ MTL::ComputePipelineState* get_steel_attention_split_kernel(
+@@ -551,7 +551,7 @@
+     int,
+     int,
+     int) {
+-  return d.get_kernel(kernel_name, hash_name, func_consts);
++  return d.get_kernel(kernel_name, d.get_library("mlx_nax"), hash_name, func_consts);
+ }
+ 
+ MTL::ComputePipelineState* get_gated_delta_kernel(
+@@ -581,7 +581,7 @@
+     int,
+     int,
+     int) {
+-  return d.get_kernel(kernel_name, hash_name, func_consts);
++  return d.get_kernel(kernel_name, d.get_library("mlx_nax"), hash_name, func_consts);
+ }
+ 
+ MTL::ComputePipelineState* get_gated_delta_vjp_nax_kernel(
+@@ -597,7 +597,7 @@
+     int,
+     int,
+     bool) {
+-  return d.get_kernel(kernel_name, hash_name, func_consts);
++  return d.get_kernel(kernel_name, d.get_library("mlx_nax"), hash_name, func_consts);
+ }
+ 
+ } // namespace mlx::core

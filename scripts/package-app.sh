@@ -1,14 +1,13 @@
 #!/bin/sh
 # Assemble Mocal.app from already-built components (developer/release machine only).
 # Usage: scripts/package-app.sh <out-dir> <zerostack-bin> <oxil-server-bin> <mlx-lib-dir> <RUST_NOTICES.txt>
-# <mlx-lib-dir> comes from scripts/build-mlx.sh (macOS 14.0 deployment target, no NAX, no JACCL).
-# Optional 6th argument: lib dir of a second build-mlx.sh run at target 27.0 (Neural Accelerator
-# kernels). It ships as Helpers/oxil-server-nax + Resources/mlx-nax, used by the app on macOS 27+ only.
+# <mlx-lib-dir> comes from scripts/build-mlx.sh (macOS 14.0 deployment target, no JACCL; mlx_nax.metallib
+# holds the Neural Accelerator kernels, loaded only on macOS 26.2+ with a supporting GPU).
 # (make the notices with scripts/collect-notices.py)
 # SIGN_IDENTITY: codesigning identity (default "-" = ad-hoc). Release builds need a
 # Developer ID identity plus notarization (see docs/RELEASE.md); this script does not notarize.
 set -eu
-OUT=${1:?out dir}; ZS=${2:?zerostack}; OX=${3:?oxil-server}; MLX=${4:?mlx lib dir}; NOTICES=${5:?RUST_NOTICES.txt}; MLXN=${6:-}
+OUT=${1:?out dir}; ZS=${2:?zerostack}; OX=${3:?oxil-server}; MLX=${4:?mlx lib dir}; NOTICES=${5:?RUST_NOTICES.txt}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 ID=${SIGN_IDENTITY:--}
 # Hardened runtime (library validation) needs one Team ID across all binaries, i.e. a real identity.
@@ -20,25 +19,13 @@ cp "$ROOT/app/.build/release/Mocal" "$APP/Contents/MacOS/"
 cp "$ROOT/app/Resources/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 cp "$ZS" "$APP/Contents/Helpers/zerostack"
 cp "$OX" "$APP/Contents/Helpers/oxil-server"
-cp "$MLX/libmlx.dylib" "$MLX/mlx.metallib" "$APP/Contents/Resources/mlx/"
-if [ -n "$MLXN" ]; then
-  mkdir -p "$APP/Contents/Resources/mlx-nax"
-  cp "$MLXN/libmlx.dylib" "$MLXN/mlx.metallib" "$APP/Contents/Resources/mlx-nax/"
-  [ ! -f "$MLXN/libjaccl.dylib" ] || cp "$MLXN/libjaccl.dylib" "$APP/Contents/Resources/mlx-nax/"
-  cp "$OX" "$APP/Contents/Helpers/oxil-server-nax"
-fi
-chmod u+w "$APP"/Contents/Resources/mlx*/* "$APP"/Contents/Helpers/*
+cp "$MLX/libmlx.dylib" "$MLX/mlx.metallib" "$MLX/mlx_nax.metallib" "$APP/Contents/Resources/mlx/"
+chmod u+w "$APP"/Contents/Resources/mlx/* "$APP"/Contents/Helpers/*
 # Make the bundle self-contained: no Homebrew path may remain.
 OLD=$(otool -L "$APP/Contents/Helpers/oxil-server" | awk '/libmlx.dylib/{print $1}')
 install_name_tool -change "$OLD" "@loader_path/../Resources/mlx/libmlx.dylib" "$APP/Contents/Helpers/oxil-server"
 install_name_tool -id "@rpath/libmlx.dylib" "$APP/Contents/Resources/mlx/libmlx.dylib"
-if [ -n "$MLXN" ]; then
-  install_name_tool -change "$OLD" "@loader_path/../Resources/mlx-nax/libmlx.dylib" "$APP/Contents/Helpers/oxil-server-nax"
-  install_name_tool -id "@rpath/libmlx.dylib" "$APP/Contents/Resources/mlx-nax/libmlx.dylib"
-  [ ! -f "$APP/Contents/Resources/mlx-nax/libjaccl.dylib" ] ||
-    install_name_tool -id "@rpath/libjaccl.dylib" "$APP/Contents/Resources/mlx-nax/libjaccl.dylib"
-fi
-for f in "$APP"/Contents/MacOS/* "$APP"/Contents/Helpers/* "$APP"/Contents/Resources/mlx*/*.dylib; do
+for f in "$APP"/Contents/MacOS/* "$APP"/Contents/Helpers/* "$APP"/Contents/Resources/mlx/*.dylib; do
   otool -l "$f" | awk '/cmd LC_RPATH/ {r=1;next} r && / path / {sub(/^.*path /,""); sub(/ \(offset.*$/,""); print; r=0}' |
     while IFS= read -r rpath; do
       case "$rpath" in
@@ -47,11 +34,10 @@ for f in "$APP"/Contents/MacOS/* "$APP"/Contents/Helpers/* "$APP"/Contents/Resou
       esac
     done
 done
-for MLX_IMAGE in "$APP"/Contents/Resources/mlx*/libmlx.dylib; do
-  if ! otool -l "$MLX_IMAGE" | awk '/path @loader_path \(offset/ {found=1} END {exit !found}'; then
-    install_name_tool -add_rpath "@loader_path" "$MLX_IMAGE"
-  fi
-done
+MLX_IMAGE="$APP/Contents/Resources/mlx/libmlx.dylib"
+if ! otool -l "$MLX_IMAGE" | awk '/path @loader_path \(offset/ {found=1} END {exit !found}'; then
+  install_name_tool -add_rpath "@loader_path" "$MLX_IMAGE"
+fi
 # An ad-hoc local build reports the actual minimum of its dependencies. A
 # distribution build must satisfy the project's macOS 14 deployment target.
 if [ "$ID" = "-" ]; then
@@ -82,7 +68,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 PLIST
-for f in "$APP"/Contents/Resources/mlx*/*.dylib "$APP"/Contents/Helpers/*; do codesign --force $OPTS --sign "$ID" "$f"; done
+for f in "$APP"/Contents/Resources/mlx/*.dylib "$APP"/Contents/Helpers/*; do codesign --force $OPTS --sign "$ID" "$f"; done
 codesign --force $OPTS --sign "$ID" "$APP"
 codesign --verify --deep --strict "$APP"
 (cd "$OUT" && ditto -c -k --keepParent Mocal.app Mocal.zip && shasum -a 256 Mocal.zip > Mocal.zip.sha256)

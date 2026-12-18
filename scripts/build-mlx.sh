@@ -1,13 +1,15 @@
 #!/bin/sh
-# Builds the pinned MLX release from source for a chosen macOS deployment target.
-# Run it twice for the two shipped variants: 14.0 (base) and 27.0 (Neural Accelerator kernels).
+# Builds the pinned MLX release from source for a chosen macOS deployment target (default 14.0), applying
+# patches/mlx so the Neural Accelerator (NAX) kernels land in a separate mlx_nax.metallib (macOS 26.2+, loaded
+# only when the OS and GPU support them) while libmlx and mlx.metallib stay at the old target.
 # usage: build-mlx.sh <work-dir> <install-prefix> [deployment-target, default 14.0]
 # Needs Xcode (clang, Metal toolchain) and cmake on the BUILD machine only.
 # Every source archive is pinned by SHA-256 (the same MLX/metal-cpp/gguflib pins as Homebrew's
-# mlx 0.32.5 formula). With a target below 26.2 upstream CMake compiles without the Neural Accelerator
-# (NAX) kernels and without JACCL (RDMA over Thunderbolt), neither of which one-device inference uses.
+# mlx 0.32.5 formula). With a target below 26.2 upstream CMake compiles without JACCL (RDMA over
+# Thunderbolt), which one-device inference does not use.
 set -eu
 WORK=${1:?work dir}; PREFIX=${2:?install prefix}; TARGET=${3:-14.0}
+HERE=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$WORK"; cd "$WORK"
 fetch() { # name url sha256 file
   [ -f "$4" ] || curl -fsSL --proto '=https' --tlsv1.2 -o "$4" "$2"
@@ -24,6 +26,7 @@ tar xzf gguf.tgz -C src/gguf --strip-components=1
 tar xzf fmt.tgz -C src/fmt --strip-components=1
 tar xf json.tar.xz -C src/json --strip-components=1
 unzip -q -o metal-cpp.zip -d src
+for p in "$HERE"/../patches/mlx/*.patch; do patch -s -p1 -d src/mlx < "$p"; done
 rm -rf "build-$TARGET"
 cmake -S src/mlx -B "build-$TARGET" -G "Unix Makefiles" \
   -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$PREFIX" \

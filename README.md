@@ -6,7 +6,7 @@ A minimal native AI agent for Apple Silicon Macs, designed for anyone, including
 
 ## Installation
 
-Requires an Apple Silicon Mac on **macOS 14 (Sonoma) or newer** and a normal user account. (Built for that target and tested on macOS 27 only; see `docs/RELEASE.md` for what is and is not verified.) Paste one line into Terminal:
+Requires an Apple Silicon Mac on **macOS 14 (Sonoma) or newer** and a normal user account. (Built for that target; runtime tested on macOS 27 only; see `docs/RELEASE.md` for what is and is not verified.) Paste one line into Terminal:
 
 ```sh
 curl -fsSL --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/YucelPeynirci/Mocal/main/install-latest.sh | /bin/sh
