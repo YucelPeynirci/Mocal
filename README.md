@@ -16,100 +16,101 @@
   <img alt="Status early development" src="https://img.shields.io/badge/status-early%20development-orange">
 </p>
 
-Open a folder, chat, and the agent reads and edits your files and runs commands for you. No cloud, no account, no API key, no settings. Made for people who have never run a local AI model.
+**Open a folder and talk to it.** The agent reads your code, edits files and runs commands, all on your Mac. No cloud, no account, no API key, no settings. Built for people who have never run a local AI model.
 
-## Install in one line
+<p align="center">
+  <a href="#install">Install</a> ·
+  <a href="#what-it-feels-like">Experience</a> ·
+  <a href="#why-it-is-light-on-memory">Memory</a> ·
+  <a href="#built-for-long-work-on-real-projects">Long work</a> ·
+  <a href="#privacy-and-safety">Privacy</a> ·
+  <a href="#faq">FAQ</a> ·
+  <a href="#development">Development</a>
+</p>
 
-Paste this into Terminal. No admin password, no Homebrew, no developer tools.
+## Install
+
+Paste one line into Terminal. No admin password, no Homebrew, no developer tools.
 
 ```sh
 curl -fsSL --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/YucelPeynirci/Mocal/main/install-latest.sh | /bin/sh
 ```
 
-Then run `open ~/Applications/Mocal.app`. Run the same line again to update. Details, requirements and the "not notarized" note are in [Installation](#installation).
+Then start it with `open ~/Applications/Mocal.app` (or `~/.local/bin/mocal`). Run the same line again to update; close Mocal first.
 
-## What using it feels like
+**Requires** an Apple Silicon Mac on macOS 14 (Sonoma) or newer and a normal user account, plus about 29 GiB of free disk space for the model.
+
+**What the installer does:** it downloads over HTTPS with macOS's own `curl`, checks the archive's SHA-256, the code signature and the minimum macOS version, then installs `~/Applications/Mocal.app` and the `~/.local/bin/mocal` launcher. It never starts the app, uses no `sudo`, and changes nothing system-wide. The command picks the newest complete release, pre-releases included. It is short; read [`install.sh`](install.sh) first if you like.
+
+**Not notarized.** Mocal is open source and signed ad hoc, not with a paid Apple Developer ID. A file fetched with `curl` carries no quarantine mark, so macOS opens it without the browser-download prompt. Mocal never adds or removes that mark and never touches Gatekeeper or XProtect. A `Mocal.zip` downloaded in a browser is refused by the installer. If macOS shows a warning, read it and decide yourself in System Settings > Privacy & Security.
+
+## What it feels like
 
 | | |
 | --- | --- |
-| 📁 **Pick a folder** | Choose a folder and start chatting. No projects to create or register. Each folder is a browser-style tab with its own conversation history. |
-| ⬇️ **One consent, then ready** | On first launch Mocal asks once before downloading the 28.7 GiB model, shows progress, and resumes if interrupted. After that it sets itself up. |
-| 💬 **A real agent, not just chat** | It reads files, edits them and runs commands in your folder. Each run of actions folds into one line such as "Completed 6 actions"; open it to see every step. |
+| 📁 **Pick a folder** | Choose a folder and chat. No projects to create or register. Each folder is a browser-style tab with its own conversation, restored the next time you open it. |
+| ⬇️ **One consent, then ready** | The first launch asks once before downloading the 28.7 GiB model. It shows a progress bar for the whole transfer, resumes after interruptions, verifies every file and then starts itself. |
+| 💬 **A real agent, not just chat** | It reads files, edits them and runs commands in your folder, and asks before changes. A run of actions folds into one line such as "Completed 6 actions"; open it to see every step. Replies render as Markdown with copyable code blocks. |
 | 🧠 **One reasoning dial** | Off, Low, High or Extra high, per tab. Nothing else to configure. |
-| 📊 **Honest context meter** | The bottom bar shows how much of the context window is used, and Mocal compacts it for you before it runs out. |
-| 🔒 **Stays on your Mac** | Local-only engine, no telemetry. The agent is confined to your project folder by the macOS sandbox. |
+| 📊 **Honest context meter** | The bottom bar shows how much of the context window is used. Mocal summarizes older messages for you before it runs out. |
+| 🔒 **Stays on your Mac** | Local-only engine, no telemetry. Commands run inside the macOS sandbox, confined to your project folder. |
 | ⏻ **Quits completely** | Close the window and the engine and agents stop. Nothing runs in the background. |
 
 ## Why it is light on memory
 
-- ⚡ **Fixed, tuned model.** Qwen4-35B-A3B (a mixture-of-experts model: only about 3B parameters work per token) at 3-bit quantization with multi-token prediction. Nothing to choose or misconfigure.
-- 🧩 **Experts load on demand.** Only the currently useful experts stay in RAM and the rest are read from SSD, so the working set can be far smaller than the model file.
-- 🌡️ **It follows live memory pressure, not installed RAM.** When you open other apps Mocal gives memory back step by step, and takes it again when there is room. It does not fight your other apps and avoids swap and needless SSD writes.
+- ⚡ **One fixed, tuned model.** Qwen4-35B-A3B is a mixture-of-experts model: only about 3B parameters work per token. It ships at 3-bit quantization with multi-token prediction. Nothing to choose or misconfigure.
+- 🧩 **Experts load on demand.** Only the currently useful experts stay in RAM; the rest are read from the SSD. The working set can be far smaller than the model file.
+- 🌡️ **It follows live memory pressure, not installed RAM.** When you open other apps, Mocal gives memory back step by step and takes it again when there is room. It avoids swap and needless SSD writes.
 - 🔗 **One shared engine.** All tabs use a single model process.
+- 🍎 **One package for every supported macOS.** A single engine and a single MLX library built for macOS 14. The Neural Accelerator kernels sit in a separate library that loads only on macOS 26.2 or newer with a supporting GPU. The download is about 90 MB, plus the model.
 
-Measured on one Apple M6 Mac with 32 GiB (short tests, not a benchmark suite): about **37 tokens/s** with the model fully resident (16.5 GiB) and about **29 tokens/s** when limited to a 7 GiB footprint. Results on other Macs, including 8 GB machines, are not verified yet; [docs/RELEASE.md](docs/RELEASE.md) lists exactly what is and is not tested.
+Measured on one Apple M6 Mac with 32 GiB (short tests, not a benchmark suite): about **44 tokens/s** decoding with the model fully resident (roughly 19–20 GiB footprint with a long context), and about **29 tokens/s** when limited to a 7 GiB footprint. Other Macs, including 8 GB machines, are not verified yet. [docs/RELEASE.md](docs/RELEASE.md) lists exactly what is and is not tested.
 
-**Status:** Early development. The [published pre-releases](https://github.com/YucelPeynirci/Mocal/releases) are for friends and testers.
+## Built for long work on real projects
 
-## Installation
+Mocal is meant for long sessions on large codebases: explore, remember what it found, make a small targeted change, run the tests, review the diff.
 
-Requires an Apple Silicon Mac on **macOS 14 (Sonoma) or newer** and a normal user account. (Built for that target; runtime tested on macOS 27 only; see `docs/RELEASE.md` for what is and is not verified.) Paste one line into Terminal:
+- 🔁 **It does not get stuck repeating itself.** If the agent repeats the same tool call, Mocal stops that attempt and continues with a short list of what was already examined, instead of discarding the whole turn. Upstream's repeated-read blocking is on.
+- 🗂️ **It leaves your project clean.** Shell temp files go to a private temp folder, not into your repository.
+- 📈 **Measured, with limits.** On a real 225K-line Python repository, a long investigation followed by a real bug fix and recall questions finished in 3 of 3 runs (8–16 minutes), where the previous version failed 2 of 2. The generated fix missed three edge cases that the upstream tests check, so treat its changes as a draft to review. Method and caveats: [docs/RELEASE.md](docs/RELEASE.md).
 
-```sh
-curl -fsSL --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/YucelPeynirci/Mocal/main/install-latest.sh | /bin/sh
-```
+## Privacy and safety
 
-No `git clone`, GitHub CLI, administrator password, `sudo`, Homebrew, Xcode or Command Line Tools, Rust or Python, and no URL or hash to type. This permanent command selects the newest complete published release, including pre-releases. It fetches that release's installer, which has the version-specific archive URL and SHA-256 built in. Reuse the same command to update; close Mocal before updating. macOS's own `curl` downloads over HTTPS; the installer checks the hash, the code signature and the package's minimum macOS version, then installs `~/Applications/Mocal.app` and a `~/.local/bin/mocal` launcher. It does not start the app: run `open ~/Applications/Mocal.app` (or `~/.local/bin/mocal`) when you are ready. On first launch Mocal asks before downloading the 28.7 GiB AI model.
+- Inference is local. There is no account, API key, cloud service or telemetry.
+- Analysis is read-only. The agent asks before it writes files or runs commands, and terminal commands run in a macOS sandbox with the network denied.
+- Conversations and recent folders live in `~/Library/Application Support/Mocal`, never in your project folder or in this repository.
+- No helper files are written into your project.
 
-**Not notarized.** Mocal is open source and signed ad hoc, not with a paid Apple Developer ID, so Apple has not reviewed it. A file fetched with `curl` carries no quarantine mark, so macOS opens it without the browser-download prompt; Mocal never adds or removes that mark and does not touch Gatekeeper, XProtect or any other system check. If you download `Mocal.zip` with a browser instead, macOS will warn you and the installer refuses it. If macOS ever shows a warning, read it and decide yourself; approval is in System Settings > Privacy & Security. Read `install.sh` first if you prefer: it is short. Source for every shipped binary: [docs/SOURCE.md](docs/SOURCE.md). Details: [docs/RELEASE.md](docs/RELEASE.md).
+## FAQ
 
-## Core principle
+**Do I need to choose a model or tweak settings?** No. There is exactly one model and no engine settings.
 
-Maximize useful local inference throughput within the memory currently available to the application, without sustained system memory pressure or unnecessary swap and SSD writes.
+**How much RAM do I need?** The goal is to run on whatever headroom is available right now, adapting when other apps compete. This is a development target: it has been measured on a 32 GiB Mac, not yet on an 8 GB one.
 
-A Mac with little physical memory and a larger Mac with most of its memory occupied by other applications present the same resource-management problem when their usable headroom is equivalent. Optimize for changing headroom, not installed RAM tiers. Use macOS memory pressure and reclaimable memory rather than raw free memory or a fixed RAM utilization percentage. Total physical memory is a compatibility bound, not a runtime allocation target.
+**Can I use it offline?** Yes, after the one-time model download.
 
-Keep useful model data resident when resources permit; progressively release reclaimable model resources while pressure persists and restore them on demand when headroom returns. Do not compete aggressively with other applications or promise acceptable inference when the minimum working set cannot fit.
+**Which macOS versions work?** The package targets macOS 14 or newer. It has been run on macOS 27 only so far.
 
-## Components
+**Is it production ready?** No. It is early development; the [pre-releases](https://github.com/YucelPeynirci/Mocal/releases) are for testers.
+
+## How it is built
 
 | Component | Choice |
 | --- | --- |
 | Interface | Swift / SwiftUI |
-| Agent | [ZeroStack](https://github.com/gi-dellav/zerostack), GPL-3.0-only |
+| Agent | [ZeroStack](https://github.com/gi-dellav/zerostack), GPL-3.0-only, with small patches |
 | UI-to-agent transport | ACP over stdio |
-| Model | [Qwen4-35B-A3B-oQ3e-mtp](https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ3e-mtp), the single fixed default checkpoint |
-| Inference | [Oxil](https://github.com/zach0028/oxil) is the first benchmark candidate; select one backend based on results |
-| Resource control | Existing inference-backend mechanisms, with minimal Rust changes only where needed |
+| Model | [Qwen4-35B-A3B-oQ3e-mtp](https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ3e-mtp), the single fixed checkpoint |
+| Inference | [Oxil](https://github.com/zach0028/oxil) on MLX, one shared engine, with small patches for live memory pressure and expert offload |
 
-## User experience
-
-On first launch, if the fixed Qwen4 35B Q3 model is missing, show a plain-language download confirmation with the required disk space and download size. On consent, immediately start the resumable verified download regardless of installed RAM or current memory pressure, provided disk space and network are available. Show progress, cancel and retry. Do not make the user choose a model, quantization, provider, port, runtime or technical setting. Do not download before consent. If already downloaded and verified, do not ask or download again.
-
-After download, automatically initialize the bundled inference engine and make the app ready for chat without further setup. Adapt residency and offload to current usable memory, including on low-headroom Macs. Do not silently switch to another model or reject the download because of RAM. If the minimum working set cannot safely run, keep the downloaded model, clearly explain the temporary or hardware limitation and allow retry. Universal safe inference on all Apple Silicon hardware is a development target, not a verified claim.
-
-Closing the window (or quitting with ⌘Q) asks for confirmation and then quits Mocal completely, stopping the model engine and agents; nothing keeps running in the background. Shutdown and log-out are never held up by the question. One native window with browser-style folder tabs. The user simply picks a folder and starts chatting. No project creation, registration, naming, registry or project management screen. A lightweight recent paths list and local conversation history associated with each canonical folder path are sufficient. Opening a recent path may restore or start a conversation; closing a tab must not delete its files or chats. Keep this state outside user project folders and the source repository. Reuse ZeroStack's tools, permissions, context and session storage; all tabs share one model and inference engine.
-
-Each run of consecutive tool calls and thinking in an assistant turn is one collapsed line ("Completed 6 actions", with failures shown in red; the running action while it works). Opening it shows every action's name, status and selectable output; very long output is bounded with "Show all". The chat follows new content only while it is scrolled to the end.
-
-Assistant replies are rendered as Markdown (headings, emphasis, lists, tables, links, code blocks with a copy button). Raw HTML is shown as text and images are never loaded.
-
-The message box has a reasoning choice: Off, Low, High or Extra high, the levels the shipped Qwen4 engine distinguishes. It is sent to the model as `reasoning_effort` with every request of that tab and is not a prompt label. There is no finer or "auto" setting; "Off" is the default. The choice is per tab and per session (not stored), and applies to the next message; changing it restarts only that tab's agent process and reloads its saved conversation. It is unavailable while a reply is running.
-
-Use a local-only inference endpoint and start only necessary processes. No separate gateway, resource-control daemon, supervisor, custom session database, mandatory cloud service or telemetry service. Prefer upstream dependencies without forks.
-
-## Installation requirement
-
-A supported Apple Silicon Mac must be able to install and launch Mocal with one documented terminal command, using only standard macOS utilities and a normal user account. No administrator privileges, sudo, Homebrew, Xcode, Command Line Tools, Git, Rust, Python or other separately installed runtime or build tools may be required by end users.
-
-Use the prebuilt arm64 app with bundled runtime dependencies and automatic model setup. Install into user-owned locations and verify the expected archive SHA-256 and macOS distribution policy before replacing an existing app. See the install command, local test instructions and current release gates in [Installation](docs/RELEASE.md).
+Mocal reuses upstream tools, permissions, context and session storage. It adds no gateway, resource daemon, supervisor, custom session database or cloud service.
 
 ## Development
 
-See [TODO.md](TODO.md) for status. Developer notes: [upstream verification](docs/UPSTREAM.md), [ZeroStack](docs/ZEROSTACK.md), [Oxil](docs/OXIL.md), [packaging](docs/RELEASE.md). `scripts/` builds the pinned, patched upstreams and the app bundle; `install.sh` is the end-user installer once a release exists. Published distribution archives are available on [GitHub Releases](https://github.com/YucelPeynirci/Mocal/releases).
+Status and open gates: [TODO.md](TODO.md). Notes: [upstream verification](docs/UPSTREAM.md), [ZeroStack](docs/ZEROSTACK.md), [Oxil](docs/OXIL.md), [releases and evidence](docs/RELEASE.md), [source for every shipped binary](docs/SOURCE.md), [third-party notices](docs/THIRD_PARTY.md). `scripts/` builds the pinned, patched upstreams and the app bundle. Published archives are on [GitHub Releases](https://github.com/YucelPeynirci/Mocal/releases).
 
-## Privacy and licensing
+Design principle: maximize useful local inference throughput within the memory currently available, without sustained system memory pressure or unnecessary swap and SSD writes. Optimize for changing headroom, not installed RAM tiers; free memory and a fixed percentage are not the signal, macOS memory pressure and reclaimable memory are.
 
-Mocal is licensed under [GPL-3.0-only](LICENSE). Third-party code and model weights retain their own licenses. Preserve required notices and provide corresponding source for covered components when distributing binaries.
+## Licensing
 
-Never commit personal paths, credentials, machine-specific configuration, conversations, model weights or generated artifacts.
+Mocal is licensed under [GPL-3.0-only](LICENSE). Third-party code and model weights keep their own licenses. Never commit personal paths, credentials, conversations, model weights or generated artifacts.
