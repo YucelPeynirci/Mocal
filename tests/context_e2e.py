@@ -1,7 +1,7 @@
 """ZeroStack ACP context-usage check against tests/support/stub_openai.py (port 18999).
 usage: context_e2e.py <zerostack-binary>
 Checks: no usage without a configured window; measured usage after a turn;
-`compacting` then `estimated` around a real compaction; English-default prompt."""
+`compacting` then `estimated` around a real compaction; neutral engine prompt."""
 import json, os, subprocess, sys, tempfile, time, threading, queue
 
 exe = sys.argv[1]
@@ -63,7 +63,7 @@ def check(name, cond, detail=""):
 try:
     p, say = run(None)
     evs = say("lang?")
-    check("English default prompt", "english_default=True" in text(evs), text(evs))
+    check("neutral engine prompt", "english_default=False" in text(evs), text(evs))
     check("no usage event without a known window", usage(evs) == [], usage(evs))
     p.kill()
 

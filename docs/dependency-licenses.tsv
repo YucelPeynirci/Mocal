@@ -365,6 +365,7 @@ munge	0.4.7	MIT	zerostack:runtime
 munge_macro	0.4.7	MIT	zerostack:build
 ndarray	0.16.1	MIT OR Apache-2.0	zerostack:runtime
 new_debug_unreachable	1.0.6	MIT	zerostack:runtime
+nix	0.32.0	MIT	zerostack:runtime
 no_std_io2	0.9.4	Apache-2.0 OR MIT	zerostack:runtime
 nom	7.1.3	MIT	zerostack:runtime
 nom	8.0.0	MIT	zerostack:runtime
@@ -379,6 +380,7 @@ num-rational	0.4.2	MIT OR Apache-2.0	zerostack:runtime
 num-traits	0.2.19	MIT OR Apache-2.0	oxil:runtime,zerostack:runtime
 num_cpus	1.17.0	MIT OR Apache-2.0	zerostack:runtime
 number_prefix	0.4.0	MIT	zerostack:runtime
+oauth2	5.0.0	MIT OR Apache-2.0	zerostack:runtime
 object_store	0.13.2	MIT/Apache-2.0	zerostack:runtime
 once_cell	1.21.4	MIT OR Apache-2.0	oxil:runtime,zerostack:build,zerostack:runtime
 onig	6.5.3	MIT	zerostack:runtime
@@ -421,6 +423,7 @@ ppv-lite86	0.2.21	MIT OR Apache-2.0	zerostack:runtime
 prettyplease	0.3.0	MIT OR Apache-2.0	zerostack:build
 proc-macro-crate	3.5.0	MIT OR Apache-2.0	zerostack:build
 proc-macro2	1.0.107	MIT OR Apache-2.0	oxil:build,zerostack:build
+process-wrap	11.0.0	Apache-2.0 OR MIT	zerostack:runtime
 profiling	1.0.18	MIT OR Apache-2.0	zerostack:runtime
 profiling-procmacros	1.0.18	MIT OR Apache-2.0	zerostack:build
 prost	0.14.6	Apache-2.0	zerostack:build,zerostack:runtime
@@ -441,9 +444,12 @@ quote	1.0.47	MIT OR Apache-2.0	oxil:build,zerostack:build
 radium	0.7.0	MIT	zerostack:runtime
 rancor	0.1.3	MIT	zerostack:runtime
 rand	0.10.4	MIT OR Apache-2.0	zerostack:runtime
+rand	0.8.8	MIT OR Apache-2.0	zerostack:runtime
 rand	0.9.5	MIT OR Apache-2.0	zerostack:runtime
+rand_chacha	0.3.1	MIT OR Apache-2.0	zerostack:runtime
 rand_chacha	0.9.0	MIT OR Apache-2.0	zerostack:runtime
 rand_core	0.10.1	MIT OR Apache-2.0	zerostack:build,zerostack:runtime
+rand_core	0.6.4	MIT OR Apache-2.0	zerostack:runtime
 rand_core	0.9.5	MIT OR Apache-2.0	zerostack:runtime
 rand_distr	0.5.1	MIT OR Apache-2.0	zerostack:runtime
 rand_pcg	0.10.3	MIT OR Apache-2.0	zerostack:runtime
@@ -485,6 +491,7 @@ rig-vectorize	0.47.2	MIT	zerostack:runtime
 ring	0.17.14	Apache-2.0 AND ISC	zerostack:runtime
 rkyv	0.8.18	MIT	zerostack:runtime
 rkyv_derive	0.8.18	MIT	zerostack:build
+rmcp	3.12.1	Apache-2.0	zerostack:runtime
 roaring	0.11.5	MIT OR Apache-2.0	zerostack:runtime
 rust-stemmers	1.2.0	MIT/BSD-3-Clause	zerostack:runtime
 rustc-hash	2.1.4	Apache-2.0 OR MIT	zerostack:runtime
@@ -547,6 +554,7 @@ socks	0.3.4	MIT/Apache-2.0	zerostack:runtime
 spm_precompiled	0.1.4	Apache-2.0	zerostack:runtime
 sqlparser	0.61.0	Apache-2.0	zerostack:runtime
 sqlparser_derive	0.5.0	Apache-2.0	zerostack:build
+sse-stream	0.2.6	MIT OR Apache-2.0	zerostack:runtime
 stable_deref_trait	1.2.1	MIT OR Apache-2.0	zerostack:runtime
 static_assertions	1.1.0	MIT OR Apache-2.0	zerostack:runtime
 std_prelude	0.2.12	MIT	zerostack:runtime
@@ -568,7 +576,9 @@ tagptr	0.2.0	MIT/Apache-2.0	zerostack:runtime
 tap	1.0.1	MIT	zerostack:runtime
 tempfile	3.27.0	MIT OR Apache-2.0	zerostack:build,zerostack:runtime
 termcolor	1.4.1	Unlicense OR MIT	oxil:build
+thiserror	1.0.69	MIT OR Apache-2.0	zerostack:runtime
 thiserror	2.0.21	MIT OR Apache-2.0	oxil:runtime,zerostack:runtime
+thiserror-impl	1.0.69	MIT OR Apache-2.0	zerostack:build
 thiserror-impl	2.0.21	MIT OR Apache-2.0	oxil:build,zerostack:build
 thread-tree	0.3.3	MIT OR Apache-2.0	zerostack:runtime
 thread_local	1.1.10	MIT OR Apache-2.0	oxil:runtime,zerostack:runtime
@@ -607,6 +617,7 @@ twox-hash	2.1.5	MIT	zerostack:runtime
 typenum	1.20.1	MIT OR Apache-2.0	zerostack:runtime
 unicase	2.10.0	MIT OR Apache-2.0	zerostack:build,zerostack:runtime
 unicode-blocks	0.1.11	MIT	zerostack:runtime
+unicode-general-category	1.1.0	Apache-2.0	zerostack:runtime
 unicode-ident	1.0.27	(MIT OR Apache-2.0) AND Unicode-3.0	oxil:build,zerostack:build,zerostack:runtime
 unicode-normalization	0.1.26	(MIT OR Apache-2.0) AND Unicode-3.0	zerostack:runtime
 unicode-normalization-alignments	0.1.12	MIT/Apache-2.0	zerostack:runtime

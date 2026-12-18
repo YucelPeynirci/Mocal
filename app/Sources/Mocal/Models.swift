@@ -395,12 +395,23 @@ struct AgentSettings {
         let configDir = dataDir.appendingPathComponent("config-\(reasoning.rawValue)", isDirectory: true)
         try FileManager.default.createDirectory(at: configDir, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
+        let policy = """
+        You are a coding assistant working in the selected folder.
+        Respond in English by default. If the user writes in another language, respond in that language.
+        Keep answers under four lines unless the user asks for detail. Skip preambles and code summaries unless asked.
+        Read before editing, verify changes, and follow existing code patterns. Avoid unrelated edits, new dependencies, and unsolicited code comments.
+        Use the fewest tool calls necessary. Batch independent calls, read sufficiently large sections, and reuse results. The agent blocks repeated reads of the same section until the file changes.
+        Ask before changing system settings or adding dependencies. If a shell command is blocked, use project tools or installed tools. When something must run outside the sandbox, explain what the user can run.
+        """
+        try policy.write(to: configDir.appendingPathComponent("mocal.md"), atomically: true, encoding: .utf8)
         let window = contextWindow.map { "compact_enabled = true\ncontext_window = \($0)\n" } ?? ""
         let config = """
         provider = "local"
         model = "\(model)"
         reasoning = "\(reasoning.rawValue)"
         enable-exa-mcp = false
+        enable-context7-mcp = false
+        enable-grepapp-mcp = false
         deny_repeated_reads = true
         \(window)
         [custom_providers.local]
@@ -411,6 +422,8 @@ struct AgentSettings {
         try config.write(to: configDir.appendingPathComponent("config.toml"), atomically: true, encoding: .utf8)
         return try ACPClient(executable: executable, folder: folder,
                              environment: ["ZS_DATA_DIR": dataDir.path, "ZS_CONFIG_DIR": configDir.path],
-                             arguments: ["--guarded", "--sandbox-required", "--sandbox-backend", "macos"])
+                             arguments: ["--guarded", "--sandbox-required", "--sandbox-backend", "macos",
+                                         "--no-project-config", "--prompts-dir", configDir.path,
+                                         "--load-prompt", "mocal"])
     }
 }

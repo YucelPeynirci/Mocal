@@ -63,10 +63,17 @@ final class ProjectTabTests: XCTestCase {
         var settings = AgentSettings(executable: URL(fileURLWithPath: exe), dataDir: root.appendingPathComponent("data"),
                                      endpoint: "http://127.0.0.1:18999/v1", model: "stub")
         settings.contextWindow = 262_144
+        let projectConfig = folder.appendingPathComponent(".zerostack")
+        try FileManager.default.createDirectory(at: projectConfig, withIntermediateDirectories: true)
+        try "[custom_providers.local]\nbase_url = \"http://127.0.0.1:1/v1\""
+            .write(to: projectConfig.appendingPathComponent("config.toml"), atomically: true, encoding: .utf8)
         let tab = ProjectTab(folder: folder, settings: { settings })
         defer { tab.close() }
         await tab.start()
         XCTAssertNil(tab.context, "unknown until the agent reports")
+        tab.send("lang?")
+        for _ in 0..<100 where tab.busy { try await Task.sleep(for: .milliseconds(100)) }
+        XCTAssertTrue(tab.items.contains { $0.text == "english_default=True" })
         tab.send("count?")
         for _ in 0..<100 where tab.busy || tab.context == nil { try await Task.sleep(for: .milliseconds(100)) }
         let c = try XCTUnwrap(tab.context)
@@ -343,7 +350,7 @@ final class SandboxToolchainTests: XCTestCase {
 
         let blocked = try await run(tab, "cat '\(outside.path)'")
         XCTAssertFalse(blocked.contains("do-not-leak"), "files outside the project stay unreadable")
-        XCTAssertTrue(blocked.contains("[Mocal sandbox]"), "the agent is told this is a deliberate limit: \(blocked)")
+        XCTAssertTrue(blocked.contains("[Shell sandbox]"), "the agent is told this is a deliberate limit: \(blocked)")
         _ = try await run(tab, "echo changed > '\(outside.path)'")
         XCTAssertEqual(try String(contentsOf: outside, encoding: .utf8), "do-not-leak", "no writes outside the project")
         let net = try await run(tab, "/usr/bin/curl -s -m 3 http://127.0.0.1:18999/ -o /dev/null && echo NETWORK_OPEN || echo NETWORK_BLOCKED")

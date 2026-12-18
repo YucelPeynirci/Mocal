@@ -42,7 +42,7 @@ final class ACPClient: @unchecked Sendable {
         process.executableURL = executable
         process.arguments = ["--acp"] + arguments
         process.currentDirectoryURL = folder
-        var env = ProcessInfo.processInfo.environment
+        var env = ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("ZS_") }
         env.merge(environment) { _, new in new }
         process.environment = env
         process.standardInput = stdin
