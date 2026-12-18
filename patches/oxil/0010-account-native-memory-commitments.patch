@@ -1,0 +1,487 @@
+Use native swap writes and account for native-client memory reservations.
+
+--- a/crates/oxil-engine/src/memory.rs
++++ b/crates/oxil-engine/src/memory.rs
+@@ -1,4 +1,6 @@
+ //! Darwin `phys_footprint` tracking and memory-pressure admission control.
++
++use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
+
+ use oxil_backend::ByteBudget;
+
+@@ -62,17 +64,17 @@
+     pub kernel_level: u8,
+     /// Swap currently in use.
+     pub swap_used: u64,
+-    /// Swap use at the previous sample, to detect growth.
+-    pub swap_prev: u64,
++    /// Bytes written to swap in the recent observation window.
++    pub recent_swapout_bytes: u64,
+ }
+
+ impl LiveSample {
+-    pub(crate) fn swap_growing(&self) -> bool {
+-        self.swap_used > SWAP_SOFT_BYTES && self.swap_used > self.swap_prev
+-    }
+-}
+-
+-/// Swap beyond this is only tolerated while it is not growing.
++    pub(crate) fn swap_writing(&self) -> bool {
++        self.swap_used > SWAP_SOFT_BYTES && self.recent_swapout_bytes > 0
++    }
++}
++
++/// Swap beyond this is tolerated while there are no new writes.
+ pub const SWAP_SOFT_BYTES: u64 = 1024 * 1024 * 1024;
+
+ /// Memory kept free for the rest of the system: 5 % of physical, 1-4 GiB.
+@@ -87,7 +89,7 @@
+ /// The effective ceiling is `min(static, observed + available - reserve)`:
+ /// releasing memory raises `available` by about the same amount, so one
+ /// reclaim pass stops as soon as headroom is back instead of draining every
+-/// tier. Critical kernel pressure and growing swap override it.
++/// tier. Critical kernel pressure and recent swap writes override it.
+ #[must_use]
+ pub fn live_level(
+     config: &MemoryGuardConfig,
+@@ -116,7 +118,7 @@
+     };
+     if sample.kernel_level >= 4 {
+         level = MemoryPressureLevel::Hard;
+-    } else if (sample.kernel_level >= 2 || sample.swap_growing())
++    } else if (sample.kernel_level >= 2 || sample.swap_writing())
+         && level == MemoryPressureLevel::Ok
+     {
+         level = MemoryPressureLevel::Soft;
+@@ -125,16 +127,42 @@
+ }
+
+ /// Evaluates macOS Jetsam footprint against soft and hard memory watermarks.
+-#[derive(Debug, Clone, Copy)]
++#[derive(Debug, Clone)]
+ pub struct MemoryGuard {
+     config: MemoryGuardConfig,
++    external_reserve: Option<Arc<AtomicU64>>,
+ }
+
+ impl MemoryGuard {
+     /// Builds a new guard from the supplied watermarks.
+     #[must_use]
+     pub const fn new(config: MemoryGuardConfig) -> Self {
+-        Self { config }
++        Self { config, external_reserve: None }
++    }
++
++    /// Enables an external reservation shared by the server and worker.
++    #[must_use]
++    pub fn with_external_reserve(mut self, bytes: u64) -> Self {
++        self.config.live_headroom = true;
++        self.external_reserve = Some(Arc::new(AtomicU64::new(bytes)));
++        self
++    }
++
++    /// Returns the outstanding allocation commitment, if externally managed.
++    #[must_use]
++    pub fn external_reserve(&self) -> Option<u64> {
++        self.external_reserve.as_ref().map(|value| value.load(Ordering::Relaxed))
++    }
++
++    /// Updates the outstanding allocation commitment if external management is enabled.
++    pub fn set_external_reserve(&self, bytes: u64) -> bool {
++        let Some(value) = &self.external_reserve else { return false };
++        value.store(bytes, Ordering::Relaxed);
++        true
++    }
++
++    pub(crate) fn system_reserve(&self, physical_bytes: u64) -> u64 {
++        live_reserve(physical_bytes).saturating_add(self.external_reserve().unwrap_or(0))
+     }
+
+     /// Whether live system headroom drives the level.
+@@ -167,7 +195,10 @@
+         if self.config.live_headroom
+             && let Some(sample) = read_live_sample()
+         {
+-            return live_level(&self.config, observed, &sample, live_reserve(physical_memory_bytes()));
++            return live_level(&self.config, observed, &sample, self.system_reserve(physical_memory_bytes()));
++        }
++        if self.external_reserve().is_some_and(|bytes| bytes > 0) {
++            return MemoryPressureLevel::Hard;
+         }
+         let ceiling = self.config.ceiling.as_bytes();
+         if ceiling == 0 {
+@@ -187,12 +218,13 @@
+     pub(crate) fn permits_growth(
+         &self,
+         observed: u64,
+-        reserve: u64,
++        physical_bytes: u64,
+         sample: LiveSample,
+         additional: u64,
+     ) -> bool {
++        let reserve = self.system_reserve(physical_bytes);
+         sample.kernel_level == 1
+-            && !sample.swap_growing()
++            && !sample.swap_writing()
+             && additional <= sample.available.saturating_sub(reserve)
+             && live_level(
+                 &self.config,
+@@ -222,10 +254,34 @@
+     }
+ }
+
+-/// Last reading, recent baseline and time of the last increase.
++// Keep a write visible across admission, generation and idle relief readings.
++#[cfg(any(target_os = "macos", test))]
++#[derive(Default)]
++struct SwapWrites {
++    last_pages: Option<u64>,
++    last_write: Option<(std::time::Instant, u64)>,
++}
++
++#[cfg(any(target_os = "macos", test))]
++impl SwapWrites {
++    fn observe(&mut self, pages: u64, now: std::time::Instant) -> u64 {
++        let previous = self.last_pages.get_or_insert(pages);
++        // Kernel reads from different threads can reach this lock out of order.
++        if pages > *previous {
++            self.last_write = Some((now, pages - *previous));
++            *previous = pages;
++        }
++        self.last_write
++            .filter(|(when, _)| now.duration_since(*when) < std::time::Duration::from_secs(2))
++            .map_or(0, |(_, written)| written)
++    }
++}
++
+ #[cfg(target_os = "macos")]
+-static SWAP_HISTORY: std::sync::Mutex<Option<(u64, u64, std::time::Instant)>> =
+-    std::sync::Mutex::new(None);
++static SWAP_HISTORY: std::sync::Mutex<SwapWrites> = std::sync::Mutex::new(SwapWrites {
++    last_pages: None,
++    last_write: None,
++});
+
+ /// Reads system memory state from the kernel (a few cheap syscalls).
+ #[cfg(target_os = "macos")]
+@@ -277,24 +333,15 @@
+         }
+         let swap_used = swap.assume_init().xsu_used;
+
+-        // Keep an increase visible across repeated reads by admission and reclamation.
+-        let now = std::time::Instant::now();
+-        let mut hist = SWAP_HISTORY.lock().ok()?;
+-        let (swap_prev, last_growth) = match *hist {
+-            Some((last, baseline, _)) if swap_used > last => (baseline.min(last), now),
+-            Some((_, baseline, growth))
+-                if now.duration_since(growth) < std::time::Duration::from_secs(2) =>
+-            {
+-                (baseline.min(swap_used), growth)
+-            }
+-            _ => (swap_used, now),
+-        };
+-        *hist = Some((swap_used, swap_prev, last_growth));
++        let recent_swapout_pages = SWAP_HISTORY
++            .lock()
++            .ok()?
++            .observe(stats.swapouts, std::time::Instant::now());
+         Some(LiveSample {
+             available: pages * page,
+             kernel_level: u8::try_from(level).unwrap_or(1),
+             swap_used,
+-            swap_prev,
++            recent_swapout_bytes: recent_swapout_pages.saturating_mul(page),
+         })
+     }
+ }
+@@ -479,8 +526,8 @@
+
+     const GIB: u64 = 1024 * 1024 * 1024;
+
+-    fn sample(available: u64, kernel_level: u8, swap_used: u64, swap_prev: u64) -> LiveSample {
+-        LiveSample { available, kernel_level, swap_used, swap_prev }
++    fn sample(available: u64, kernel_level: u8, swap_used: u64, recent_swapout_bytes: u64) -> LiveSample {
++        LiveSample { available, kernel_level, swap_used, recent_swapout_bytes }
+     }
+
+     fn cfg() -> MemoryGuardConfig {
+@@ -532,13 +579,41 @@
+     }
+
+     #[test]
+-    fn swap_growth_beyond_one_gib_is_soft_but_stable_swap_is_tolerated() {
+-        let growing = sample(20 * GIB, 1, 2 * GIB, GIB);
+-        assert_eq!(live_level(&cfg(), 10 * GIB, &growing, GIB), MemoryPressureLevel::Soft);
+-        let stable = sample(20 * GIB, 1, 2 * GIB, 2 * GIB);
++    fn swap_writes_beyond_one_gib_are_soft_but_static_swap_is_tolerated() {
++        let writing = sample(20 * GIB, 1, 2 * GIB, 16384);
++        assert_eq!(live_level(&cfg(), 10 * GIB, &writing, GIB), MemoryPressureLevel::Soft);
++        let stable = sample(20 * GIB, 1, 2 * GIB, 0);
+         assert_eq!(live_level(&cfg(), 10 * GIB, &stable, GIB), MemoryPressureLevel::Ok);
+-        let small_growth = sample(20 * GIB, 1, GIB / 2, 0);
++        let small_growth = sample(20 * GIB, 1, GIB / 2, 16384);
+         assert_eq!(live_level(&cfg(), 10 * GIB, &small_growth, GIB), MemoryPressureLevel::Ok);
++    }
++
++    #[test]
++    fn swap_write_window_latches_and_ignores_out_of_order_samples() {
++        use std::time::{Duration, Instant};
++
++        let start = Instant::now();
++        let mut writes = SwapWrites::default();
++        assert_eq!(writes.observe(40, start), 0);
++        assert_eq!(writes.observe(45, start), 5);
++        assert_eq!(writes.observe(40, start + Duration::from_secs(1)), 5);
++        assert_eq!(writes.observe(45, start + Duration::from_secs(2)), 0);
++        assert_eq!(writes.observe(47, start + Duration::from_secs(3)), 2);
++    }
++
++    #[test]
++    fn an_external_commitment_is_shared_and_bounds_growth() {
++        let guard = MemoryGuard::new(cfg()).with_external_reserve(0);
++        let writer = guard.clone();
++        let headroom = sample(8 * GIB, 1, 0, 0);
++        assert!(guard.permits_growth(6 * GIB, 32 * GIB, headroom, GIB));
++        assert!(writer.set_external_reserve(6 * GIB));
++        assert_eq!(guard.external_reserve(), Some(6 * GIB));
++        assert!(!guard.permits_growth(6 * GIB, 32 * GIB, headroom, GIB));
++        assert!(writer.set_external_reserve(u64::MAX));
++        assert_eq!(guard.system_reserve(32 * GIB), u64::MAX);
++        assert!(writer.set_external_reserve(0));
++        assert!(guard.permits_growth(6 * GIB, 32 * GIB, headroom, GIB));
+     }
+
+     #[test]
+@@ -596,7 +671,7 @@
+         let guard = MemoryGuard::new(MemoryGuardConfig::with_ceiling(ByteBudget(0))
+             .with_live_headroom(true));
+         let sample = LiveSample {
+-            available: 12 * GIB, kernel_level: 1, swap_used: 2 * GIB, swap_prev: 2 * GIB,
++            available: 12 * GIB, kernel_level: 1, swap_used: 2 * GIB, recent_swapout_bytes: 0,
+         };
+         assert!(guard.permits_growth(8 * GIB, GIB, sample, 3 * GIB));
+         assert!(!guard.permits_growth(8 * GIB, GIB, sample, 9 * GIB));
+@@ -604,7 +679,7 @@
+             let pressure = LiveSample { kernel_level, ..sample };
+             assert!(!guard.permits_growth(8 * GIB, GIB, pressure, 1));
+         }
+-        let writing_swap = LiveSample { swap_used: sample.swap_used + 4096, ..sample };
++        let writing_swap = LiveSample { recent_swapout_bytes: 4096, ..sample };
+         assert!(!guard.permits_growth(8 * GIB, GIB, writing_swap, 1));
+     }
+ }
+--- a/crates/oxil-engine/src/reclaim.rs
++++ b/crates/oxil-engine/src/reclaim.rs
+@@ -14,7 +14,7 @@
+ };
+ use crate::media_cache::MediaCache;
+ use crate::memory::{
+-    MemoryPressureLevel, current_phys_footprint, live_reserve, physical_memory_bytes,
++    MemoryPressureLevel, current_phys_footprint, physical_memory_bytes,
+     read_live_sample,
+ };
+ use crate::runtime::WorkerRuntime;
+@@ -465,7 +465,8 @@
+     else {
+         return;
+     };
+-    let reserve = live_reserve(physical_memory_bytes());
++    let physical_bytes = physical_memory_bytes();
++    let reserve = rt.memory_guard.system_reserve(physical_bytes);
+     let (gpu, phys) = measure_and_publish(rt);
+     let observed = gpu.as_bytes().max(phys.as_bytes());
+     let target = expert_target(max_cap, ne, per_index, sample.available, reserve);
+@@ -474,7 +475,7 @@
+     let Some(to) = (max_cap..=target.min(max_cap.saturating_add(64))).rev().find(|&to| {
+         to > min_cap && rt.memory_guard.permits_growth(
+             observed,
+-            reserve,
++            physical_bytes,
+             sample,
+             ((to - min_cap) as u64).saturating_mul(per_index)
+                 .saturating_add((to as u64).saturating_mul(layer_bytes).saturating_mul(4)),
+@@ -483,7 +484,7 @@
+         tracing::debug!(
+             capacity = max_cap, target, observed, available = sample.available,
+             pressure = sample.kernel_level, swap_used = sample.swap_used,
+-            swap_delta = sample.swap_used.saturating_sub(sample.swap_prev),
++            recent_swapout_bytes = sample.recent_swapout_bytes,
+             "expert restore admission deferred"
+         );
+         return;
+@@ -498,7 +499,7 @@
+         let (gpu, phys) = measure_and_publish(rt);
+         read_live_sample().is_some_and(|live| {
+             rt.memory_guard.permits_growth(
+-                gpu.as_bytes().max(phys.as_bytes()), reserve, live, peak,
++                gpu.as_bytes().max(phys.as_bytes()), physical_bytes, live, peak,
+             )
+         })
+     });
+@@ -532,7 +533,7 @@
+     let target = pool_limits(
+         sample.available,
+         rt.hot_pool.total_bytes(),
+-        live_reserve(physical_memory_bytes()),
++        rt.memory_guard.system_reserve(physical_memory_bytes()),
+     );
+     let now_ms = u64::try_from(rt.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+     if let Some(limits) = rt.pool_sizer.next(target, now_ms) {
+--- a/crates/oxil-engine/src/runtime.rs
++++ b/crates/oxil-engine/src/runtime.rs
+@@ -8,7 +8,7 @@
+ use std::sync::{Arc, Mutex};
+ use std::time::Instant;
+
+-use oxil_backend::{ComputeBackend, MlxBackend};
++use oxil_backend::{ByteBudget, ComputeBackend, MlxBackend};
+ use oxil_kv::{DriftGuardConfig, HypicStore, PlannerConfig};
+ use oxil_models::{
+     DFlash2DraftModel, DFlashTapMode, KvQuantMode, MediaConfig, ModelConfig, MtpDraftModel,
+@@ -18,7 +18,7 @@
+
+ use crate::hot_pool::HotSessionPool;
+ use crate::media_cache::MediaCache;
+-use crate::memory::{MemoryGuard, physical_memory_bytes};
++use crate::memory::{MemoryGuard, current_phys_footprint, physical_memory_bytes};
+ use crate::reclaim::COMPACT_CEILING_IDLE_THRESHOLD_BYTES;
+ use crate::telemetry::TelemetrySink;
+ use crate::types::{EngineConfig, EngineError, LoadedModelInfo};
+@@ -87,6 +87,9 @@
+     shared: WorkerShared,
+ ) -> Result<(WorkerRuntime, InitResult), EngineError> {
+     let t0 = Instant::now();
++    if cfg.memory_guard.external_reserve().is_some() {
++        cfg.memory_guard.check_admission(ByteBudget(0), current_phys_footprint())?;
++    }
+     let backend = MlxBackend::new()?;
+     let mlx_version = backend.version();
+     let model_cfg = ModelConfig::from_dir(&cfg.model_dir)?;
+@@ -207,7 +210,7 @@
+         max_context_tokens,
+         kv_mode: cfg.kv_mode,
+         chunk_tokens: cfg.chunk_tokens.max(512),
+-        memory_guard: cfg.memory_guard,
++        memory_guard: cfg.memory_guard.clone(),
+         vision_mode,
+         vision_idle_turns,
+         text_turns_since_vision: 0,
+--- a/crates/oxil-engine/src/worker.rs
++++ b/crates/oxil-engine/src/worker.rs
+@@ -108,7 +108,7 @@
+             reclaim_pending: Arc::clone(&reclaim_pending),
+             cached_visual_keys: Arc::clone(&cached_visual_keys),
+         };
+-        let guard_clone = cfg.memory_guard;
++        let guard_clone = cfg.memory_guard.clone();
+         let allow_local_media = cfg.allow_local_media;
+
+         let handle = thread::Builder::new()
+@@ -518,7 +518,7 @@
+     // Live pressure while generating: one bounded release per reading, stop only if critical
+     // pressure persists after everything releasable is gone.
+     let mut relief = Relief::default();
+-    let guard = rt.memory_guard;
++    let guard = &rt.memory_guard;
+     let relief_clock = Instant::now();
+     let mut tick = || {
+         let now_ms = u64::try_from(relief_clock.elapsed().as_millis()).unwrap_or(u64::MAX);
+--- a/crates/oxil-server/src/main.rs
++++ b/crates/oxil-server/src/main.rs
+@@ -68,6 +68,10 @@
+     /// Use only the static ceiling; ignore live system headroom, pressure and swap growth.
+     #[arg(long)]
+     no_live_headroom: bool,
++
++    /// Initial bytes reserved for external jobs. Enables loopback-only reservation updates.
++    #[arg(long, conflicts_with = "no_live_headroom")]
++    external_reserve_bytes: Option<u64>,
+
+     /// Unload the model after this many idle seconds; the next request loads it again (`0` = never)
+     #[arg(long, default_value_t = 600)]
+@@ -315,6 +319,9 @@
+         )
+     };
+     let loopback = is_loopback_host(&cli.host);
++    if cli.external_reserve_bytes.is_some() && !loopback {
++        return Err("external memory reservations require a loopback host".into());
++    }
+     let allow_local_media = loopback || cli.allow_local_media;
+     if !loopback {
+         warn!(
+@@ -349,6 +356,11 @@
+     let memory_guard = MemoryGuard::new(
+         MemoryGuardConfig::with_ceiling(ceiling).with_live_headroom(!cli.no_live_headroom),
+     );
++    let memory_guard = if let Some(bytes) = cli.external_reserve_bytes {
++        memory_guard.with_external_reserve(bytes)
++    } else {
++        memory_guard
++    };
+     let kv_mode = match cli.kv_quant {
+         KvQuantArg::Tq4 => KvQuantMode::TurboQuant4,
+         KvQuantArg::Bf16 => KvQuantMode::Bf16,
+@@ -394,7 +406,7 @@
+             hot_pool_bytes,
+             hot_pool_max_slots,
+             hot_pool_max_checkpoints,
+-            memory_guard,
++            memory_guard: memory_guard.clone(),
+             expert_offload: live,
+             idle_unload_secs: cli.idle_unload_secs,
+         })?;
+--- a/crates/oxil-server/src/routes.rs
++++ b/crates/oxil-server/src/routes.rs
+@@ -239,16 +239,50 @@
+
+ /// Builds the Axum HTTP router for `oxil-server` (64 MiB JSON cap for base64 images/videos + CORS).
+ pub fn build_router(state: Arc<AppState>) -> Router {
+-    Router::new()
++    let router = Router::new()
+         .route("/health", get(health_handler))
+         .route("/v1/models", get(list_models_handler))
+         .route("/v1/models/{*id}", get(get_model_handler))
+         .route("/v1/chat/completions", post(chat_completions_handler))
+         .route("/v1/messages", post(messages_handler))
+-        .route("/v1/messages/count_tokens", post(count_tokens_handler))
++        .route("/v1/messages/count_tokens", post(count_tokens_handler));
++    let router = if state.memory_guard.external_reserve().is_some() {
++        router.route("/v1/memory/reservation", get(memory_reservation).post(update_memory_reservation))
++    } else {
++        router
++    };
++    router
+         .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
+         .layer(middleware::from_fn(cors_middleware))
+         .with_state(state)
++}
++
++#[derive(serde::Deserialize, serde::Serialize)]
++struct MemoryReservation {
++    reserve_bytes: u64,
++}
++
++async fn memory_reservation(State(state): State<Arc<AppState>>) -> Response {
++    match state.memory_guard.external_reserve() {
++        Some(reserve_bytes) => Json(MemoryReservation { reserve_bytes }).into_response(),
++        None => StatusCode::NOT_FOUND.into_response(),
++    }
++}
++
++async fn update_memory_reservation(
++    State(state): State<Arc<AppState>>,
++    headers: axum::http::HeaderMap,
++    Json(body): Json<MemoryReservation>,
++) -> Response {
++    // Only the native loopback client manages reservations. Do not accept browser writes.
++    if headers.contains_key(header::ORIGIN) {
++        return StatusCode::FORBIDDEN.into_response();
++    }
++    if state.memory_guard.set_external_reserve(body.reserve_bytes) {
++        Json(body).into_response()
++    } else {
++        StatusCode::NOT_FOUND.into_response()
++    }
+ }
+
+ async fn health_handler(State(state): State<Arc<AppState>>) -> Json<HealthResponse> {

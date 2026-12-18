@@ -171,3 +171,11 @@ Real A/B against v0.0.7 (pinned slots, fresh engine, warm cache): 32 slots decod
 ## Patch 0009: direct storage for large raw tensor uploads
 
 The large typed upload copies the byte slice directly into MLX-owned storage, including unaligned slices. The Metal regression overwrites the caller's unaligned buffer after upload and checks the complete tensor. It passed against MLX 0.32.5, along with the three expert-slot tests covering rotation, preservation and restore.
+
+### Native memory commitments and swap writes
+
+Patch 0010 follows the Darwin swap-out counter. Recent writes above 1 GiB of occupied swap trigger the existing bounded relief policy even when total occupancy is steady. Static swap is tolerated, and growth remains demand driven.
+
+An optional native supervisor can start the loopback server with `--external-reserve-bytes N` and update commitments with `POST /v1/memory/reservation` and a JSON `reserve_bytes` field. Oxil includes these bytes in live admission, expert growth and hot-cache sizing. The update records a commitment for Oxil's next pressure check. Browser-origin writes are rejected. The app continues to use its default standalone configuration.
+
+Validation on macOS 27.2.1: 39 engine tests and 15 server tests passed. The existing 3 GiB allocation test was skipped. An isolated discovery server verified the opt-in API, hard pressure from an excessive reservation, release, browser rejection and rejection of non-loopback configuration.
