@@ -1,16 +1,53 @@
-# Mocal
+<p align="center">
+  <img src="docs/images/icon.png" width="128" alt="Mocal app icon">
+</p>
 
-**A local Qwen4 coding and file agent for Apple Silicon Macs that is built to stay out of your Mac's way.** Open a folder, chat, and the agent reads and edits your files and runs commands, with no cloud, no account and no settings. A 35B-parameter model normally wants a big chunk of your RAM and makes the whole Mac sluggish. Mocal is tuned so that it does not.
+<h1 align="center">Mocal</h1>
+
+<p align="center">
+  <b>A private AI agent that lives on your Mac and stays out of its way.</b><br>
+  Qwen4 35B, running locally on Apple Silicon, tuned so it does not hog your RAM.
+</p>
+
+<p align="center">
+  <img alt="macOS 14+" src="https://img.shields.io/badge/macOS-14%2B-black?logo=apple">
+  <img alt="Apple Silicon" src="https://img.shields.io/badge/Apple%20Silicon-arm64-blue">
+  <img alt="License GPL-3.0" src="https://img.shields.io/badge/license-GPL--3.0-green">
+  <img alt="Status early development" src="https://img.shields.io/badge/status-early%20development-orange">
+</p>
+
+Open a folder, chat, and the agent reads and edits your files and runs commands for you. No cloud, no account, no API key, no settings. Made for people who have never run a local AI model.
+
+## Install in one line
+
+Paste this into Terminal. No admin password, no Homebrew, no developer tools.
+
+```sh
+curl -fsSL --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/YucelPeynirci/Mocal/main/install-latest.sh | /bin/sh
+```
+
+Then run `open ~/Applications/Mocal.app`. Run the same line again to update. Details, requirements and the "not notarized" note are in [Installation](#installation).
+
+## What using it feels like
+
+| | |
+| --- | --- |
+| 📁 **Pick a folder** | Choose a folder and start chatting. No projects to create or register. Each folder is a browser-style tab with its own conversation history. |
+| ⬇️ **One consent, then ready** | On first launch Mocal asks once before downloading the 28.7 GiB model, shows progress, and resumes if interrupted. After that it sets itself up. |
+| 💬 **A real agent, not just chat** | It reads files, edits them and runs commands in your folder. Each run of actions folds into one line such as "Completed 6 actions"; open it to see every step. |
+| 🧠 **One reasoning dial** | Off, Low, High or Extra high, per tab. Nothing else to configure. |
+| 📊 **Honest context meter** | The bottom bar shows how much of the context window is used, and Mocal compacts it for you before it runs out. |
+| 🔒 **Stays on your Mac** | Local-only engine, no telemetry. The agent is confined to your project folder by the macOS sandbox. |
+| ⏻ **Quits completely** | Close the window and the engine and agents stop. Nothing runs in the background. |
 
 ## Why it is light on memory
 
-- **Fixed, tuned model.** Qwen4-35B-A3B (a mixture-of-experts model: only about 3B parameters work per token) at 3-bit quantization with multi-token prediction. There is nothing to choose or misconfigure.
-- **Experts are loaded on demand.** The engine keeps only the experts that are currently useful in RAM and reads the rest from SSD, so the working set can be far smaller than the model file.
-- **It follows live memory pressure, not installed RAM.** Mocal watches what macOS reports as usable now. When you open other apps it gives memory back step by step, and takes it again when there is room. It does not fight other apps and avoids swap and needless SSD writes.
-- **One shared engine.** All folder tabs use a single model process, not one per chat.
-- **Quits fully.** Closing the window stops the engine and agents; nothing keeps running in the background.
+- ⚡ **Fixed, tuned model.** Qwen4-35B-A3B (a mixture-of-experts model: only about 3B parameters work per token) at 3-bit quantization with multi-token prediction. Nothing to choose or misconfigure.
+- 🧩 **Experts load on demand.** Only the currently useful experts stay in RAM and the rest are read from SSD, so the working set can be far smaller than the model file.
+- 🌡️ **It follows live memory pressure, not installed RAM.** When you open other apps Mocal gives memory back step by step, and takes it again when there is room. It does not fight your other apps and avoids swap and needless SSD writes.
+- 🔗 **One shared engine.** All tabs use a single model process.
 
-Measured on one Apple M6 Mac with 32 GiB (short tests, not a benchmark suite): about 37 tokens/s with the model fully resident (16.5 GiB) and about 29 tokens/s when limited to a 7 GiB footprint. Results on other Macs, including 8 GB machines, are not verified yet; see [docs/RELEASE.md](docs/RELEASE.md) for what is and is not tested.
+Measured on one Apple M6 Mac with 32 GiB (short tests, not a benchmark suite): about **37 tokens/s** with the model fully resident (16.5 GiB) and about **29 tokens/s** when limited to a 7 GiB footprint. Results on other Macs, including 8 GB machines, are not verified yet; [docs/RELEASE.md](docs/RELEASE.md) lists exactly what is and is not tested.
 
 **Status:** Early development. The [published pre-releases](https://github.com/YucelPeynirci/Mocal/releases) are for friends and testers.
 
