@@ -195,3 +195,21 @@ cancel. The worker drops the partial turn and services the next request.
 In a Qwen4 test at 64 expert slots, the next short request completed 4.91 s
 after disconnecting a long text stream, versus 17.10 s on the previous engine.
 Neither run wrote to swap. The test covered cold text prefill.
+
+## Patch 0013: optional concurrent text serving
+
+`--decode-slots 1..=4` controls how many streaming text requests can make
+progress on the existing Metal worker. The default is one. Each request retains
+its own KV, sampler and cancellation token. The worker rotates at verified
+decode boundaries and between cold or exact-prefix text prefill steps. The
+memory policy reduces available slots under pressure. Vision and requests that
+need cached rewind or suffix stitching retain their existing prefill path.
+
+At 64 expert slots with Qwen4, two streaming slots reduced short-request
+first-token latency from 9.36 s to 0.99 s during a long decode. Under bounded
+CPU and Metal compute plus 768 MiB of competing RAM, it fell from 12.33 s to
+1.49 s while long decode throughput changed from 27.91 to 29.04 tokens/s.
+During a cold 5.5K-token prefill, a short request finished in 5.02 s instead of
+15.44 s. The first token on the long request took 20.59 s instead of 14.52 s.
+The measured runs recorded zero swap writes. The tests used the model's MTP
+draft path. Concurrent DFlash and vision serving were outside these tests.

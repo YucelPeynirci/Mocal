@@ -1,0 +1,1976 @@
+diff --git a/crates/oxil-engine/src/decode_dispatch.rs b/crates/oxil-engine/src/decode_dispatch.rs
+index 981c2c2..e3aacc5 100644
+--- a/crates/oxil-engine/src/decode_dispatch.rs
++++ b/crates/oxil-engine/src/decode_dispatch.rs
+@@ -3,7 +3,7 @@
+ use oxil_backend::{MlxBackend, Tensor, TokenId};
+ use oxil_models::{
+     DFlash2DraftModel, DFlashKvRing, HotMtpState, MtpDecodeStats, MtpDraftModel, MtpSampleConfig,
+-    Qwen4Cache, Qwen4MoeModel, decode_adaptive_dflash_l1_streaming, decode_adaptive_dual_streaming,
++    Qwen4Cache, Qwen4MoeModel, decode_adaptive_dflash_l1_streaming_cooperative, decode_adaptive_dual_streaming_cooperative,
+ };
+ 
+ use crate::emitter::StreamEmitter;
+@@ -16,7 +16,7 @@ use crate::types::EngineError;
+ /// 3. Standalone `Lightning MTP` (`k = 1`, greedy and stochastic).
+ /// 4. Standard single-token autoregressive decode.
+ #[allow(clippy::too_many_arguments)]
+-pub(crate) fn run_decode_loop(
++pub(crate) async fn run_decode_loop(
+     backend: &MlxBackend,
+     model: &Qwen4MoeModel,
+     dflash: Option<&DFlash2DraftModel>,
+@@ -33,6 +33,7 @@ pub(crate) fn run_decode_loop(
+     emitter: &mut StreamEmitter<'_>,
+     is_cancelled: impl Fn() -> bool,
+     tick: &mut dyn FnMut() -> bool,
++    mut checkpoint: impl AsyncFnMut() -> bool,
+ ) -> Result<Option<MtpDecodeStats>, EngineError> {
+     let sample_cfg = (!sampling.is_greedy()).then_some(MtpSampleConfig {
+         temperature: sampling.temperature,
+@@ -47,7 +48,7 @@ pub(crate) fn run_decode_loop(
+     if can_speculate {
+         match (dflash, dflash_ring, mtp, mtp_state) {
+             (Some(df), Some(ring), Some(mtp_m), Some(ms)) => {
+-                let stats = decode_adaptive_dual_streaming(
++                let stats = decode_adaptive_dual_streaming_cooperative(
+                     model,
+                     df,
+                     mtp_m,
+@@ -61,11 +62,12 @@ pub(crate) fn run_decode_loop(
+                     sample_cfg,
+                     committed_tokens,
+                     &mut |tok| emitter.push_token(tok) && tick(),
+-                )?;
++                    &mut checkpoint,
++                ).await?;
+                 return Ok(Some(stats));
+             }
+             (Some(df), Some(ring), _, _) => {
+-                let stats = decode_adaptive_dflash_l1_streaming(
++                let stats = decode_adaptive_dflash_l1_streaming_cooperative(
+                     model,
+                     df,
+                     backend,
+@@ -76,12 +78,13 @@ pub(crate) fn run_decode_loop(
+                     sample_cfg,
+                     committed_tokens,
+                     &mut |tok| emitter.push_token(tok) && tick(),
+-                )?;
++                    &mut checkpoint,
++                ).await?;
+                 return Ok(Some(stats));
+             }
+             (_, _, Some(mtp_model), Some(ms)) => {
+                 let stats = if sampling.is_greedy() {
+-                    mtp_model.decode_greedy_streaming(
++                    mtp_model.decode_greedy_streaming_cooperative(
+                         model,
+                         backend,
+                         cache,
+@@ -92,9 +95,10 @@ pub(crate) fn run_decode_loop(
+                         1,
+                         committed_tokens,
+                         |tok| emitter.push_token(tok) && tick(),
+-                    )?
++                        &mut checkpoint,
++                    ).await?
+                 } else {
+-                    mtp_model.decode_sampled_streaming(
++                    mtp_model.decode_sampled_streaming_cooperative(
+                         model,
+                         backend,
+                         cache,
+@@ -111,7 +115,8 @@ pub(crate) fn run_decode_loop(
+                         },
+                         committed_tokens,
+                         |tok| emitter.push_token(tok) && tick(),
+-                    )?
++                        &mut checkpoint,
++                    ).await?
+                 };
+                 return Ok(Some(stats));
+             }
+@@ -120,7 +125,7 @@ pub(crate) fn run_decode_loop(
+     }
+     let mut cur_tok = first_tok;
+     for _ in 0..remaining {
+-        if is_cancelled() {
++        if !checkpoint().await || is_cancelled() {
+             break;
+         }
+         let logits = model.forward(backend, &[cur_tok], cache)?;
+diff --git a/crates/oxil-engine/src/hot_prefill.rs b/crates/oxil-engine/src/hot_prefill.rs
+index 5554720..188bbe0 100644
+--- a/crates/oxil-engine/src/hot_prefill.rs
++++ b/crates/oxil-engine/src/hot_prefill.rs
+@@ -5,6 +5,7 @@
+ use oxil_backend::{ComputeBackend, MlxBackend, Tensor, TokenId};
+ use oxil_kv::{ChunkReuseMode, HypicStore};
+ use oxil_models::{
++    ServingPrefillOutput, ServingPrefillSession, ServingPrefillStep,
+     DFlash2DraftModel, DFlashKvRing, DFlashKvSnap, HotMtpSnap, HotMtpState, HotSessionSnapshot,
+     KvQuantMode, MtpDraftModel, Qwen4Cache, Qwen4MoeModel,
+ };
+@@ -69,8 +70,82 @@ impl PrefillRun {
+     }
+ }
+ 
++pub(crate) enum AdaptivePrefillStep {
++    Done(PrefillRun),
++    InProgress(Box<PendingAdaptivePrefill>),
++}
++
++pub(crate) struct PendingAdaptivePrefill {
++    session: ServingPrefillSession,
++    preserve_existing_hot: bool,
++    hot_miss_reason: &'static str,
++    diverged_at: Option<usize>,
++}
++
++impl PendingAdaptivePrefill {
++    pub(crate) fn step(
++        &mut self,
++        backend: &MlxBackend,
++        model: &Qwen4MoeModel,
++        mtp: Option<&MtpDraftModel>,
++        dflash: Option<&DFlash2DraftModel>,
++        store: &mut HypicStore,
++        max_step_tokens: usize,
++    ) -> Result<Option<PrefillRun>, EngineError> {
++        let Some(prefill) =
++            self.session
++                .step(model, backend, store, mtp, dflash, max_step_tokens)?
++        else {
++            return Ok(None);
++        };
++        Ok(Some(finish_cold_prefill_run(
++            prefill,
++            self.preserve_existing_hot,
++            self.hot_miss_reason,
++            self.diverged_at,
++        )))
++    }
++}
++
++fn finish_cold_prefill_run(
++    prefill: ServingPrefillOutput,
++    preserve_existing_hot: bool,
++    hot_miss_reason: &'static str,
++    diverged_at: Option<usize>,
++) -> PrefillRun {
++    let cache_mode = if preserve_existing_hot {
++        "parked_side"
++    } else if prefill.report.stitched_tokens > 0 {
++        "hypic_stitch"
++    } else if prefill.report.prefix_reused_tokens > 0 {
++        "prefix_restore"
++    } else {
++        "cold"
++    };
++    PrefillRun {
++        logits: prefill.logits,
++        last_hidden: prefill.last_hidden,
++        cache: prefill.cache,
++        mtp_state: prefill.mtp_state,
++        dflash_ring: prefill.dflash_ring,
++        prefix_reused: prefill.report.prefix_reused_tokens,
++        stitched: prefill.report.stitched_tokens,
++        recomputed: prefill.report.recomputed_tokens,
++        ssd_hydrated: prefill.ssd_hydrated_chunks,
++        ssd_recorded: prefill.ssd_recorded_chunks,
++        ssd_hydrate_ms: prefill.ssd_hydrate_ms,
++        hot_hit: false,
++        preserve_existing_hot,
++        hot_rewind_tokens: 0,
++        cache_mode,
++        hot_miss_reason,
++        diverged_at,
++        prior_checkpoints: Vec::new(),
++    }
++}
++
+ #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+-pub(crate) fn run_adaptive_prefill(
++pub(crate) fn begin_adaptive_prefill(
+     backend: &MlxBackend,
+     model: &Qwen4MoeModel,
+     mtp: Option<&MtpDraftModel>,
+@@ -83,7 +158,7 @@ pub(crate) fn run_adaptive_prefill(
+     flat_tokens: &[TokenId],
+     max_tokens: usize,
+     is_cancelled: &dyn Fn() -> bool,
+-) -> Result<PrefillRun, EngineError> {
++) -> Result<AdaptivePrefillStep, EngineError> {
+     let chunk_refs: Vec<&[TokenId]> = chunks.iter().map(Vec::as_slice).collect();
+     let reserve_total =
+         flat_tokens.len() + max_tokens.min(PRE_RESERVE_OUTPUT_CAP) + HOT_SESSION_HEADROOM;
+@@ -94,7 +169,7 @@ pub(crate) fn run_adaptive_prefill(
+             PoolDecision::HotLive { slot_idx } => {
+                 let hot = hot_pool.take_slot(slot_idx);
+                 let matched = hot.live_tokens.len();
+-                return finish_hot_delta(
++                return Ok(AdaptivePrefillStep::Done(finish_hot_delta(
+                     backend,
+                     model,
+                     mtp,
+@@ -111,7 +186,7 @@ pub(crate) fn run_adaptive_prefill(
+                     "hot_live",
+                     None,
+                     is_cancelled,
+-                );
++                )?));
+             }
+             PoolDecision::HotRewind {
+                 slot_idx,
+@@ -135,7 +210,7 @@ pub(crate) fn run_adaptive_prefill(
+                     ring.restore(df_snap);
+                 }
+                 hot.checkpoints.truncate(cp_idx + 1);
+-                return finish_hot_delta(
++                return Ok(AdaptivePrefillStep::Done(finish_hot_delta(
+                     backend,
+                     model,
+                     mtp,
+@@ -152,7 +227,7 @@ pub(crate) fn run_adaptive_prefill(
+                     "hot_rewind",
+                     Some(lcp),
+                     is_cancelled,
+-                );
++                )?));
+             }
+             PoolDecision::Miss {
+                 diverged_at,
+@@ -166,37 +241,31 @@ pub(crate) fn run_adaptive_prefill(
+             }
+         };
+ 
+-    let prefill =
+-        model.prefill_for_serving(backend, model_id, &chunk_refs, store, kv_mode, mtp, dflash, is_cancelled)?;
+-    let cache_mode = if preserve_existing_hot {
+-        "parked_side"
+-    } else if prefill.report.stitched_tokens > 0 {
+-        "hypic_stitch"
+-    } else if prefill.report.prefix_reused_tokens > 0 {
+-        "prefix_restore"
+-    } else {
+-        "cold"
+-    };
+-    Ok(PrefillRun {
+-        logits: prefill.logits,
+-        last_hidden: prefill.last_hidden,
+-        cache: prefill.cache,
+-        mtp_state: prefill.mtp_state,
+-        dflash_ring: prefill.dflash_ring,
+-        prefix_reused: prefill.report.prefix_reused_tokens,
+-        stitched: prefill.report.stitched_tokens,
+-        recomputed: prefill.report.recomputed_tokens,
+-        ssd_hydrated: prefill.ssd_hydrated_chunks,
+-        ssd_recorded: prefill.ssd_recorded_chunks,
+-        ssd_hydrate_ms: prefill.ssd_hydrate_ms,
+-        hot_hit: false,
+-        preserve_existing_hot,
+-        hot_rewind_tokens: 0,
+-        cache_mode,
+-        hot_miss_reason,
+-        diverged_at,
+-        prior_checkpoints: Vec::new(),
+-    })
++    match model.begin_serving_prefill(
++        backend,
++        model_id,
++        &chunk_refs,
++        store,
++        kv_mode,
++        mtp,
++        dflash,
++        is_cancelled,
++    )? {
++        ServingPrefillStep::Done(prefill) => Ok(AdaptivePrefillStep::Done(finish_cold_prefill_run(
++            *prefill,
++            preserve_existing_hot,
++            hot_miss_reason,
++            diverged_at,
++        ))),
++        ServingPrefillStep::InProgress(session) => Ok(AdaptivePrefillStep::InProgress(Box::new(
++            PendingAdaptivePrefill {
++                session: *session,
++                preserve_existing_hot,
++                hot_miss_reason,
++                diverged_at,
++            },
++        ))),
++    }
+ }
+ 
+ fn push_checkpoint(
+diff --git a/crates/oxil-engine/src/media_cache.rs b/crates/oxil-engine/src/media_cache.rs
+index 1c900e8..f5eaf98 100644
+--- a/crates/oxil-engine/src/media_cache.rs
++++ b/crates/oxil-engine/src/media_cache.rs
+@@ -146,7 +146,10 @@ pub(crate) fn prepare_multimodal_inputs(
+         guard_before_vision_load(rt)?;
+     }
+     for (idx, key, proc_media) in misses {
+-        let vt = rt.model.ensure_vision_loaded(&rt.backend, &rt.model_dir)?;
++        let model = std::rc::Rc::get_mut(&mut rt.model).ok_or_else(|| {
++            ModelError::InvalidShape("vision requires exclusive model ownership".into())
++        })?;
++        let vt = model.ensure_vision_loaded(&rt.backend, &rt.model_dir)?;
+         rt.vision_resident.store(true, Ordering::Release);
+         rt.gpu_active_bytes.store(
+             rt.backend.memory_stats().active.as_bytes(),
+diff --git a/crates/oxil-engine/src/reclaim.rs b/crates/oxil-engine/src/reclaim.rs
+index af57164..0b3bf17 100644
+--- a/crates/oxil-engine/src/reclaim.rs
++++ b/crates/oxil-engine/src/reclaim.rs
+@@ -152,7 +152,7 @@ pub(crate) fn reclaim_memory(
+     // Step 3: evict lazy VisionTower (~893 MB BF16) unless pinned Eager or needed right now.
+     if !preserve_vision
+         && rt.vision_mode != Some(ResolvedVisionMode::Eager)
+-        && rt.model.evict_vision_tower(&rt.backend)
++        && rt.evict_vision_tower()
+     {
+         rt.vision_resident.store(false, Ordering::Release);
+         rt.text_turns_since_vision = 0;
+@@ -203,7 +203,7 @@ pub(crate) fn reclaim_memory(
+     if hard && eval_with_headroom(rt, gpu, phys, headroom_bytes) == MemoryPressureLevel::Hard {
+         if !preserve_vision
+             && rt.vision_mode != Some(ResolvedVisionMode::Eager)
+-            && rt.model.evict_vision_tower(&rt.backend)
++            && rt.evict_vision_tower()
+         {
+             rt.vision_resident.store(false, Ordering::Release);
+             rt.text_turns_since_vision = 0;
+@@ -254,7 +254,7 @@ pub(crate) fn evict_vision_if_tight_after_encode(rt: &mut WorkerRuntime) {
+     }
+     let (gpu, phys) = measure_and_publish(rt);
+     if rt.memory_guard.evaluate(gpu, phys) != MemoryPressureLevel::Ok
+-        && rt.model.evict_vision_tower(&rt.backend)
++        && rt.evict_vision_tower()
+     {
+         rt.vision_resident.store(false, Ordering::Release);
+         rt.text_turns_since_vision = 0;
+@@ -281,7 +281,7 @@ pub(crate) fn finish_turn_housekeeping(
+         && let Some(limit) = rt.vision_idle_turns
+     {
+         rt.text_turns_since_vision = rt.text_turns_since_vision.saturating_add(1);
+-        if rt.text_turns_since_vision >= limit && rt.model.evict_vision_tower(&rt.backend) {
++        if rt.text_turns_since_vision >= limit && rt.evict_vision_tower() {
+             rt.vision_resident.store(false, Ordering::Release);
+             rt.text_turns_since_vision = 0;
+             tracing::info!(
+diff --git a/crates/oxil-engine/src/runtime.rs b/crates/oxil-engine/src/runtime.rs
+index dcac6a2..2d32718 100644
+--- a/crates/oxil-engine/src/runtime.rs
++++ b/crates/oxil-engine/src/runtime.rs
+@@ -4,6 +4,7 @@ use std::collections::HashSet;
+ use std::fs;
+ use std::io::Read;
+ use std::path::{Path, PathBuf};
++use std::rc::Rc;
+ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+ use std::sync::{Arc, Mutex};
+ use std::time::Instant;
+@@ -34,12 +35,12 @@ pub(crate) struct WorkerShared {
+ 
+ pub(crate) struct WorkerRuntime {
+     pub(crate) backend: MlxBackend,
+-    pub(crate) model: Qwen4MoeModel,
++    pub(crate) model: Rc<Qwen4MoeModel>,
+     pub(crate) model_dir: PathBuf,
+-    pub(crate) tokenizer: Qwen4Tokenizer,
++    pub(crate) tokenizer: Rc<Qwen4Tokenizer>,
+     pub(crate) token_cache: TurnTokenCache,
+-    pub(crate) mtp: Option<MtpDraftModel>,
+-    pub(crate) dflash: Option<DFlash2DraftModel>,
++    pub(crate) mtp: Option<Rc<MtpDraftModel>>,
++    pub(crate) dflash: Option<Rc<DFlash2DraftModel>>,
+     pub(crate) store: HypicStore,
+     pub(crate) hot_pool: HotSessionPool,
+     pub(crate) pool_sizer: crate::live_budget::PoolSizer,
+@@ -65,6 +66,13 @@ pub(crate) struct WorkerRuntime {
+     pub(crate) reclaim_pending: Arc<AtomicBool>,
+ }
+ 
++impl WorkerRuntime {
++    /// Model mutation is exclusive to the single-slot vision path.
++    pub(crate) fn evict_vision_tower(&mut self) -> bool {
++        Rc::get_mut(&mut self.model).is_some_and(|model| model.evict_vision_tower(&self.backend))
++    }
++}
++
+ pub(crate) struct WorkerJoinGuard {
+     pub(crate) handle: Option<std::thread::JoinHandle<()>>,
+ }
+@@ -188,12 +196,12 @@ pub(crate) fn init_runtime(
+     };
+     let runtime = WorkerRuntime {
+         backend,
+-        model,
++        model: Rc::new(model),
+         model_dir: cfg.model_dir.clone(),
+-        tokenizer,
++        tokenizer: Rc::new(tokenizer),
+         token_cache: TurnTokenCache::new(),
+-        mtp,
+-        dflash,
++        mtp: mtp.map(Rc::new),
++        dflash: dflash.map(Rc::new),
+         store,
+         hot_pool: HotSessionPool::with_limits(
+             cfg.hot_pool_bytes,
+diff --git a/crates/oxil-engine/src/types.rs b/crates/oxil-engine/src/types.rs
+index cb61fd5..77a6ed0 100644
+--- a/crates/oxil-engine/src/types.rs
++++ b/crates/oxil-engine/src/types.rs
+@@ -88,6 +88,8 @@ pub struct EngineConfig {
+     /// Unload the model after this many seconds without a request (`0` = never). It is loaded
+     /// again by the next real request; nothing wakes up to check.
+     pub idle_unload_secs: u64,
++    /// Maximum concurrent decode slots on the Metal worker (1 through 4).
++    pub decode_slots: usize,
+ }
+ 
+ /// Static metadata about the loaded model exposed to `/health` and `/v1/models`.
+diff --git a/crates/oxil-engine/src/worker.rs b/crates/oxil-engine/src/worker.rs
+index 4dac22b..b30bfbf 100644
+--- a/crates/oxil-engine/src/worker.rs
++++ b/crates/oxil-engine/src/worker.rs
+@@ -2,7 +2,11 @@
+ //! multi-checkpoint hot-session RAM cache, tiered `NVMe` `HYPIC-Qwen4`, `TurboQuant4`,
+ //! active Soft/Hard memory reclamation, lazy vision lifecycle, and structured telemetry.
+ 
++use std::cell::RefCell;
+ use std::collections::{HashMap, HashSet};
++use std::future::Future;
++use std::pin::Pin;
++use std::task::{Context, Poll, Waker};
+ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+ use std::sync::{Arc, Mutex};
+ use std::thread;
+@@ -16,10 +20,10 @@ use tokio::sync::{Semaphore, mpsc, oneshot};
+ 
+ use crate::decode_dispatch::run_decode_loop;
+ use crate::emitter::StreamEmitter;
+-use crate::hot_prefill::{run_adaptive_prefill, save_hot_session};
++use crate::hot_prefill::{AdaptivePrefillStep, begin_adaptive_prefill, save_hot_session};
+ use crate::media_cache::{prepare_multimodal_inputs, run_multimodal_prefill};
+ use crate::media_predecode::predecode_uncached_media;
+-use crate::memory::{MemoryGuard, MemoryPressureLevel, current_phys_footprint};
++use crate::memory::{MemoryGuard, MemoryPressureLevel, current_phys_footprint, physical_memory_bytes, read_live_sample};
+ use crate::live_budget::{IDLE_RELEASE_MS, IDLE_WATCH_MS, IdleRelief, Relief, ReliefAction, ReliefStep};
+ use crate::reclaim::{
+     evict_vision_if_tight_after_encode, finish_turn_housekeeping, measure_and_publish,
+@@ -35,6 +39,7 @@ use crate::types::{
+ };
+ 
+ const MAX_CONCURRENT_MEDIA_DECODES: usize = 2;
++const PREFILL_QUANTUM_TOKENS: usize = 512;
+ const HARD_RECLAIM_TIMEOUT: Duration = Duration::from_millis(500);
+ 
+ struct WorkerJob {
+@@ -301,7 +306,7 @@ fn worker_main(
+                 Err(_) => {
+                     if idle.is_some_and(|limit| idle_since.elapsed() >= limit) {
+                         if let Some(gone) = loaded.take() {
+-                            let mut gone = gone;
++                            let gone = gone;
+                             let _ = gone.store.flush_ssd();
+                             gone.backend.clear_cache();
+                             drop(gone);
+@@ -349,27 +354,7 @@ fn worker_main(
+                 let stats = reclaim_memory(rt, hard, false, 0);
+                 let _ = reply.send((stats.gpu_after, stats.phys_after));
+             }
+-            WorkerCmd::Chat(mut job) => {
+-                let mut queue_guard = QueueGuard {
+-                    queued_chats: Arc::clone(&rt.queued_chats),
+-                    released: false,
+-                };
+-                let mut turn_had_media = false;
+-                let mut housekeeping_done = false;
+-                if let Err(err) = execute_chat_job(
+-                    rt,
+-                    &mut job,
+-                    &mut turn_had_media,
+-                    &mut housekeeping_done,
+-                    &mut queue_guard,
+-                ) {
+-                    if !housekeeping_done {
+-                        finish_turn_housekeeping(rt, turn_had_media, false);
+-                    }
+-                    queue_guard.release();
+-                    let _ = job.events_tx.send(GenerationEvent::Error(err));
+-                }
+-            }
++            WorkerCmd::Chat(job) => run_chat_batch(rt, &mut cmd_rx, job, cfg.decode_slots),
+         }
+         // The idle clock and the release cadence restart after every request.
+         idle_relief_state = IdleRelief::default();
+@@ -382,13 +367,101 @@ fn worker_main(
+ }
+ 
+ #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+-fn execute_chat_job(
++/// Request futures are polled on the Metal thread. The only pending point is a
++/// committed decode boundary, where another turn can safely use the same model.
++fn run_chat_batch(
+     rt: &mut WorkerRuntime,
++    cmds: &mut mpsc::UnboundedReceiver<WorkerCmd>,
++    first: Box<WorkerJob>,
++    capacity: usize,
++) {
++    let runtime = RefCell::new(rt);
++    let relief = RefCell::new(Relief::default());
++    let started = Instant::now();
++    // The vision lifecycle needs unique model ownership for lazy load and eviction.
++    let capacity = if runtime.borrow().model.vision_config().is_some() {
++        1
++    } else {
++        capacity.clamp(1, 4)
++    };
++    let mut active: Vec<Pin<Box<dyn Future<Output = ()> + '_>>> = Vec::with_capacity(capacity);
++    active.push(Box::pin(run_slot(&runtime, &relief, started, first, capacity)));
++    let mut context = Context::from_waker(Waker::noop());
++    while !active.is_empty() {
++        active.retain_mut(|slot| matches!(slot.as_mut().poll(&mut context), Poll::Pending));
++        while !active.is_empty() && active.len() < capacity && may_add_slot(&runtime.borrow(), active.len()) {
++            match cmds.try_recv() {
++                Ok(WorkerCmd::Chat(job)) => {
++                    active.push(Box::pin(run_slot(&runtime, &relief, started, job, capacity)));
++                }
++                Ok(WorkerCmd::Reclaim { hard, reply }) => {
++                    let mut rt = runtime.borrow_mut();
++                    if !reply.is_closed() {
++                        let stats = reclaim_memory(&mut rt, hard, false, 0);
++                        let _ = reply.send((stats.gpu_after, stats.phys_after));
++                    }
++                }
++                Err(_) => break,
++            }
++        }
++    }
++}
++
++fn may_add_slot(rt: &WorkerRuntime, active: usize) -> bool {
++    if rt.queued_chats.load(Ordering::Acquire) <= active {
++        return false;
++    }
++    let gpu = rt.backend.memory_stats().active;
++    let phys = current_phys_footprint();
++    match rt.memory_guard.evaluate(gpu, phys) {
++        MemoryPressureLevel::Hard => false,
++        MemoryPressureLevel::Soft => active < 2,
++        MemoryPressureLevel::Ok => {
++            active < 2 || read_live_sample().is_some_and(|sample| {
++                let reserved = rt.memory_guard.system_reserve(physical_memory_bytes());
++                sample.available.saturating_sub(reserved) >= 4 << 30
++            })
++        }
++    }
++}
++
++async fn run_slot(
++    runtime: &RefCell<&mut WorkerRuntime>,
++    relief: &RefCell<Relief>,
++    relief_clock: Instant,
++    mut job: Box<WorkerJob>,
++    capacity: usize,
++) {
++    let mut queue_guard = QueueGuard {
++        queued_chats: Arc::clone(&runtime.borrow().queued_chats),
++        released: false,
++    };
++    let mut turn_had_media = false;
++    let mut housekeeping_done = false;
++    if let Err(err) = execute_chat_job(
++        runtime, relief, relief_clock, &mut job, &mut turn_had_media,
++        &mut housekeeping_done, &mut queue_guard, capacity,
++    ).await {
++        if !housekeeping_done {
++            finish_turn_housekeeping(&mut runtime.borrow_mut(), turn_had_media, false);
++        }
++        queue_guard.release();
++        let _ = job.events_tx.send(GenerationEvent::Error(err));
++    }
++}
++
++async fn execute_chat_job(
++    runtime: &RefCell<&mut WorkerRuntime>,
++    relief: &RefCell<Relief>,
++    relief_clock: Instant,
+     job: &mut WorkerJob,
+     turn_had_media: &mut bool,
+     housekeeping_done: &mut bool,
+     queue_guard: &mut QueueGuard,
++    capacity: usize,
+ ) -> Result<(), EngineError> {
++    let mut runtime_guard = runtime.borrow_mut();
++    let rt: &mut WorkerRuntime = &mut runtime_guard;
+     let (req, tx) = (&job.req, &job.events_tx);
+     if req.cancel.is_cancelled() {
+         return Err(EngineError::Cancelled(req.id));
+@@ -462,12 +535,12 @@ fn execute_chat_job(
+ 
+     let t_pre = Instant::now();
+     let is_cancelled = || req.cancel.is_cancelled();
+-    let mut prefill = match mm_prep.as_ref() {
++    let prefill = match mm_prep.as_ref() {
+         Some(prep) => run_multimodal_prefill(
+             &rt.backend,
+             &rt.model,
+-            rt.mtp.as_ref(),
+-            rt.dflash.as_ref(),
++            rt.mtp.as_deref(),
++            rt.dflash.as_deref(),
+             &rt.cache_namespace,
+             rt.kv_mode,
+             &mut rt.store,
+@@ -475,12 +548,12 @@ fn execute_chat_job(
+             prep,
+             max_tokens,
+             &is_cancelled,
+-        ),
+-        None => run_adaptive_prefill(
++        ).map(AdaptivePrefillStep::Done),
++        None => begin_adaptive_prefill(
+             &rt.backend,
+             &rt.model,
+-            rt.mtp.as_ref(),
+-            rt.dflash.as_ref(),
++            rt.mtp.as_deref(),
++            rt.dflash.as_deref(),
+             &rt.cache_namespace,
+             rt.kv_mode,
+             &mut rt.store,
+@@ -491,18 +564,43 @@ fn execute_chat_job(
+             &is_cancelled,
+         ),
+     }
+-    .map_err(|err| match err {
+-        EngineError::Model(ModelError::Cancelled) => {
+-            tracing::debug!(request = ?req.id, "prefill cancelled");
+-            EngineError::Cancelled(req.id)
+-        }
+-        other => other,
+-    })?;
++    .map_err(|err| prefill_error(req.id, err))?;
++    let queued_chats = rt.queued_chats.clone();
++    drop(runtime_guard);
++    let mut prefill_parked = Duration::ZERO;
++    let mut prefill = match prefill {
++        AdaptivePrefillStep::Done(prefill) => prefill,
++        AdaptivePrefillStep::InProgress(mut pending) => loop {
++            if is_cancelled() {
++                return Err(prefill_error(req.id, ModelError::Cancelled.into()));
++            }
++            let advanced = {
++                let mut runtime_guard = runtime.borrow_mut();
++                let rt: &mut WorkerRuntime = &mut runtime_guard;
++                if !relieve_during_turn(rt, relief, relief_clock) {
++                    return Err(turn_pressure_error(rt, req.id));
++                }
++                let quantum = if capacity > 1 { PREFILL_QUANTUM_TOKENS } else { 2048 };
++                pending.step(&rt.backend, &rt.model, rt.mtp.as_deref(),
++                             rt.dflash.as_deref(), &mut rt.store, quantum)
++            }.map_err(|err| prefill_error(req.id, err))?;
++            if let Some(result) = advanced {
++                break result;
++            }
++            if capacity > 1 && queued_chats.load(Ordering::Acquire) > 1 {
++                let waiting = Instant::now();
++                tokio::task::yield_now().await;
++                prefill_parked += waiting.elapsed();
++            }
++        },
++    };
+     if is_cancelled() {
+-        return Err(EngineError::Cancelled(req.id));
++        return Err(prefill_error(req.id, ModelError::Cancelled.into()));
+     }
++    let mut runtime_guard = runtime.borrow_mut();
++    let rt: &mut WorkerRuntime = &mut runtime_guard;
+     let (prefill_ms, ssd_hydrate_ms) = (
+-        t_pre.elapsed().as_secs_f64() * 1_000.0,
++        t_pre.elapsed().saturating_sub(prefill_parked).as_secs_f64() * 1_000.0,
+         prefill.ssd_hydrate_ms,
+     );
+     let mut cache_summary = CacheSummary::from_prefill(&prefill, prompt_tokens, 0, 0);
+@@ -517,9 +615,16 @@ fn execute_chat_job(
+         t_start.elapsed().as_secs_f64() * 1_000.0,
+     );
+ 
++    let tokenizer = rt.tokenizer.clone();
++    let backend = rt.backend.clone();
++    let model = rt.model.clone();
++    let dflash = rt.dflash.clone();
++    let mtp = rt.mtp.clone();
++    drop(runtime_guard);
++
+     let mut emitter = StreamEmitter::new(
+         req.id,
+-        &rt.tokenizer,
++        &tokenizer,
+         req.reasoning_effort,
+         &req.sampling.stop_sequences,
+         &req.cancel,
+@@ -530,43 +635,16 @@ fn execute_chat_job(
+     let t_dec = Instant::now();
+     // Live pressure while generating: one bounded release per reading, stop only if critical
+     // pressure persists after everything releasable is gone.
+-    let mut relief = Relief::default();
+-    let guard = &rt.memory_guard;
+-    let relief_clock = Instant::now();
+-    let mut tick = || {
+-        let now_ms = u64::try_from(relief_clock.elapsed().as_millis()).unwrap_or(u64::MAX);
+-        if !relief.due(now_ms) {
+-            return true;
+-        }
+-        let (gpu, phys) = (rt.backend.memory_stats().active, current_phys_footprint());
+-        match relief.on_level(guard.evaluate(gpu, phys), now_ms, experts_at_floor(&rt.model)) {
+-            ReliefAction::Nothing => true,
+-            ReliefAction::Step(step) => {
+-                if step == ReliefStep::Experts {
+-                    rt.expert_sizer.note_shrink(
+-                        u64::try_from(rt.started.elapsed().as_millis()).unwrap_or(u64::MAX),
+-                    );
+-                }
+-                relieve(
+-                    step,
+-                    &rt.backend,
+-                    &mut rt.store,
+-                    &mut rt.media_cache,
+-                    &mut rt.hot_pool,
+-                    &rt.model,
+-                );
+-                true
+-            }
+-            ReliefAction::Stop => false,
+-        }
+-    };
++    let mut tick = || relieve_during_turn(&mut runtime.borrow_mut(), relief, relief_clock);
++    let mut checks = 0_u8;
++    let mut parked = Duration::ZERO;
+     let mtp_stats = if keep_going && remaining > 0 {
+         run_decode_loop(
+-            &rt.backend,
+-            &rt.model,
+-            rt.dflash.as_ref(),
++            &backend,
++            &model,
++            dflash.as_deref(),
+             prefill.dflash_ring.as_mut(),
+-            rt.mtp.as_ref(),
++            mtp.as_deref(),
+             prefill.mtp_state.as_mut(),
+             &mut prefill.cache,
+             &req.sampling,
+@@ -578,21 +656,26 @@ fn execute_chat_job(
+             &mut emitter,
+             || req.cancel.is_cancelled(),
+             &mut tick,
+-        )?
++            async || {
++                checks = checks.wrapping_add(1);
++                if capacity > 1 && checks % 4 == 0 && queued_chats.load(Ordering::Acquire) > 1 {
++                    let waiting = Instant::now();
++                    tokio::task::yield_now().await;
++                    parked += waiting.elapsed();
++                }
++                !req.cancel.is_cancelled() && !relief.borrow().stopped()
++            },
++        ).await?
+     } else {
+         None
+     };
+-    if relief.stopped() {
+-        let observed = current_phys_footprint().as_bytes()
+-            .max(rt.backend.memory_stats().active.as_bytes());
+-        tracing::warn!(request = ?req.id, observed, "generation stopped under persistent pressure");
+-        return Err(EngineError::MemoryPressure {
+-            observed: ByteBudget(observed),
+-            ceiling: rt.memory_guard.ceiling(),
+-            retry_after_secs: rt.memory_guard.retry_after_secs(),
+-        });
++    drop(model);
++    let mut runtime_guard = runtime.borrow_mut();
++    let rt: &mut WorkerRuntime = &mut runtime_guard;
++    if relief.borrow().stopped() {
++        return Err(turn_pressure_error(rt, req.id));
+     }
+-    let (decode_secs, cancelled) = (t_dec.elapsed().as_secs_f64(), req.cancel.is_cancelled());
++    let (decode_secs, cancelled) = (t_dec.elapsed().saturating_sub(parked).as_secs_f64(), req.cancel.is_cancelled());
+     if !cancelled {
+         emitter.flush();
+     }
+@@ -628,7 +711,7 @@ fn execute_chat_job(
+         current_phys_footprint().as_bytes(),
+     );
+     let ex1 = oxil_models::expert_stats();
+-    if ex1.hits + ex1.misses > ex0.hits + ex0.misses {
++    if parked.is_zero() && prefill_parked.is_zero() && ex1.hits + ex1.misses > ex0.hits + ex0.misses {
+         tracing::info!(
+             hits = ex1.hits - ex0.hits,
+             misses = ex1.misses - ex0.misses,
+@@ -692,3 +775,48 @@ fn execute_chat_job(
+     let _ = tx.send(finished_ev);
+     Ok(())
+ }
++
++fn prefill_error(id: RequestId, error: EngineError) -> EngineError {
++    match error {
++        EngineError::Model(ModelError::Cancelled) => {
++            tracing::debug!(request = ?id, "prefill cancelled");
++            EngineError::Cancelled(id)
++        }
++        other => other,
++    }
++}
++
++fn turn_pressure_error(rt: &WorkerRuntime, id: RequestId) -> EngineError {
++    let observed = current_phys_footprint().as_bytes().max(rt.backend.memory_stats().active.as_bytes());
++    tracing::warn!(request = ?id, observed, "generation stopped under persistent pressure");
++    EngineError::MemoryPressure {
++        observed: ByteBudget(observed),
++        ceiling: rt.memory_guard.ceiling(),
++        retry_after_secs: rt.memory_guard.retry_after_secs(),
++    }
++}
++
++fn relieve_during_turn(rt: &mut WorkerRuntime, relief: &RefCell<Relief>, clock: Instant) -> bool {
++    let mut relief = relief.borrow_mut();
++    if relief.stopped() {
++        return false;
++    }
++    let now_ms = u64::try_from(clock.elapsed().as_millis()).unwrap_or(u64::MAX);
++    if !relief.due(now_ms) {
++        return true;
++    }
++    let (gpu, phys) = (rt.backend.memory_stats().active, current_phys_footprint());
++    match relief.on_level(rt.memory_guard.evaluate(gpu, phys), now_ms, experts_at_floor(&rt.model)) {
++        ReliefAction::Nothing => true,
++        ReliefAction::Step(step) => {
++            if step == ReliefStep::Experts {
++                rt.expert_sizer.note_shrink(
++                    u64::try_from(rt.started.elapsed().as_millis()).unwrap_or(u64::MAX),
++                );
++            }
++            relieve(step, &rt.backend, &mut rt.store, &mut rt.media_cache, &mut rt.hot_pool, &rt.model);
++            true
++        }
++        ReliefAction::Stop => false,
++    }
++}
+diff --git a/crates/oxil-models/src/lib.rs b/crates/oxil-models/src/lib.rs
+index 06b968e..568893d 100644
+--- a/crates/oxil-models/src/lib.rs
++++ b/crates/oxil-models/src/lib.rs
+@@ -51,9 +51,9 @@ pub use qwen4::{
+     HotMtpState, HotSessionSnapshot, HypicPrefillReport, HypicRecordStats, KvQuantMode, LayerCache,
+     MropePositions, MtpDecodeStats, MtpDraftModel, MtpSampleConfig, PLE_AUTO_MMAP_THRESHOLD_BYTES,
+     PleOffloadMode, Qwen4Cache, Qwen4LoadOptions, Qwen4MoeModel, Qwen4VisionTower,
+-    ResolvedPleBacking, ResolvedVisionMode, ServingPrefillOutput, VISION_TOWER_EST_BYTES,
++    ResolvedPleBacking, ResolvedVisionMode, ServingPrefillOutput, ServingPrefillSession, ServingPrefillStep, VISION_TOWER_EST_BYTES,
+     VisionMode, VisualGrid, VisualSpan, build_mrope_positions, compute_interleaved_mrope_cos_sin,
+-    decode_adaptive_dflash_l1_streaming, decode_adaptive_dual_streaming,
++    decode_adaptive_dflash_l1_streaming, decode_adaptive_dflash_l1_streaming_cooperative, decode_adaptive_dual_streaming, decode_adaptive_dual_streaming_cooperative,
+ };
+ pub use row_cache::{QuantizedRowCache, RowCacheKey, RowCacheStats};
+ pub use token_cache::TurnTokenCache;
+@@ -213,3 +213,14 @@ mod tests {
+         Ok(())
+     }
+ }
++
++/// Compatibility bridge for synchronous streaming callers whose checkpoint never yields.
++fn complete_without_yield<T>(future: impl std::future::Future<Output = T>) -> T {
++    use std::task::{Context, Poll, Waker};
++
++    let mut future = std::pin::pin!(future);
++    match future.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
++        Poll::Ready(output) => output,
++        Poll::Pending => unreachable!("the synchronous decoder checkpoint never yields"),
++    }
++}
+diff --git a/crates/oxil-models/src/qwen4/adaptive_spec.rs b/crates/oxil-models/src/qwen4/adaptive_spec.rs
+index 0d21c7c..fc0124d 100644
+--- a/crates/oxil-models/src/qwen4/adaptive_spec.rs
++++ b/crates/oxil-models/src/qwen4/adaptive_spec.rs
+@@ -41,6 +41,45 @@ pub fn decode_adaptive_dual_streaming<F>(
+     committed_tokens: &mut Vec<TokenId>,
+     on_token: &mut F,
+ ) -> Result<MtpDecodeStats, ModelError>
++where
++    F: FnMut(TokenId) -> bool,
++{
++    crate::complete_without_yield(decode_adaptive_dual_streaming_cooperative(
++        model,
++        dflash,
++        mtp,
++        backend,
++        target_cache,
++        ring,
++        mtp_state,
++        first_token,
++        first_hidden,
++        max_new_tokens,
++        sample_cfg,
++        committed_tokens,
++        on_token,
++        || std::future::ready(true),
++    ))
++}
++
++/// Streams decode with a cooperative checkpoint between committed verification batches.
++#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
++pub async fn decode_adaptive_dual_streaming_cooperative<F>(
++    model: &Qwen4MoeModel,
++    dflash: &DFlash2DraftModel,
++    mtp: &MtpDraftModel,
++    backend: &MlxBackend,
++    target_cache: &mut Qwen4Cache,
++    ring: &mut DFlashKvRing,
++    mtp_state: &mut HotMtpState,
++    first_token: TokenId,
++    first_hidden: Tensor,
++    max_new_tokens: usize,
++    sample_cfg: Option<MtpSampleConfig>,
++    committed_tokens: &mut Vec<TokenId>,
++    on_token: &mut F,
++    mut checkpoint: impl AsyncFnMut() -> bool,
++) -> Result<MtpDecodeStats, ModelError>
+ where
+     F: FnMut(TokenId) -> bool,
+ {
+@@ -76,6 +115,9 @@ where
+     let t_start = Instant::now();
+ 
+     while produced < max_new_tokens {
++        if !checkpoint().await {
++            break;
++        }
+         let remaining = max_new_tokens - produced;
+         if remaining == 1 {
+             let tv = Instant::now();
+diff --git a/crates/oxil-models/src/qwen4/dflash_adaptive_l1.rs b/crates/oxil-models/src/qwen4/dflash_adaptive_l1.rs
+index 5f25114..a7d3ace 100644
+--- a/crates/oxil-models/src/qwen4/dflash_adaptive_l1.rs
++++ b/crates/oxil-models/src/qwen4/dflash_adaptive_l1.rs
+@@ -41,6 +41,39 @@ pub fn decode_adaptive_dflash_l1_streaming<F>(
+     committed_tokens: &mut Vec<TokenId>,
+     on_token: &mut F,
+ ) -> Result<MtpDecodeStats, ModelError>
++where
++    F: FnMut(TokenId) -> bool,
++{
++    crate::complete_without_yield(decode_adaptive_dflash_l1_streaming_cooperative(
++        model,
++        dflash,
++        backend,
++        target_cache,
++        ring,
++        first_token,
++        max_new_tokens,
++        sample_cfg,
++        committed_tokens,
++        on_token,
++        || std::future::ready(true),
++    ))
++}
++
++/// Streams decode with a cooperative checkpoint between committed verification batches.
++#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
++pub async fn decode_adaptive_dflash_l1_streaming_cooperative<F>(
++    model: &Qwen4MoeModel,
++    dflash: &DFlash2DraftModel,
++    backend: &MlxBackend,
++    target_cache: &mut Qwen4Cache,
++    ring: &mut DFlashKvRing,
++    first_token: TokenId,
++    max_new_tokens: usize,
++    sample_cfg: Option<MtpSampleConfig>,
++    committed_tokens: &mut Vec<TokenId>,
++    on_token: &mut F,
++    mut checkpoint: impl AsyncFnMut() -> bool,
++) -> Result<MtpDecodeStats, ModelError>
+ where
+     F: FnMut(TokenId) -> bool,
+ {
+@@ -63,6 +96,9 @@ where
+     let t_start = Instant::now();
+ 
+     while produced < max_new_tokens {
++        if !checkpoint().await {
++            break;
++        }
+         let remaining = max_new_tokens - produced;
+         if remaining == 1 {
+             let tv = Instant::now();
+diff --git a/crates/oxil-models/src/qwen4/hypic_stream.rs b/crates/oxil-models/src/qwen4/hypic_stream.rs
+index e98dea9..41661fa 100644
+--- a/crates/oxil-models/src/qwen4/hypic_stream.rs
++++ b/crates/oxil-models/src/qwen4/hypic_stream.rs
+@@ -31,177 +31,198 @@ pub(super) struct StreamRecordOpts {
+     pub(super) chunk_start_global: usize,
+ }
+ 
+-impl Qwen4MoeModel {
+-    /// Streams `chunk_tokens` through GPU sub-steps, returning `(final_hidden, compressed_qsa, gdn_layers)`.
++pub(super) struct ChunkStreamState {
++    opts: StreamRecordOpts,
++    qsa_parts: Vec<Vec<QsaLayerChunk>>,
++    gdn_acc: Option<Vec<StreamGdnLayerAcc>>,
++    last_hidden: Option<Tensor>,
++    offset: usize,
++    sub_idx: usize,
++}
++
++impl ChunkStreamState {
++    pub(super) fn new(n_qsa: usize, opts: StreamRecordOpts) -> Self {
++        Self {
++            opts,
++            qsa_parts: (0..n_qsa).map(|_| Vec::new()).collect(),
++            gdn_acc: None,
++            last_hidden: None,
++            offset: 0,
++            sub_idx: 0,
++        }
++    }
++
++    /// Executes one GPU sub-step of at most `max_step_tokens`; returns `true` when the chunk completes.
+     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+-    pub(super) fn record_chunk_streamed(
+-        &self,
++    pub(super) fn step(
++        &mut self,
++        model: &Qwen4MoeModel,
+         backend: &MlxBackend,
+         chunk_tokens: &[TokenId],
+         cache: &mut Qwen4Cache,
+-        opts: StreamRecordOpts,
+         mut mtp_ctx: Option<(&MtpDraftModel, &mut HotMtpState)>,
+         mut dflash_ctx: Option<(&DFlash2DraftModel, &mut DFlashKvRing, usize)>,
+         prof: &mut RecordProfiler,
+-        is_cancelled: &dyn Fn() -> bool,
+-    ) -> Result<(Tensor, Vec<QsaLayerChunk>, Vec<GdnLayerTransition>), ModelError> {
++        max_step_tokens: usize,
++    ) -> Result<bool, ModelError> {
++        if self.offset >= chunk_tokens.len() {
++            return Ok(true);
++        }
++        let step_cap = max_step_tokens.max(1);
+         let StreamRecordOpts {
+             seam_tokens,
+             is_prefix_only,
+             decay_threshold,
+             kv_mode,
+             chunk_start_global,
+-        } = opts;
+-        let n_qsa = self.config.full_attention_layer_count();
+-        let rotary_dim = self.config.rotary_dim();
+-        let mut qsa_parts: Vec<Vec<QsaLayerChunk>> = (0..n_qsa).map(|_| Vec::new()).collect();
+-        let mut gdn_acc: Option<Vec<StreamGdnLayerAcc>> = None;
+-        let mut last_hidden: Option<Tensor> = None;
+-
+-        let mut offset = 0usize;
+-        let mut sub_idx = 0usize;
+-        while offset < chunk_tokens.len() {
+-            if is_cancelled() {
+-                return Err(ModelError::Cancelled);
+-            }
+-            let end = (offset + MAX_LIVE_STEP_TOKENS).min(chunk_tokens.len());
+-            let sub_toks = &chunk_tokens[offset..end];
+-            let sub_opts = CaptureOptions {
+-                seam_tokens: if !is_prefix_only && sub_idx == 0 {
+-                    seam_tokens
+-                } else {
+-                    0
+-                },
+-                capture_gdn: !is_prefix_only,
+-            };
+-            prof.sub_steps += 1;
+-            let t_fwd = prof.tick();
+-            let sub_end_global = chunk_start_global + end;
+-            let (hidden, raw_qsa, pending_gdn, maybe_taps) = if let Some((df, _, tap_start)) =
+-                dflash_ctx.as_ref()
+-                && sub_end_global > *tap_start
+-            {
+-                self.forward_hidden_capturing_tapped(
+-                    backend,
+-                    sub_toks,
+-                    cache,
+-                    sub_opts,
+-                    &df.config().target_layer_ids,
+-                    df.tap_mode(),
+-                )?
++        } = self.opts;
++        let rotary_dim = model.config.rotary_dim();
++        let end = (self.offset + step_cap).min(chunk_tokens.len());
++        let sub_toks = &chunk_tokens[self.offset..end];
++        let sub_opts = CaptureOptions {
++            seam_tokens: if !is_prefix_only && self.sub_idx == 0 {
++                seam_tokens
+             } else {
+-                let (h, rq, pg) =
+-                    self.forward_hidden_capturing(backend, sub_toks, cache, sub_opts)?;
+-                (h, rq, pg, None)
+-            };
+-            let comp_qsa = if prof.enabled {
+-                let mut fb = backend.eval_batch();
+-                fb.push(&hidden);
+-                if let Some(taps) = maybe_taps.as_ref() {
+-                    fb.push(taps);
+-                }
+-                for q in &raw_qsa {
+-                    fb.push(&q.pre_rope_k);
+-                    fb.push(&q.values);
+-                    fb.push(&q.raw_index_keys);
+-                    if let Some(vt) = q.values_tq4.as_ref() {
+-                        fb.push(&vt.codes);
+-                        fb.push(&vt.scales);
+-                    }
+-                }
+-                for p in &pending_gdn {
+-                    fb.push(&p.gamma_full);
+-                    fb.push(&p.s_end);
+-                    fb.push(&p.conv_state_end);
+-                    if let Some(s) = p.seam.as_ref() {
+-                        fb.push(&s.gamma_body);
+-                        fb.push(&s.s_seam);
+-                    }
+-                }
+-                fb.eval()?;
+-                RecordProfiler::add(&mut prof.fwd_cap_ms, t_fwd);
+-                let t_qc = prof.tick();
+-                let comp = compress_qsa_layers(backend, &raw_qsa, rotary_dim, kv_mode)?;
+-                let mut qb = backend.eval_batch();
+-                for q in &comp {
+-                    push_qsa_eval(&mut qb, q);
+-                }
+-                qb.eval()?;
+-                RecordProfiler::add(&mut prof.qsa_comp_ms, t_qc);
+-                comp
+-            } else {
+-                let comp = compress_qsa_layers(backend, &raw_qsa, rotary_dim, kv_mode)?;
+-                let mut fb = backend.eval_batch();
+-                fb.push(&hidden);
+-                if let Some(taps) = maybe_taps.as_ref() {
+-                    fb.push(taps);
+-                }
+-                for q in &comp {
+-                    push_qsa_eval(&mut fb, q);
++                0
++            },
++            capture_gdn: !is_prefix_only,
++        };
++        prof.sub_steps += 1;
++        let t_fwd = prof.tick();
++        let sub_end_global = chunk_start_global + end;
++        let (hidden, raw_qsa, pending_gdn, maybe_taps) = if let Some((df, _, tap_start)) =
++            dflash_ctx.as_ref()
++            && sub_end_global > *tap_start
++        {
++            model.forward_hidden_capturing_tapped(
++                backend,
++                sub_toks,
++                cache,
++                sub_opts,
++                &df.config().target_layer_ids,
++                df.tap_mode(),
++            )?
++        } else {
++            let (h, rq, pg) =
++                model.forward_hidden_capturing(backend, sub_toks, cache, sub_opts)?;
++            (h, rq, pg, None)
++        };
++        let comp_qsa = if prof.enabled {
++            let mut fb = backend.eval_batch();
++            fb.push(&hidden);
++            if let Some(taps) = maybe_taps.as_ref() {
++                fb.push(taps);
++            }
++            for q in &raw_qsa {
++                fb.push(&q.pre_rope_k);
++                fb.push(&q.values);
++                fb.push(&q.raw_index_keys);
++                if let Some(vt) = q.values_tq4.as_ref() {
++                    fb.push(&vt.codes);
++                    fb.push(&vt.scales);
+                 }
+-                for p in &pending_gdn {
+-                    fb.push(&p.gamma_full);
+-                    fb.push(&p.s_end);
+-                    fb.push(&p.conv_state_end);
+-                    if let Some(s) = p.seam.as_ref() {
+-                        fb.push(&s.gamma_body);
+-                        fb.push(&s.s_seam);
+-                    }
++            }
++            for p in &pending_gdn {
++                fb.push(&p.gamma_full);
++                fb.push(&p.s_end);
++                fb.push(&p.conv_state_end);
++                if let Some(s) = p.seam.as_ref() {
++                    fb.push(&s.gamma_body);
++                    fb.push(&s.s_seam);
+                 }
+-                fb.eval()?;
+-                comp
+-            };
+-            drop(raw_qsa);
+-            if let Some((mtp, ms)) = mtp_ctx.as_mut() {
+-                ms.ingest_prefill_substep(mtp, self, backend, &hidden, sub_toks)?;
+             }
+-            if let Some((df, ring, _)) = dflash_ctx.as_mut() {
+-                if let Some(taps) = maybe_taps.as_ref() {
+-                    df.append_context_hidden(backend, taps, ring)?;
+-                } else {
+-                    ring.advance_skipped_prefix(sub_toks.len());
++            fb.eval()?;
++            RecordProfiler::add(&mut prof.fwd_cap_ms, t_fwd);
++            let t_qc = prof.tick();
++            let comp = compress_qsa_layers(backend, &raw_qsa, rotary_dim, kv_mode)?;
++            let mut qb = backend.eval_batch();
++            for q in &comp {
++                push_qsa_eval(&mut qb, q);
++            }
++            qb.eval()?;
++            RecordProfiler::add(&mut prof.qsa_comp_ms, t_qc);
++            comp
++        } else {
++            let comp = compress_qsa_layers(backend, &raw_qsa, rotary_dim, kv_mode)?;
++            let mut fb = backend.eval_batch();
++            fb.push(&hidden);
++            if let Some(taps) = maybe_taps.as_ref() {
++                fb.push(taps);
++            }
++            for q in &comp {
++                push_qsa_eval(&mut fb, q);
++            }
++            for p in &pending_gdn {
++                fb.push(&p.gamma_full);
++                fb.push(&p.s_end);
++                fb.push(&p.conv_state_end);
++                if let Some(s) = p.seam.as_ref() {
++                    fb.push(&s.gamma_body);
++                    fb.push(&s.s_seam);
+                 }
+             }
+-
+-            for (layer_slot, q_part) in qsa_parts.iter_mut().zip(comp_qsa) {
+-                layer_slot.push(q_part);
++            fb.eval()?;
++            comp
++        };
++        drop(raw_qsa);
++        if let Some((mtp, ms)) = mtp_ctx.as_mut() {
++            ms.ingest_prefill_substep(mtp, model, backend, &hidden, sub_toks)?;
++        }
++        if let Some((df, ring, _)) = dflash_ctx.as_mut() {
++            if let Some(taps) = maybe_taps.as_ref() {
++                df.append_context_hidden(backend, taps, ring)?;
++            } else {
++                ring.advance_skipped_prefix(sub_toks.len());
+             }
++        }
+ 
+-            if !is_prefix_only {
+-                let t_gdn = prof.tick();
+-                match gdn_acc.as_mut() {
+-                    None => {
+-                        gdn_acc = Some(init_stream_gdn(
+-                            backend,
+-                            pending_gdn,
+-                            decay_threshold,
+-                            prof,
+-                        )?);
+-                        RecordProfiler::add(&mut prof.gdn_init_ms, t_gdn);
+-                    }
+-                    Some(acc) => {
+-                        step_stream_gdn(backend, acc, pending_gdn, decay_threshold, prof)?;
+-                        RecordProfiler::add(&mut prof.gdn_step_ms, t_gdn);
+-                    }
++        for (layer_slot, q_part) in self.qsa_parts.iter_mut().zip(comp_qsa) {
++            layer_slot.push(q_part);
++        }
++
++        if !is_prefix_only {
++            let t_gdn = prof.tick();
++            match self.gdn_acc.as_mut() {
++                None => {
++                    self.gdn_acc = Some(init_stream_gdn(
++                        backend,
++                        pending_gdn,
++                        decay_threshold,
++                        prof,
++                    )?);
++                    RecordProfiler::add(&mut prof.gdn_init_ms, t_gdn);
++                }
++                Some(acc) => {
++                    step_stream_gdn(backend, acc, pending_gdn, decay_threshold, prof)?;
++                    RecordProfiler::add(&mut prof.gdn_step_ms, t_gdn);
+                 }
+             }
++        }
+ 
+-            last_hidden = Some(hidden);
+-            offset = end;
+-            sub_idx += 1;
+-            if sub_idx.is_multiple_of(2) && offset < chunk_tokens.len() {
+-                let t_c = prof.tick();
+-                backend.clear_cache();
+-                RecordProfiler::add(&mut prof.clear_ms, t_c);
+-            }
++        self.last_hidden = Some(hidden);
++        self.offset = end;
++        self.sub_idx += 1;
++        if self.sub_idx.is_multiple_of(2) && self.offset < chunk_tokens.len() {
++            let t_c = prof.tick();
++            backend.clear_cache();
++            RecordProfiler::add(&mut prof.clear_ms, t_c);
+         }
++        Ok(self.offset >= chunk_tokens.len())
++    }
+ 
+-        let final_hidden =
+-            last_hidden.ok_or_else(|| ModelError::InvalidShape("empty recorded chunk".into()))?;
++    pub(super) fn finish(
++        self,
++        backend: &MlxBackend,
++        cache: &Qwen4Cache,
++        prof: &mut RecordProfiler,
++    ) -> Result<(Tensor, Vec<QsaLayerChunk>, Vec<GdnLayerTransition>), ModelError> {
++        let final_hidden = self
++            .last_hidden
++            .ok_or_else(|| ModelError::InvalidShape("empty recorded chunk".into()))?;
+         let t_cat = prof.tick();
+-        let mut merged_qsa = Vec::with_capacity(n_qsa);
++        let mut merged_qsa = Vec::with_capacity(self.qsa_parts.len());
+         let mut qsa_batch = backend.eval_batch();
+-        for parts in qsa_parts {
++        for parts in self.qsa_parts {
+             let merged = QsaLayerChunk::concat_seq(backend, &parts)?;
+             push_qsa_eval(&mut qsa_batch, &merged);
+             merged_qsa.push(merged);
+@@ -210,7 +231,7 @@ impl Qwen4MoeModel {
+         RecordProfiler::add(&mut prof.qsa_concat_ms, t_cat);
+ 
+         let t_fin = prof.tick();
+-        let gdn_layers = match gdn_acc {
++        let gdn_layers = match self.gdn_acc {
+             Some(acc) => finish_stream_gdn(backend, acc)?,
+             None => finalize_prefix_only_gdn(backend, &final_hidden, &[], cache)?,
+         };
+@@ -218,3 +239,41 @@ impl Qwen4MoeModel {
+         Ok((final_hidden, merged_qsa, gdn_layers))
+     }
+ }
++
++impl Qwen4MoeModel {
++    /// Streams `chunk_tokens` through GPU sub-steps, returning `(final_hidden, compressed_qsa, gdn_layers)`.
++    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
++    pub(super) fn record_chunk_streamed(
++        &self,
++        backend: &MlxBackend,
++        chunk_tokens: &[TokenId],
++        cache: &mut Qwen4Cache,
++        opts: StreamRecordOpts,
++        mut mtp_ctx: Option<(&MtpDraftModel, &mut HotMtpState)>,
++        mut dflash_ctx: Option<(&DFlash2DraftModel, &mut DFlashKvRing, usize)>,
++        prof: &mut RecordProfiler,
++        is_cancelled: &dyn Fn() -> bool,
++    ) -> Result<(Tensor, Vec<QsaLayerChunk>, Vec<GdnLayerTransition>), ModelError> {
++        let mut state = ChunkStreamState::new(self.config.full_attention_layer_count(), opts);
++        loop {
++            if is_cancelled() {
++                return Err(ModelError::Cancelled);
++            }
++            let mtp_reborrow = mtp_ctx.as_mut().map(|(m, s)| (*m, &mut **s));
++            let df_reborrow = dflash_ctx.as_mut().map(|(d, r, t)| (*d, &mut **r, *t));
++            if state.step(
++                self,
++                backend,
++                chunk_tokens,
++                cache,
++                mtp_reborrow,
++                df_reborrow,
++                prof,
++                MAX_LIVE_STEP_TOKENS,
++            )? {
++                break;
++            }
++        }
++        state.finish(backend, cache, prof)
++    }
++}
+diff --git a/crates/oxil-models/src/qwen4/mod.rs b/crates/oxil-models/src/qwen4/mod.rs
+index 6da7c91..60011dc 100644
+--- a/crates/oxil-models/src/qwen4/mod.rs
++++ b/crates/oxil-models/src/qwen4/mod.rs
+@@ -57,14 +57,14 @@ use hyper_conn::GatedResidual;
+ use moe::SparseMoeLayer;
+ use ple::PleLayer;
+ 
+-pub use adaptive_spec::decode_adaptive_dual_streaming;
++pub use adaptive_spec::{decode_adaptive_dual_streaming, decode_adaptive_dual_streaming_cooperative};
+ pub use cache::{AttentionLayerCache, GdnLayerCache, LayerCache, Qwen4Cache};
+ pub use cache_tq4::KvQuantMode;
+ pub use dflash::DFlash2DraftModel;
+ pub use expert_slots::{
+     ExpertStats, clear_shrink as clear_expert_shrink, expert_stats, request_shrink,
+ };
+-pub use dflash_adaptive_l1::decode_adaptive_dflash_l1_streaming;
++pub use dflash_adaptive_l1::{decode_adaptive_dflash_l1_streaming, decode_adaptive_dflash_l1_streaming_cooperative};
+ pub use dflash_config::{DFlashConfig, DFlashKvRing, DFlashKvSnap, DFlashTapMode};
+ pub use hot_mtp::{HotMtpSnap, HotMtpState};
+ pub use hot_snap::HotSessionSnapshot;
+@@ -80,7 +80,7 @@ pub use ple_config::{
+     DEFAULT_PLE_ROW_CACHE_BYTES, PLE_AUTO_MMAP_THRESHOLD_BYTES, PleOffloadMode, Qwen4LoadOptions,
+     ResolvedPleBacking,
+ };
+-pub use serving::ServingPrefillOutput;
++pub use serving::{ServingPrefillOutput, ServingPrefillSession, ServingPrefillStep};
+ pub use vision::Qwen4VisionTower;
+ pub use vision_mode::{
+     COMPACT_VISION_IDLE_TURNS, ResolvedVisionMode, VISION_TOWER_EST_BYTES, VisionMode,
+diff --git a/crates/oxil-models/src/qwen4/mtp_decode.rs b/crates/oxil-models/src/qwen4/mtp_decode.rs
+index 0cf164f..3579bf8 100644
+--- a/crates/oxil-models/src/qwen4/mtp_decode.rs
++++ b/crates/oxil-models/src/qwen4/mtp_decode.rs
+@@ -202,6 +202,39 @@ impl MtpDraftModel {
+     /// `on_token`, stopping immediately when `on_token` returns `false` (EOS, stop seq, or cancel).
+     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+     pub fn decode_greedy_streaming<F>(
++        &self,
++        model: &Qwen4MoeModel,
++        backend: &MlxBackend,
++        target_cache: &mut Qwen4Cache,
++        mtp_state: &mut HotMtpState,
++        first_token: TokenId,
++        first_hidden: Tensor,
++        max_new_tokens: usize,
++        draft_k: usize,
++        committed_tokens: &mut Vec<TokenId>,
++        on_token: F,
++    ) -> Result<MtpDecodeStats, ModelError>
++    where
++        F: FnMut(TokenId) -> bool,
++    {
++        crate::complete_without_yield(self.decode_greedy_streaming_cooperative(
++            model,
++            backend,
++            target_cache,
++            mtp_state,
++            first_token,
++            first_hidden,
++            max_new_tokens,
++            draft_k,
++            committed_tokens,
++            on_token,
++            || std::future::ready(true),
++        ))
++    }
++
++    /// Streams decode with a cooperative checkpoint between committed verification batches.
++    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
++    pub async fn decode_greedy_streaming_cooperative<F>(
+         &self,
+         model: &Qwen4MoeModel,
+         backend: &MlxBackend,
+@@ -213,6 +246,7 @@ impl MtpDraftModel {
+         draft_k: usize,
+         committed_tokens: &mut Vec<TokenId>,
+         mut on_token: F,
++        mut checkpoint: impl AsyncFnMut() -> bool,
+     ) -> Result<MtpDecodeStats, ModelError>
+     where
+         F: FnMut(TokenId) -> bool,
+@@ -233,6 +267,9 @@ impl MtpDraftModel {
+         let (mut draft_secs, mut verify_secs, mut commit_secs) = (0.0_f64, 0.0_f64, 0.0_f64);
+         let t_start = Instant::now();
+         while produced < max_new_tokens {
++            if !checkpoint().await {
++                break;
++            }
+             let remaining = max_new_tokens - produced;
+             if remaining == 1 {
+                 let tv = Instant::now();
+diff --git a/crates/oxil-models/src/qwen4/mtp_sampled.rs b/crates/oxil-models/src/qwen4/mtp_sampled.rs
+index a863b41..b06f5b4 100644
+--- a/crates/oxil-models/src/qwen4/mtp_sampled.rs
++++ b/crates/oxil-models/src/qwen4/mtp_sampled.rs
+@@ -291,6 +291,39 @@ impl MtpDraftModel {
+     /// token-by-token via `on_token`, recording exact tokens committed into `target_cache`.
+     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+     pub fn decode_sampled_streaming<F>(
++        &self,
++        model: &Qwen4MoeModel,
++        backend: &MlxBackend,
++        target_cache: &mut Qwen4Cache,
++        mtp_state: &mut HotMtpState,
++        first_token: TokenId,
++        first_hidden: Tensor,
++        max_new_tokens: usize,
++        cfg: MtpSampleConfig,
++        committed_tokens: &mut Vec<TokenId>,
++        on_token: F,
++    ) -> Result<MtpDecodeStats, ModelError>
++    where
++        F: FnMut(TokenId) -> bool,
++    {
++        crate::complete_without_yield(self.decode_sampled_streaming_cooperative(
++            model,
++            backend,
++            target_cache,
++            mtp_state,
++            first_token,
++            first_hidden,
++            max_new_tokens,
++            cfg,
++            committed_tokens,
++            on_token,
++            || std::future::ready(true),
++        ))
++    }
++
++    /// Streams decode with a cooperative checkpoint between committed verification batches.
++    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
++    pub async fn decode_sampled_streaming_cooperative<F>(
+         &self,
+         model: &Qwen4MoeModel,
+         backend: &MlxBackend,
+@@ -302,6 +335,7 @@ impl MtpDraftModel {
+         cfg: MtpSampleConfig,
+         committed_tokens: &mut Vec<TokenId>,
+         mut on_token: F,
++        mut checkpoint: impl AsyncFnMut() -> bool,
+     ) -> Result<MtpDecodeStats, ModelError>
+     where
+         F: FnMut(TokenId) -> bool,
+@@ -330,6 +364,9 @@ impl MtpDraftModel {
+         let t_start = Instant::now();
+ 
+         while produced < max_new_tokens {
++            if !checkpoint().await {
++                break;
++            }
+             let remaining = max_new_tokens - produced;
+             if remaining == 1 {
+                 let tv = Instant::now();
+diff --git a/crates/oxil-models/src/qwen4/serving.rs b/crates/oxil-models/src/qwen4/serving.rs
+index 6306c66..74f9dbe 100644
+--- a/crates/oxil-models/src/qwen4/serving.rs
++++ b/crates/oxil-models/src/qwen4/serving.rs
+@@ -5,7 +5,7 @@ use std::time::Instant;
+ 
+ use oxil_backend::{ComputeBackend, MlxBackend, Tensor, TokenId};
+ use oxil_kv::{
+-    CachedChunkEntry, ChunkMatcher, ChunkReuseMode, GdnFileTransition, HypicStore, PreRopeChunk,
++    CachedChunkEntry, ChunkHash, ChunkMatcher, ChunkReuseMode, GdnFileTransition, HypicStore, PreRopeChunk,
+     PrefixBoundarySnapshot,
+ };
+ 
+@@ -17,9 +17,9 @@ use crate::qwen4::dflash::DFlash2DraftModel;
+ use crate::qwen4::dflash_config::DFlashKvRing;
+ use crate::qwen4::hot_mtp::HotMtpState;
+ use crate::qwen4::hypic_gdn_stream::RecordProfiler;
+-use crate::qwen4::hypic_ops::{HypicPrefillReport, empty_report};
++use crate::qwen4::hypic_ops::{HypicPrefillReport, MAX_LIVE_STEP_TOKENS, empty_report};
+ use crate::qwen4::hypic_probe::extract_ple_state;
+-use crate::qwen4::hypic_stream::StreamRecordOpts;
++use crate::qwen4::hypic_stream::{ChunkStreamState, StreamRecordOpts};
+ use crate::qwen4::mtp::{MtpDraftModel, to_i32};
+ 
+ /// Minimum chunk length worth computing GDN affine transition matrices for mid-context stitching.
+@@ -48,14 +48,177 @@ pub struct ServingPrefillOutput {
+     pub ssd_hydrate_ms: f64,
+ }
+ 
++/// Result of starting a chunked serving prefill.
++pub enum ServingPrefillStep {
++    /// Prefill completed immediately (suffix stitch or zero new chunks).
++    Done(Box<ServingPrefillOutput>),
++    /// Prefill is in progress and can be stepped one chunk/sub-step at a time.
++    InProgress(Box<ServingPrefillSession>),
++}
++
++/// Incremental chunked-prefill state that interleaves cleanly with active decode slots.
++pub struct ServingPrefillSession {
++    chunks: Vec<Vec<TokenId>>,
++    hashes: Vec<(ChunkHash, ChunkHash)>,
++    kv_mode: KvQuantMode,
++    seam_tokens: usize,
++    decay_threshold: f32,
++    record_chunks: bool,
++    dflash_tap_start: usize,
++    cache: Qwen4Cache,
++    mtp_state: Option<HotMtpState>,
++    dflash_ring: Option<DFlashKvRing>,
++    report: HypicPrefillReport,
++    prof: RecordProfiler,
++    hydrated: usize,
++    hydrate_ms: f64,
++    recorded_chunks: usize,
++    running_tokens: usize,
++    chunk_idx: usize,
++    chunk_state: Option<ChunkStreamState>,
++    last_hidden: Option<Tensor>,
++}
++
++impl ServingPrefillSession {
++    /// Advances prefill by at most `max_step_tokens` tokens, returning `Some(output)` when done.
++    #[allow(clippy::too_many_lines)]
++    pub fn step(
++        &mut self,
++        model: &Qwen4MoeModel,
++        backend: &MlxBackend,
++        store: &mut HypicStore,
++        mtp: Option<&MtpDraftModel>,
++        dflash: Option<&DFlash2DraftModel>,
++        max_step_tokens: usize,
++    ) -> Result<Option<ServingPrefillOutput>, ModelError> {
++        if self.chunk_idx < self.chunks.len() {
++            let idx = self.chunk_idx;
++            let chunk_tokens = &self.chunks[idx];
++            let is_last = idx + 1 == self.chunks.len();
++            let is_prefix_only = idx == 0
++                || chunk_tokens.len() < MIN_AFFINE_CHUNK_TOKENS
++                || (is_last && chunk_tokens.len() <= self.seam_tokens * 2);
++
++            if self.chunk_state.is_none() {
++                let opts = StreamRecordOpts {
++                    seam_tokens: self.seam_tokens,
++                    is_prefix_only,
++                    decay_threshold: self.decay_threshold,
++                    kv_mode: self.kv_mode,
++                    chunk_start_global: self.running_tokens,
++                };
++                self.chunk_state = Some(ChunkStreamState::new(
++                    model.config.full_attention_layer_count(),
++                    opts,
++                ));
++            }
++
++            let state = self.chunk_state.as_mut().expect("chunk_state initialized");
++            let chunk_done = state.step(
++                model,
++                backend,
++                chunk_tokens,
++                &mut self.cache,
++                mtp.zip(self.mtp_state.as_mut()),
++                dflash
++                    .zip(self.dflash_ring.as_mut())
++                    .map(|(df, ring)| (df, ring, self.dflash_tap_start)),
++                &mut self.prof,
++                max_step_tokens,
++            )?;
++
++            if !chunk_done {
++                return Ok(None);
++            }
++
++            let finished_state = self.chunk_state.take().expect("chunk_state exists");
++            let (hidden, qsa_layers, gdn_layers) =
++                finished_state.finish(backend, &self.cache, &mut self.prof)?;
++            self.running_tokens += chunk_tokens.len();
++            self.report.recomputed_tokens += chunk_tokens.len();
++
++            let should_cache = self.record_chunks
++                && (!is_last || chunk_tokens.len() >= MIN_AFFINE_CHUNK_TOKENS);
++            if should_cache {
++                let (content_hash, chain_hash) = self.hashes[idx];
++                let (ple_conv_state_end, ple_token_history_end) =
++                    extract_ple_state(&self.cache, model.ple_layer_index());
++                let n = chunk_tokens.len();
++                let entry = CachedChunkEntry {
++                    hash: content_hash,
++                    token_len: n,
++                    qsa: PreRopeChunk {
++                        token_len: n,
++                        layers: qsa_layers,
++                    },
++                    gdn: GdnFileTransition {
++                        token_len: n,
++                        layers: gdn_layers,
++                        ple_conv_state_end,
++                        ple_token_history_end,
++                    },
++                };
++                let boundary = PrefixBoundarySnapshot::referencing_chunk(
++                    chain_hash,
++                    self.running_tokens,
++                    content_hash,
++                );
++                store.insert_chunk_checked(entry, Some(boundary))?;
++                self.recorded_chunks += 1;
++                if store.has_ssd_tier() {
++                    let _ = store.evict_ram_to_budget(256 * 1024 * 1024);
++                }
++            }
++            if is_last {
++                self.last_hidden = Some(hidden);
++            }
++            self.chunk_idx += 1;
++            if self.chunk_idx < self.chunks.len() {
++                return Ok(None);
++            }
++        }
++
++        self.cache.materialize(backend)?;
++        if let Some(ms) = self.mtp_state.as_ref() {
++            ms.materialize(backend)?;
++        }
++        if let Some(ring) = self.dflash_ring.as_ref() {
++            ring.materialize(backend)?;
++        }
++        if store.has_ssd_tier() {
++            let _ = store.evict_ram_to_budget(256 * 1024 * 1024);
++        }
++        backend.clear_cache();
++        self.prof.dump(self.running_tokens);
++
++        let final_hidden = self
++            .last_hidden
++            .take()
++            .ok_or_else(|| ModelError::InvalidShape("missing final hidden".into()))?;
++        let cache = std::mem::replace(&mut self.cache, model.new_cache());
++        let mtp_state = self.mtp_state.take();
++        let dflash_ring = self.dflash_ring.take();
++        let report = std::mem::replace(&mut self.report, empty_report(0));
++        let out = model.finish_serving_prefill(
++            backend,
++            &final_hidden,
++            cache,
++            mtp_state,
++            dflash_ring,
++            report,
++            self.hydrated,
++            self.recorded_chunks,
++            self.hydrate_ms,
++        )?;
++        Ok(Some(out))
++    }
++}
++
+ impl Qwen4MoeModel {
+-    /// Adaptive serving prefill wired to tiered `HypicStore`:
+-    /// - Cold prompts: streams and records all chunks (incl. async `NVMe` write when enabled).
+-    /// - Multi-turn prefix extensions: restores cached prefix in `O(1)` and incrementally records
+-    ///   newly appended chunks so subsequent turns hit prefix cache immediately.
+-    /// - Mid-context edits: hydrates SSD chunks and runs `HYPIC-Qwen4` algebraic suffix stitching.
++    /// Starts an adaptive serving prefill that can be stepped incrementally (`ServingPrefillSession`)
++    /// so long prefills do not block active decode slots.
+     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+-    pub fn prefill_for_serving(
++    pub fn begin_serving_prefill(
+         &self,
+         backend: &MlxBackend,
+         model_id: &str,
+@@ -65,7 +228,7 @@ impl Qwen4MoeModel {
+         mtp: Option<&MtpDraftModel>,
+         dflash: Option<&DFlash2DraftModel>,
+         is_cancelled: &dyn Fn() -> bool,
+-    ) -> Result<ServingPrefillOutput, ModelError> {
++    ) -> Result<ServingPrefillStep, ModelError> {
+         if chunks.is_empty() {
+             return Err(ModelError::InvalidShape("chunks must not be empty".into()));
+         }
+@@ -101,7 +264,7 @@ impl Qwen4MoeModel {
+                 ring.advance_skipped_prefix(planned_tokens);
+                 ring
+             });
+-            return self.finish_serving_prefill(
++            return Ok(ServingPrefillStep::Done(Box::new(self.finish_serving_prefill(
+                 backend,
+                 &final_hidden,
+                 cache,
+@@ -111,10 +274,9 @@ impl Qwen4MoeModel {
+                 hydrated,
+                 0,
+                 hydrate_ms,
+-            );
++            )?)));
+         }
+ 
+-        // Pure cold prompt or growing prefix extension: restore `[0..prefix_end]` and record new tail.
+         let t_hyd = Instant::now();
+         let hydrated = if prefix_count > 0 {
+             store.hydrate_for_plan(backend, &plan[..prefix_count])?
+@@ -146,102 +308,60 @@ impl Qwen4MoeModel {
+ 
+         let hashes = ChunkMatcher::compute_hashes(model_id, chunks);
+         let cfg = store.planner_config();
+-        let mut prof = RecordProfiler::from_env();
+-        let mut running_tokens = reused_tokens;
+-        let mut recorded_chunks = 0usize;
+-        let mut last_hidden: Option<Tensor> = None;
+-
+-        for idx in prefix_end..chunks.len() {
+-            let chunk_tokens = chunks[idx];
+-            let (content_hash, chain_hash) = hashes[idx];
+-            let is_last = idx + 1 == chunks.len();
+-            let is_prefix_only = idx == 0
+-                || chunk_tokens.len() < MIN_AFFINE_CHUNK_TOKENS
+-                || (is_last && chunk_tokens.len() <= cfg.seam_tokens * 2);
+-
+-            let (hidden, qsa_layers, gdn_layers) = self.record_chunk_streamed(
+-                backend,
+-                chunk_tokens,
+-                &mut cache,
+-                StreamRecordOpts {
+-                    seam_tokens: cfg.seam_tokens,
+-                    is_prefix_only,
+-                    decay_threshold: cfg.decay_threshold,
+-                    kv_mode,
+-                    chunk_start_global: running_tokens,
+-                },
+-                mtp.zip(mtp_state.as_mut()),
+-                dflash
+-                    .zip(dflash_ring.as_mut())
+-                    .map(|(df, ring)| (df, ring, dflash_tap_start)),
+-                &mut prof,
+-                is_cancelled,
+-            )?;
+-            running_tokens += chunk_tokens.len();
+-            report.recomputed_tokens += chunk_tokens.len();
++        let owned_chunks = chunks.iter().map(|c| c.to_vec()).collect();
++        Ok(ServingPrefillStep::InProgress(Box::new(
++            ServingPrefillSession {
++                chunks: owned_chunks,
++                hashes,
++                kv_mode,
++                seam_tokens: cfg.seam_tokens,
++                decay_threshold: cfg.decay_threshold,
++                record_chunks: planned_tokens >= cfg.min_record_prompt_tokens,
++                dflash_tap_start,
++                cache,
++                mtp_state,
++                dflash_ring,
++                report,
++                prof: RecordProfiler::from_env(),
++                hydrated,
++                hydrate_ms,
++                recorded_chunks: 0,
++                running_tokens: reused_tokens,
++                chunk_idx: prefix_end,
++                chunk_state: None,
++                last_hidden: None,
++            },
++        )))
++    }
+ 
+-            // Skip persisting tiny trailing generation prompts (e.g. `<|im_start|>assistant\n<think>`).
+-            let should_cache = planned_tokens >= cfg.min_record_prompt_tokens
+-                && (!is_last || chunk_tokens.len() >= MIN_AFFINE_CHUNK_TOKENS);
+-            if should_cache {
+-                let (ple_conv_state_end, ple_token_history_end) =
+-                    extract_ple_state(&cache, self.ple_layer_index());
+-                let n = chunk_tokens.len();
+-                let entry = CachedChunkEntry {
+-                    hash: content_hash,
+-                    token_len: n,
+-                    qsa: PreRopeChunk {
+-                        token_len: n,
+-                        layers: qsa_layers,
+-                    },
+-                    gdn: GdnFileTransition {
+-                        token_len: n,
+-                        layers: gdn_layers,
+-                        ple_conv_state_end,
+-                        ple_token_history_end,
+-                    },
+-                };
+-                let boundary = PrefixBoundarySnapshot::referencing_chunk(
+-                    chain_hash,
+-                    running_tokens,
+-                    content_hash,
+-                );
+-                store.insert_chunk_checked(entry, Some(boundary))?;
+-                recorded_chunks += 1;
+-                if store.has_ssd_tier() {
+-                    let _ = store.evict_ram_to_budget(256 * 1024 * 1024);
++    /// Adaptive serving prefill wired to tiered `HypicStore`:
++    /// - Cold prompts: streams and records all chunks (incl. async `NVMe` write when enabled).
++    /// - Multi-turn prefix extensions: restores cached prefix in `O(1)` and incrementally records
++    ///   newly appended chunks so subsequent turns hit prefix cache immediately.
++    /// - Mid-context edits: hydrates SSD chunks and runs `HYPIC-Qwen4` algebraic suffix stitching.
++    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
++    pub fn prefill_for_serving(
++        &self,
++        backend: &MlxBackend,
++        model_id: &str,
++        chunks: &[&[TokenId]],
++        store: &mut HypicStore,
++        kv_mode: KvQuantMode,
++        mtp: Option<&MtpDraftModel>,
++        dflash: Option<&DFlash2DraftModel>,
++        is_cancelled: &dyn Fn() -> bool,
++    ) -> Result<ServingPrefillOutput, ModelError> {
++        match self.begin_serving_prefill(backend, model_id, chunks, store, kv_mode, mtp, dflash, is_cancelled)? {
++            ServingPrefillStep::Done(output) => Ok(*output),
++            ServingPrefillStep::InProgress(mut state) => loop {
++                if is_cancelled() {
++                    return Err(ModelError::Cancelled);
+                 }
+-            }
+-            if is_last {
+-                last_hidden = Some(hidden);
+-            }
+-        }
+-        cache.materialize(backend)?;
+-        if let Some(ms) = mtp_state.as_ref() {
+-            ms.materialize(backend)?;
+-        }
+-        if let Some(ring) = dflash_ring.as_ref() {
+-            ring.materialize(backend)?;
+-        }
+-        if store.has_ssd_tier() {
+-            let _ = store.evict_ram_to_budget(256 * 1024 * 1024);
++                if let Some(output) = state.step(self, backend, store, mtp, dflash, MAX_LIVE_STEP_TOKENS)? {
++                    return Ok(output);
++                }
++            },
+         }
+-        backend.clear_cache();
+-        prof.dump(running_tokens);
+-
+-        let final_hidden =
+-            last_hidden.ok_or_else(|| ModelError::InvalidShape("missing final hidden".into()))?;
+-        self.finish_serving_prefill(
+-            backend,
+-            &final_hidden,
+-            cache,
+-            mtp_state,
+-            dflash_ring,
+-            report,
+-            hydrated,
+-            recorded_chunks,
+-            hydrate_ms,
+-        )
+     }
+ 
+     #[allow(clippy::too_many_arguments)]
+diff --git a/crates/oxil-server/src/main.rs b/crates/oxil-server/src/main.rs
+index e1ff4dd..ffea32c 100644
+--- a/crates/oxil-server/src/main.rs
++++ b/crates/oxil-server/src/main.rs
+@@ -77,6 +77,10 @@ struct Cli {
+     #[arg(long, default_value_t = 600)]
+     idle_unload_secs: u64,
+ 
++    /// Co-operatively interleave decode for up to four requests on the Metal worker.
++    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=4))]
++    decode_slots: u8,
++
+     /// Permit local filesystem / `file://` media paths even when binding a non-loopback address.
+     #[arg(long, default_value_t = false)]
+     allow_local_media: bool,
+@@ -414,6 +418,7 @@ async fn run_server(cli: Cli) -> Result<(), Box<dyn Error>> {
+             memory_guard: memory_guard.clone(),
+             expert_offload: live,
+             idle_unload_secs: cli.idle_unload_secs,
++            decode_slots: usize::from(cli.decode_slots),
+         })?;
+         let info_meta = eng.model_info();
+         info!(
