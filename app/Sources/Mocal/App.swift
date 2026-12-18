@@ -245,7 +245,7 @@ final class Store: ObservableObject {
         case .ok: break
         }
         setup = .starting
-        await engine.start(executable: Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/oxil-server"),
+        await engine.start(executable: Engine.bundledExecutable(),
                            modelDir: ModelDownloader.directory(of: m, in: models),
                            cacheDir: Self.support.appendingPathComponent("cache", isDirectory: true))
         if engine.state == .ready {

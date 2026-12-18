@@ -14,6 +14,17 @@ final class Engine: ObservableObject {
 
     var endpoint: String { "http://127.0.0.1:\(port)/v1" }
 
+    /// macOS 27 and newer run the engine built with MLX's Neural Accelerator kernels (they need that
+    /// OS and are faster on M5-class chips); every supported older macOS runs the base engine.
+    nonisolated static func bundledExecutable(in bundle: URL = Bundle.main.bundleURL,
+                                              os: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion,
+                                              fileManager: FileManager = .default) -> URL {
+        let helpers = bundle.appendingPathComponent("Contents/Helpers")
+        let accelerated = helpers.appendingPathComponent("oxil-server-nax")
+        if os.majorVersion >= 27, fileManager.isExecutableFile(atPath: accelerated.path) { return accelerated }
+        return helpers.appendingPathComponent("oxil-server")
+    }
+
     func start(executable: URL, modelDir: URL, cacheDir: URL) async {
         guard state == .stopped || { if case .failed = state { return true } else { return false } }() else { return }
         state = .starting
@@ -63,7 +74,7 @@ final class Engine: ObservableObject {
     private static func stopStale(_ executable: URL) {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
-        p.arguments = ["-U", "\(getuid())", "-f", "^" + NSRegularExpression.escapedPattern(for: executable.path) + " "]
+        p.arguments = ["-U", "\(getuid())", "-f", "^" + NSRegularExpression.escapedPattern(for: executable.deletingLastPathComponent().path) + "/oxil-server(-nax)? "]
         try? p.run()
         p.waitUntilExit()
     }

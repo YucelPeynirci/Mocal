@@ -5,7 +5,7 @@
 | Mocal | GPL-3.0-only | this repository |
 | ZeroStack with local patches | GPL-3.0-only | https://github.com/gi-dellav/zerostack at the commit pinned in `scripts/build-zerostack.sh` |
 | Oxil with local patches | Apache-2.0 | https://github.com/zach0028/oxil at the commit pinned in `scripts/build-oxil.sh` |
-| MLX 0.32.5 including the in-tree JACCL library and Metal kernels | MIT | https://github.com/ml-explore/mlx/tree/v0.32.5 |
+| MLX 0.32.5 including its Metal kernels (and, in the macOS 27+ variant only, the in-tree JACCL library) | MIT | https://github.com/ml-explore/mlx/tree/v0.32.5 |
 | metal-cpp 26 (MLX build input) | Apache-2.0 | https://developer.apple.com/metal/cpp/files/metal-cpp_26.zip |
 | Qwen4-35B-A3B-oQ3e-mtp (separate download) | Apache-2.0 per the model card | pinned model revision in `release/model-manifest.json` |
 
