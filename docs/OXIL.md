@@ -138,3 +138,23 @@ A 32 GB Apple Silicon Mac ran the fixed Qwen4 Q3 checkpoint from its existing re
 | Native memory pressure / swap delta / swapouts | Normal / 0 MiB / 0 MiB | Normal / 0 MiB / 0 MiB |
 
 The fresh coding run restored 32 → 96 → 160 → 224 → 256 slots at request start in 705, 549, 792 and 2,082 ms. Under the competing workload, the final 224 → 256 attempt logged an incomplete restore after 2,734 ms. Disk byte counts are per-process macOS accounting, with cache effects and separate machine-wide swap observations. No sustained headroom target, real Hard pressure or smaller physical Mac was exercised. The 6 GiB floor remains provisional. See [task checks](ZEROSTACK.md#real-coding-and-terminal-acceptance).
+
+## Patch 0007: faster expert recency decay
+
+**Question.** At a fixed slot budget, can a different replacement score keep better experts resident? A miss cannot be bypassed (the expert must be in a slot to run), so only the choice of victim can change.
+
+**Method.** A test-only build (not shipped) logged each routed layer step's expert ids from real Qwen4 runs (two workloads of four prompts, each run twice, 160 tokens, temperature 0; 29.5K and similar layer steps, 40 layers). A replay of the existing policy against that log reproduced the engine's own per-request counters (104,273 simulated versus 104,256 logged misses at 64 slots), so candidate policies could be compared offline on identical routing: pure LRU, pure LFU, six decay rates, count-capped and unit weights, and combinations.
+
+**Finding.** The longest memory was the worst. Pure LFU missed 15% more than the old LRFU (decay 0.015) and shorter memory missed less; the gain flattened between 0.15 and 0.5. Replayed misses versus the old policy with decay 0.15: 32 slots -10.7%, 64 -16.8%, 96 -19.5%, 128 -17.0% (first workload); 48 -16.9%, 96 -21.9% (second, independent workload). Capping prefill token counts added at most 1-2% and was not adopted. The change is the single constant `LRFU_LAMBDA` 0.015 -> 0.15 (half-life about 67 -> 6.7 forward steps). No new state, thread, telemetry, prefetch or disk write; the batched reads, eviction ladder and slot growth/shrink code are untouched.
+
+**Real engine A/B** (same prompts, seed and pinned slot count, fresh engine and SSD cache per run, OS page cache warm, 8 requests):
+
+| Slots | Misses (old / new) | MiB read | Miss stall | Mean decode tok/s |
+|---|---|---|---|---|
+| 32 | 161,703 / 142,330 (-12%) | 212,232 / 186,802 | 28.0 s / 24.1 s | 20.9 / 22.3 (+7%) |
+| 64 | 104,256 / 85,204 (-18%) | 136,832 / 111,827 | 19.8 s / 16.2 s | 24.5 / 26.7 (+9%), reproduced in a second pair |
+| 192 | 16,920 / 17,018 (+0.6%) | 22,203 / 22,332 | 7.7 s / 8.6 s | 34.5 / 34.5 |
+
+Counters are exactly reproducible run to run, and the 64-slot reduction matches the replay (-16.8% predicted, -18.3% measured). With a 15 GiB incompressible competing allocation held during the 64-slot run (OS page cache for the checkpoint squeezed out, pressure level 1, swap unchanged), misses and bytes read still fell 18% but throughput did not change (10.3 / 10.2 tok/s, repeated in reverse order with 10.2 / 10.1), so under that contention the gain is only the lower logical read volume, not speed. Physical SSD reads were not measured separately.
+
+**Output equivalence.** Not bit-identical at small tiers: at 32 and 64 slots some temperature-0 outputs diverge in wording (both correct on the arithmetic prompt), while at 192 slots every output hash is identical. The same holds for the old policy: changing only the slot count (64 versus 96 versus 192) already changes most outputs, because steps routing to more unique experts than slots are summed in groups whose composition depends on what is resident, and floating-point accumulation order differs. Quality equivalence beyond the checked prompts was not measured (no logits comparison). Parity of slot rotation and full restore still passes on Metal (3 unit tests). Normal fully resident operation does not use the score, and a full-model run stayed at 36 tok/s decode with correct recall. Live-sized competition runs are not comparable between binaries because the engine chooses its own slot count from live headroom (one pair ended with 7 and one with 4 GiB more resident).

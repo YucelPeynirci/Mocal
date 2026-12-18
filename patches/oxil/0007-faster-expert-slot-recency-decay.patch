@@ -1,0 +1,15 @@
+--- a/crates/oxil-models/src/qwen4/expert_slots.rs
++++ b/crates/oxil-models/src/qwen4/expert_slots.rs
+@@ -178,8 +178,10 @@
+ /// Most experts read and uploaded per slot-write batch.
+ const WRITE_BATCH: usize = 16;
+ 
+-/// LRFU decay factor: balances recency and frequency (`half-life ≈ 67` forward steps).
+-const LRFU_LAMBDA: f32 = 0.015;
++/// LRFU decay factor: balances recency and frequency (`half-life ≈ 6.7` forward steps).
++/// Routing on the default model is dominated by short-term locality: replaying recorded routing
++/// at 32-128 slots, 0.15 missed 11-22% less than the earlier 0.015 (see docs/OXIL.md).
++const LRFU_LAMBDA: f32 = 0.15;
+ 
+ #[inline]
+ fn lrfu_decay(dt: u64) -> f32 {
