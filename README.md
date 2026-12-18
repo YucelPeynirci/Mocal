@@ -1,6 +1,16 @@
 # Mocal
 
-A minimal native AI agent for Apple Silicon Macs, designed for anyone, including students with no local AI experience. Open a folder, chat and let the agent work on local files and run commands.
+**A local Qwen4 coding and file agent for Apple Silicon Macs that is built to stay out of your Mac's way.** Open a folder, chat, and the agent reads and edits your files and runs commands, with no cloud, no account and no settings. A 35B-parameter model normally wants a big chunk of your RAM and makes the whole Mac sluggish. Mocal is tuned so that it does not.
+
+## Why it is light on memory
+
+- **Fixed, tuned model.** Qwen4-35B-A3B (a mixture-of-experts model: only about 3B parameters work per token) at 3-bit quantization with multi-token prediction. There is nothing to choose or misconfigure.
+- **Experts are loaded on demand.** The engine keeps only the experts that are currently useful in RAM and reads the rest from SSD, so the working set can be far smaller than the model file.
+- **It follows live memory pressure, not installed RAM.** Mocal watches what macOS reports as usable now. When you open other apps it gives memory back step by step, and takes it again when there is room. It does not fight other apps and avoids swap and needless SSD writes.
+- **One shared engine.** All folder tabs use a single model process, not one per chat.
+- **Quits fully.** Closing the window stops the engine and agents; nothing keeps running in the background.
+
+Measured on one Apple M6 Mac with 32 GiB (short tests, not a benchmark suite): about 37 tokens/s with the model fully resident (16.5 GiB) and about 29 tokens/s when limited to a 7 GiB footprint. Results on other Macs, including 8 GB machines, are not verified yet; see [docs/RELEASE.md](docs/RELEASE.md) for what is and is not tested.
 
 **Status:** Early development. The [published pre-releases](https://github.com/YucelPeynirci/Mocal/releases) are for friends and testers.
 
