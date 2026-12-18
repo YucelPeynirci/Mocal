@@ -179,3 +179,9 @@ Patch 0010 follows the Darwin swap-out counter. Recent writes above 1 GiB of occ
 An optional native supervisor can start the loopback server with `--external-reserve-bytes N` and update commitments with `POST /v1/memory/reservation` and a JSON `reserve_bytes` field. Oxil includes these bytes in live admission, expert growth and hot-cache sizing. The update records a commitment for Oxil's next pressure check. Browser-origin writes are rejected. The app continues to use its default standalone configuration.
 
 Validation on macOS 27.2.1: 39 engine tests and 15 server tests passed. The existing 3 GiB allocation test was skipped. An isolated discovery server verified the opt-in API, hard pressure from an excessive reservation, release, browser rejection and rejection of non-loopback configuration.
+
+## Patch 0011: optional minimum prompt length for HYPIC recording
+
+`--min-record-prompt-tokens N` skips recording new text-serving chunks from prompts shorter than `N` while preserving live conversation KV and reuse of existing cached entries. The default of zero retains the standalone behavior.
+
+A real Qwen4 test with an isolated SSD cache and 64 expert slots used three 43–44 token prompts and one longer prompt. With the default, the short prompts created four chunk files. With a 256-token threshold, they created zero, and the longer prompt still created two. Both runs produced zero swap writes.
