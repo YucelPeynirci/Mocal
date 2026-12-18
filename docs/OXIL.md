@@ -185,3 +185,13 @@ Validation on macOS 27.2.1: 39 engine tests and 15 server tests passed. The exis
 `--min-record-prompt-tokens N` skips recording new text-serving chunks from prompts shorter than `N` while preserving live conversation KV and reuse of existing cached entries. The default of zero retains the standalone behavior.
 
 A real Qwen4 test with an isolated SSD cache and 64 expert slots used three 43–44 token prompts and one longer prompt. With the default, the short prompts created four chunk files. With a 256-token threshold, they created zero, and the longer prompt still created two. Both runs produced zero swap writes.
+
+## Patch 0012: stop text prefill after a streaming client disconnects
+
+Text-serving prefill checks the existing request cancellation token between GPU
+steps and cached chunks. A submitted GPU step finishes before the worker can
+cancel. The worker drops the partial turn and services the next request.
+
+In a Qwen4 test at 64 expert slots, the next short request completed 4.91 s
+after disconnecting a long text stream, versus 17.10 s on the previous engine.
+Neither run wrote to swap. The test covered cold text prefill.

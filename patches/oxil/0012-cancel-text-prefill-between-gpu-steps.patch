@@ -1,0 +1,417 @@
+diff --git a/crates/oxil-models/src/lib.rs b/crates/oxil-models/src/lib.rs
+--- a/crates/oxil-models/src/lib.rs
++++ b/crates/oxil-models/src/lib.rs
+@@ -68,6 +68,10 @@
+ /// Errors encountered while reading, validating, or running model checkpoints.
+ #[derive(Debug, Error)]
+ pub enum ModelError {
++    /// The caller cancelled model execution.
++    #[error("model execution cancelled")]
++    Cancelled,
++
+     /// Failed to read `config.json` or index file from disk.
+     #[error("failed to read model config at {path}: {source}")]
+     ConfigIo {
+diff --git a/crates/oxil-models/src/qwen4/hypic_stream.rs b/crates/oxil-models/src/qwen4/hypic_stream.rs
+--- a/crates/oxil-models/src/qwen4/hypic_stream.rs
++++ b/crates/oxil-models/src/qwen4/hypic_stream.rs
+@@ -43,6 +43,7 @@
+         mut mtp_ctx: Option<(&MtpDraftModel, &mut HotMtpState)>,
+         mut dflash_ctx: Option<(&DFlash2DraftModel, &mut DFlashKvRing, usize)>,
+         prof: &mut RecordProfiler,
++        is_cancelled: &dyn Fn() -> bool,
+     ) -> Result<(Tensor, Vec<QsaLayerChunk>, Vec<GdnLayerTransition>), ModelError> {
+         let StreamRecordOpts {
+             seam_tokens,
+@@ -60,6 +61,9 @@
+         let mut offset = 0usize;
+         let mut sub_idx = 0usize;
+         while offset < chunk_tokens.len() {
++            if is_cancelled() {
++                return Err(ModelError::Cancelled);
++            }
+             let end = (offset + MAX_LIVE_STEP_TOKENS).min(chunk_tokens.len());
+             let sub_toks = &chunk_tokens[offset..end];
+             let sub_opts = CaptureOptions {
+diff --git a/crates/oxil-models/src/qwen4/serving.rs b/crates/oxil-models/src/qwen4/serving.rs
+--- a/crates/oxil-models/src/qwen4/serving.rs
++++ b/crates/oxil-models/src/qwen4/serving.rs
+@@ -64,6 +64,7 @@
+         kv_mode: KvQuantMode,
+         mtp: Option<&MtpDraftModel>,
+         dflash: Option<&DFlash2DraftModel>,
++        is_cancelled: &dyn Fn() -> bool,
+     ) -> Result<ServingPrefillOutput, ModelError> {
+         if chunks.is_empty() {
+             return Err(ModelError::InvalidShape("chunks must not be empty".into()));
+@@ -87,7 +88,7 @@
+             let hydrated = store.hydrate_for_plan(backend, &plan)?;
+             let hydrate_ms = t_hyd.elapsed().as_secs_f64() * 1_000.0;
+             let (final_hidden, cache, report) =
+-                self.prefill_with_hypic_hidden(backend, model_id, chunks, store, kv_mode)?;
++                self.prefill_with_hypic_hidden(backend, model_id, chunks, store, kv_mode, is_cancelled)?;
+             cache.materialize(backend)?;
+             if store.has_ssd_tier() {
+                 let _ = store.evict_ram_to_budget(256 * 1024 * 1024);
+@@ -174,6 +175,7 @@
+                     .zip(dflash_ring.as_mut())
+                     .map(|(df, ring)| (df, ring, dflash_tap_start)),
+                 &mut prof,
++                is_cancelled,
+             )?;
+             running_tokens += chunk_tokens.len();
+             report.recomputed_tokens += chunk_tokens.len();
+diff --git a/crates/oxil-models/src/qwen4/hot_session.rs b/crates/oxil-models/src/qwen4/hot_session.rs
+--- a/crates/oxil-models/src/qwen4/hot_session.rs
++++ b/crates/oxil-models/src/qwen4/hot_session.rs
+@@ -42,7 +42,7 @@
+             ));
+         }
+         cache.reserve_tokens(backend, &self.config, reserve_total_tokens)?;
+-        let h = self.forward_delta_slice(backend, delta_tokens, 0, cache, None, None)?;
++        let h = self.forward_delta_slice(backend, delta_tokens, 0, cache, None, None, &|| false)?;
+         self.finalize_hot_hidden(backend, &h, cache, None, None)
+     }
+
+@@ -62,6 +62,7 @@
+         store: &mut HypicStore,
+         kv_mode: KvQuantMode,
+         reserve_total_tokens: usize,
++        is_cancelled: &dyn Fn() -> bool,
+     ) -> Result<(Tensor, Tensor, usize), ModelError> {
+         let total_tokens: usize = chunks.iter().map(|c| c.len()).sum();
+         if matched_tokens >= total_tokens {
+@@ -86,6 +87,9 @@
+         let mut pending_start = 0usize;
+
+         for (idx, chunk) in chunks.iter().enumerate() {
++            if is_cancelled() {
++                return Err(ModelError::Cancelled);
++            }
+             let chunk_start = cursor;
+             let chunk_end = cursor + chunk.len();
+             cursor = chunk_end;
+@@ -111,6 +115,7 @@
+                         &mut mtp_ctx,
+                         &mut dflash_ctx,
+                         dflash_tap_start,
++                        is_cancelled,
+                     )?;
+                 }
+                 let can_chain = idx == 0 || store.has_chain(hashes[idx - 1].1);
+@@ -132,6 +137,7 @@
+                         .as_mut()
+                         .map(|(d, r)| (*d, &mut **r, dflash_tap_start)),
+                     &mut prof,
++                    is_cancelled,
+                 )?;
+                 let (ple_conv_state_end, ple_token_history_end) =
+                     extract_ple_state(cache, self.ple_layer_index());
+@@ -184,6 +190,7 @@
+                         &mut mtp_ctx,
+                         &mut dflash_ctx,
+                         dflash_tap_start,
++                        is_cancelled,
+                     )?);
+                 }
+                 // Coalesce consecutive unrecorded delta chunks into a contiguous forward pass.
+@@ -202,6 +209,7 @@
+                 &mut mtp_ctx,
+                 &mut dflash_ctx,
+                 dflash_tap_start,
++                is_cancelled,
+             )?);
+         }
+
+@@ -224,6 +232,7 @@
+         mtp_ctx: &mut Option<(&MtpDraftModel, &mut HotMtpState)>,
+         dflash_ctx: &mut Option<(&DFlash2DraftModel, &mut DFlashKvRing)>,
+         dflash_tap_start: usize,
++        is_cancelled: &dyn Fn() -> bool,
+     ) -> Result<Tensor, ModelError> {
+         let h = self.forward_delta_slice(
+             backend,
+@@ -234,6 +243,7 @@
+             dflash_ctx
+                 .as_mut()
+                 .map(|(d, r)| (*d, &mut **r, dflash_tap_start)),
++            is_cancelled,
+         )?;
+         pending.clear();
+         Ok(h)
+@@ -247,10 +257,14 @@
+         cache: &mut Qwen4Cache,
+         mut mtp_ctx: Option<(&MtpDraftModel, &mut HotMtpState)>,
+         mut dflash_ctx: Option<(&DFlash2DraftModel, &mut DFlashKvRing, usize)>,
++        is_cancelled: &dyn Fn() -> bool,
+     ) -> Result<Tensor, ModelError> {
+         let mut offset = 0usize;
+         let mut last_chunk_hidden: Option<Tensor> = None;
+         while offset < tokens.len() {
++            if is_cancelled() {
++                return Err(ModelError::Cancelled);
++            }
+             let end = (offset + MAX_LIVE_STEP_TOKENS).min(tokens.len());
+             let sub_toks = &tokens[offset..end];
+             let sub_end_global = slice_start_global + end;
+diff --git a/crates/oxil-models/src/qwen4/hypic.rs b/crates/oxil-models/src/qwen4/hypic.rs
+--- a/crates/oxil-models/src/qwen4/hypic.rs
++++ b/crates/oxil-models/src/qwen4/hypic.rs
+@@ -28,6 +28,7 @@
+     store: &'a HypicStore,
+     cache: &'a mut Qwen4Cache,
+     report: &'a mut HypicPrefillReport,
++    is_cancelled: &'a dyn Fn() -> bool,
+ }
+
+ impl Qwen4MoeModel {
+@@ -86,6 +87,7 @@
+                 None,
+                 None,
+                 &mut prof,
++                &|| false,
+             )?;
+             total_tokens += chunk_tokens.len();
+
+@@ -183,7 +185,7 @@
+         kv_mode: KvQuantMode,
+     ) -> Result<(Tensor, Qwen4Cache, HypicPrefillReport), ModelError> {
+         let (final_hidden, cache, report) =
+-            self.prefill_with_hypic_hidden(backend, model_id, chunks, store, kv_mode)?;
++            self.prefill_with_hypic_hidden(backend, model_id, chunks, store, kv_mode, &|| false)?;
+         let logits = self.logits_for_last_token(backend, &final_hidden)?;
+         Ok((logits, cache, report))
+     }
+@@ -195,6 +197,7 @@
+         chunks: &[&[TokenId]],
+         store: &HypicStore,
+         kv_mode: KvQuantMode,
++        is_cancelled: &dyn Fn() -> bool,
+     ) -> Result<(Tensor, Qwen4Cache, HypicPrefillReport), ModelError> {
+         if chunks.is_empty() {
+             return Err(ModelError::InvalidShape("chunks must not be empty".into()));
+@@ -219,11 +222,15 @@
+             store,
+             cache: &mut cache,
+             report: &mut report,
++            is_cancelled,
+         };
+         let mut idx = prefix_end;
+         let mut last_hidden: Option<Tensor> = None;
+
+         while idx < plan.len() {
++            if is_cancelled() {
++                return Err(ModelError::Cancelled);
++            }
+             match plan[idx].mode {
+                 ChunkReuseMode::FullPrefill => {
+                     let (mut live_tokens, full_end) = collect_full_run(&plan, chunks, idx);
+@@ -303,7 +310,7 @@
+         ctx: &mut HypicExecCtx<'_>,
+         tokens: &[TokenId],
+     ) -> Result<Tensor, ModelError> {
+-        let hidden = self.run_live_chunked(ctx.backend, tokens, ctx.cache)?;
++        let hidden = self.run_live_chunked(ctx.backend, tokens, ctx.cache, ctx.is_cancelled)?;
+         ctx.report.recomputed_tokens += tokens.len();
+         Ok(hidden)
+     }
+@@ -317,7 +324,7 @@
+         seam_entry: &CachedChunkEntry,
+     ) -> Result<SeamOutcome, ModelError> {
+         let (hidden, obs) =
+-            self.run_coalesced_seam(ctx.backend, live_tokens, seam_tokens, seam_entry, ctx.cache)?;
++            self.run_coalesced_seam(ctx.backend, live_tokens, seam_tokens, seam_entry, ctx.cache, ctx.is_cancelled)?;
+         ctx.report.recomputed_tokens += live_tokens.len();
+         ctx.report.seam_tokens_executed += seam_tokens;
+         record_drift(ctx.report, &obs);
+@@ -337,6 +344,7 @@
+                 &ctx.chunks[seam_chunk_idx + 1..],
+                 ctx.cache,
+                 &mut ctx.report.recomputed_tokens,
++                ctx.is_cancelled,
+             )?;
+             Ok(SeamOutcome::ExactFallback { hidden })
+         }
+diff --git a/crates/oxil-models/src/qwen4/hypic_ops.rs b/crates/oxil-models/src/qwen4/hypic_ops.rs
+--- a/crates/oxil-models/src/qwen4/hypic_ops.rs
++++ b/crates/oxil-models/src/qwen4/hypic_ops.rs
+@@ -214,10 +214,14 @@
+         seam_tokens: usize,
+         cached_next: &CachedChunkEntry,
+         cache: &mut Qwen4Cache,
++        is_cancelled: &dyn Fn() -> bool,
+     ) -> Result<(Tensor, DriftObservation), ModelError> {
+         let split_at = tokens.len().saturating_sub(MAX_LIVE_STEP_TOKENS);
+         if split_at > 0 {
+-            let _ = self.run_live_chunked(backend, &tokens[..split_at], cache)?;
++            let _ = self.run_live_chunked(backend, &tokens[..split_at], cache, is_cancelled)?;
++        }
++        if is_cancelled() {
++            return Err(ModelError::Cancelled);
+         }
+         let tail = &tokens[split_at..];
+         let (hidden, live_qsa, _) = self.forward_hidden_capturing(
+@@ -363,10 +367,14 @@
+         backend: &MlxBackend,
+         tokens: &[TokenId],
+         cache: &mut Qwen4Cache,
++        is_cancelled: &dyn Fn() -> bool,
+     ) -> Result<Tensor, ModelError> {
+         let mut offset = 0usize;
+         let mut last = None;
+         while offset < tokens.len() {
++            if is_cancelled() {
++                return Err(ModelError::Cancelled);
++            }
+             let end = (offset + MAX_LIVE_STEP_TOKENS).min(tokens.len());
+             let (h, _) = self.forward_hidden(backend, &tokens[offset..end], cache, 0)?;
+             if end < tokens.len() {
+@@ -385,14 +393,15 @@
+         remaining_chunks: &[&[TokenId]],
+         cache: &mut Qwen4Cache,
+         recomputed_tokens: &mut usize,
++        is_cancelled: &dyn Fn() -> bool,
+     ) -> Result<Tensor, ModelError> {
+         let mut last = None;
+         if !remainder_first.is_empty() {
+-            last = Some(self.run_live_chunked(backend, remainder_first, cache)?);
++            last = Some(self.run_live_chunked(backend, remainder_first, cache, is_cancelled)?);
+             *recomputed_tokens += remainder_first.len();
+         }
+         for &chunk in remaining_chunks {
+-            last = Some(self.run_live_chunked(backend, chunk, cache)?);
++            last = Some(self.run_live_chunked(backend, chunk, cache, is_cancelled)?);
+             *recomputed_tokens += chunk.len();
+         }
+         last.ok_or_else(|| ModelError::InvalidShape("empty exact suffix fallback".into()))
+diff --git a/crates/oxil-engine/src/hot_prefill.rs b/crates/oxil-engine/src/hot_prefill.rs
+--- a/crates/oxil-engine/src/hot_prefill.rs
++++ b/crates/oxil-engine/src/hot_prefill.rs
+@@ -82,6 +82,7 @@
+     chunks: &[Vec<TokenId>],
+     flat_tokens: &[TokenId],
+     max_tokens: usize,
++    is_cancelled: &dyn Fn() -> bool,
+ ) -> Result<PrefillRun, EngineError> {
+     let chunk_refs: Vec<&[TokenId]> = chunks.iter().map(Vec::as_slice).collect();
+     let reserve_total =
+@@ -109,6 +110,7 @@
+                     0,
+                     "hot_live",
+                     None,
++                    is_cancelled,
+                 );
+             }
+             PoolDecision::HotRewind {
+@@ -149,6 +151,7 @@
+                     rewind_tokens,
+                     "hot_rewind",
+                     Some(lcp),
++                    is_cancelled,
+                 );
+             }
+             PoolDecision::Miss {
+@@ -164,7 +167,7 @@
+         };
+
+     let prefill =
+-        model.prefill_for_serving(backend, model_id, &chunk_refs, store, kv_mode, mtp, dflash)?;
++        model.prefill_for_serving(backend, model_id, &chunk_refs, store, kv_mode, mtp, dflash, is_cancelled)?;
+     let cache_mode = if preserve_existing_hot {
+         "parked_side"
+     } else if prefill.report.stitched_tokens > 0 {
+@@ -334,6 +337,7 @@
+     hot_rewind_tokens: usize,
+     cache_mode: &'static str,
+     diverged_at: Option<usize>,
++    is_cancelled: &dyn Fn() -> bool,
+ ) -> Result<PrefillRun, EngineError> {
+     let (logits, last_hidden, recorded) = model.prefill_hot_delta_recording(
+         backend,
+@@ -346,6 +350,7 @@
+         store,
+         kv_mode,
+         reserve_total,
++        is_cancelled,
+     )?;
+     Ok(PrefillRun {
+         logits,
+diff --git a/crates/oxil-engine/src/media_cache.rs b/crates/oxil-engine/src/media_cache.rs
+--- a/crates/oxil-engine/src/media_cache.rs
++++ b/crates/oxil-engine/src/media_cache.rs
+@@ -226,6 +226,7 @@
+     hot_pool: &mut HotSessionPool,
+     prep: &PreparedMultimodal,
+     max_tokens: usize,
++    is_cancelled: &dyn Fn() -> bool,
+ ) -> Result<PrefillRun, EngineError> {
+     let chunk_refs: Vec<&[TokenId]> = prep.chunks.iter().map(Vec::as_slice).collect();
+     let reserve_total =
+@@ -256,6 +257,7 @@
+                         0,
+                         "hot_live",
+                         None,
++                        is_cancelled,
+                     );
+                 }
+                 let (logits, last_hidden) = model.prefill_multimodal(
+@@ -329,6 +331,7 @@
+                         rewind_tokens,
+                         "hot_rewind",
+                         Some(lcp),
++                        is_cancelled,
+                     );
+                 }
+                 let (logits, last_hidden) = model.prefill_multimodal(
+diff --git a/crates/oxil-engine/src/worker.rs b/crates/oxil-engine/src/worker.rs
+--- a/crates/oxil-engine/src/worker.rs
++++ b/crates/oxil-engine/src/worker.rs
+@@ -10,7 +10,7 @@
+
+ use oxil_backend::{ByteBudget, ComputeBackend};
+ use oxil_models::{
+-    MediaConfig, ProcessedMedia, VisionConfig, apply_preserve_thinking, collect_message_media,
++    MediaConfig, ModelError, ProcessedMedia, VisionConfig, apply_preserve_thinking, collect_message_media,
+ };
+ use tokio::sync::{Semaphore, mpsc, oneshot};
+
+@@ -461,6 +461,7 @@
+     }
+
+     let t_pre = Instant::now();
++    let is_cancelled = || req.cancel.is_cancelled();
+     let mut prefill = match mm_prep.as_ref() {
+         Some(prep) => run_multimodal_prefill(
+             &rt.backend,
+@@ -473,7 +474,8 @@
+             &mut rt.hot_pool,
+             prep,
+             max_tokens,
+-        )?,
++            &is_cancelled,
++        ),
+         None => run_adaptive_prefill(
+             &rt.backend,
+             &rt.model,
+@@ -486,8 +488,19 @@
+             &chunks,
+             &flat_tokens,
+             max_tokens,
+-        )?,
+-    };
++            &is_cancelled,
++        ),
++    }
++    .map_err(|err| match err {
++        EngineError::Model(ModelError::Cancelled) => {
++            tracing::debug!(request = ?req.id, "prefill cancelled");
++            EngineError::Cancelled(req.id)
++        }
++        other => other,
++    })?;
++    if is_cancelled() {
++        return Err(EngineError::Cancelled(req.id));
++    }
+     let (prefill_ms, ssd_hydrate_ms) = (
+         t_pre.elapsed().as_secs_f64() * 1_000.0,
+         prefill.ssd_hydrate_ms,
