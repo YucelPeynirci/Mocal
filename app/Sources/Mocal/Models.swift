@@ -401,6 +401,7 @@ struct AgentSettings {
         model = "\(model)"
         reasoning = "\(reasoning.rawValue)"
         enable-exa-mcp = false
+        deny_repeated_reads = true
         \(window)
         [custom_providers.local]
         provider_type = "openai"

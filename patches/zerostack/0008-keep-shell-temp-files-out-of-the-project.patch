@@ -1,0 +1,48 @@
+--- a/src/sandbox.rs
++++ b/src/sandbox.rs
+@@ -518,7 +518,7 @@
+ (allow file-read*
+     (subpath "/System/Library") (subpath "/usr/lib") (subpath "/usr/share")
+     (subpath "/bin") (subpath "/usr/bin") (literal "/dev/null") (literal "/dev/urandom")
+-    (subpath (param "PROJECT")) (subpath (param "DEVROOT"))
++    (subpath (param "PROJECT")) (subpath (param "DEVROOT")) (subpath (param "TMPD"))
+     (subpath "/opt/homebrew") (subpath "/usr/local")
+     ; the Xcode shims check that the license was accepted
+     (literal "/Library/Preferences/com.apple.dt.Xcode.plist")
+@@ -530,8 +530,8 @@
+     (literal "/Users") (literal "/dev") (literal "/Applications")
+     (literal "/etc") (literal "/private/etc") (literal "/opt") (literal "/usr") (literal "/usr/local")
+     (literal "/var") (literal "/private/var") (literal "/private/var/empty")
+-    (path-ancestors (param "PROJECT")))
+-(allow file-write* (subpath (param "PROJECT")) (literal "/dev/null"))
++    (path-ancestors (param "PROJECT")) (path-ancestors (param "TMPD")))
++(allow file-write* (subpath (param "PROJECT")) (subpath (param "TMPD")) (literal "/dev/null"))
+ "#;
+         let cwd = std::env::current_dir()?.canonicalize()?;
+         if cwd.parent().is_none() || dirs::home_dir()
+@@ -562,13 +562,23 @@
+         project.push(cwd.as_os_str());
+         let mut root = std::ffi::OsString::from("DEVROOT=");
+         root.push(devroot.as_os_str());
++        // Temporary files (and the Xcode shims' cache) go to a private per-user folder, not into
++        // the project, which would otherwise gain stray files such as `xcrun_db`.
++        let tmp = {
++            use std::os::unix::fs::DirBuilderExt;
++            let dir = std::env::temp_dir().join("mocal-tool-tmp");
++            std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
++            dir.canonicalize()?
++        };
++        let mut tmpd = std::ffi::OsString::from("TMPD=");
++        tmpd.push(tmp.as_os_str());
+         let mut cmd = Command::new("/usr/bin/sandbox-exec");
+-        cmd.arg("-D").arg(project).arg("-D").arg(root).arg("-p").arg(PROFILE)
++        cmd.arg("-D").arg(project).arg("-D").arg(root).arg("-D").arg(tmpd).arg("-p").arg(PROFILE)
+             .args(["/bin/bash", "--noprofile", "--norc", "-c", command])
+             .current_dir(&cwd)
+             .env_clear()
+             .env("PATH", path.join(":"))
+-            .env("TMPDIR", &cwd)
++            .env("TMPDIR", &tmp)
+             .env("LC_ALL", "C")
+             // Tools (pip, git, ...) need *a* home to name their config and cache
+             // paths. The real one stays out of reach; this one is empty and read-only.
