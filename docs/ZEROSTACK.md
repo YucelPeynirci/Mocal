@@ -1,6 +1,6 @@
 # ZeroStack integration
 
-Pinned to upstream commit `d6bae22e97f6d95f36d2f5263bc04c8be0a187f0` (v1.8.7, GPL-3.0-only), built with `--no-default-features --features acp,mcp` by `scripts/build-zerostack.sh`. Patches live in `patches/zerostack/` (0001-0009) and are intended for upstream submission.
+Pinned to upstream commit `d6bae22e97f6d95f36d2f5263bc04c8be0a187f0` (v1.8.7, GPL-3.0-only), built with `--no-default-features --features acp,mcp` by `scripts/build-zerostack.sh`. Patches live in `patches/zerostack/` (0001-0010) and are intended for upstream submission.
 
 ## Patches
 
@@ -16,6 +16,8 @@ Pinned to upstream commit `d6bae22e97f6d95f36d2f5263bc04c8be0a187f0` (v1.8.7, GP
 8. **Shell temp files outside the project (0008).** The macOS shell sandbox set `TMPDIR` to the project folder, so tools such as the Xcode `git`/`python3` shims left files (`xcrun_db`) in the user's project. `TMPDIR` is now a private per-workspace folder (mode 0700) under the client's ZeroStack data directory, which the sandbox profile may read and write in addition to the project; nothing else is opened.
 
 9. **Client policy (0009).** ACP uses the named prompt when a client explicitly passes `--load-prompt`. Mocal supplies its own language and response guidance this way and ignores workspace configuration overrides with `--no-project-config`. The shared sandbox and loop messages describe the active mechanism. Mocal disables the built-in MCP services and supplies an empty server list.
+
+10. **Live ACP context (0010).** ACP reports the provider prompt count after each model completion when a context window is configured. It avoids repeating the same terminal count and restores the saved context count if a streamed prompt is cancelled or rejected. The compaction phases are unchanged. Run `python3 tests/acp_live_context.py <zerostack-binary>` for the tool-chain and cancellation checks.
 
 ## Context policy (v0.0.5, early trigger v0.0.6)
 

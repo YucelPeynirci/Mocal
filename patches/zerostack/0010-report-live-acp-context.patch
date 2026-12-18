@@ -1,0 +1,75 @@
+--- a/src/extras/acp/mod.rs
++++ b/src/extras/acp/mod.rs
+@@ -1188,6 +1188,7 @@
+     let mut tool_call_ids: HashMap<CompactString, ToolCallId> = HashMap::new();
+     let mut tool_traces: Vec<String> = Vec::new();
+     let mut last_input_tokens: u64 = 0;
++    let mut published_live_tokens = 0;
+     let mut last_cached_tokens: u64 = 0;
+     // Time from sending a model call to its first streamed event, for the last
+     // call. Tool execution is excluded: the clock restarts at each `ToolResult`.
+@@ -1409,6 +1410,12 @@
+                 if input_tokens > 0 {
+                     last_input_tokens = input_tokens;
+                     last_cached_tokens = cached_input_tokens;
++                    if let Some(window) = state.cfg.context_window
++                        && input_tokens != published_live_tokens
++                    {
++                        published_live_tokens = input_tokens;
++                        send_usage(&cx, &session_id, input_tokens, window, "measured");
++                    }
+                 }
+                 call_started = std::time::Instant::now();
+                 awaiting_first = true;
+@@ -1436,6 +1443,7 @@
+                 // answering, so the client's next prompt sees clean history.
+                 abort.abort();
+                 finish_turn(state, &session_id, turn_id, None).await;
++                restore_usage_after_abort(state, &cx, &session_id, published_live_tokens).await;
+                 let _ = responder.respond(PromptResponse::new(StopReason::Refusal));
+                 return Ok(());
+             }
+@@ -1447,6 +1455,7 @@
+         // it would leave a truncated assistant turn in the history; the prompt
+         // is rolled back too, so the turn leaves no trace.
+         finish_turn(state, &session_id, turn_id, None).await;
++        restore_usage_after_abort(state, &cx, &session_id, published_live_tokens).await;
+         let _ = responder.respond(PromptResponse::new(StopReason::Cancelled));
+         return Ok(());
+     }
+@@ -1483,7 +1492,11 @@
+             })
+         };
+         if let Some(used) = used {
+-            send_usage(&cx, &session_id, used, size, "measured");
++            // De-duplicate: skip only an exact duplicate of the last live
++            // emission; compaction phase notifications are untouched.
++            if used != published_live_tokens {
++                send_usage(&cx, &session_id, used, size, "measured");
++            }
+         }
+     }
+
+@@ -1495,6 +1508,22 @@
+     Ok(())
+ }
+
++async fn restore_usage_after_abort(
++    state: &AcpState,
++    cx: &ConnectionTo<Client>,
++    session_id: &SessionId,
++    published_live_tokens: u64,
++) {
++    let Some(window) = state.cfg.context_window.filter(|_| published_live_tokens > 0) else {
++        return;
++    };
++    let sessions = state.sessions.lock().await;
++    if let Some(sess) = sessions.get(session_id) {
++        let used = acp_effective_tokens(sess.calibrated_tokens, sess.calibrated_msg_count, &sess.messages);
++        send_usage(cx, session_id, used, window, "measured");
++    }
++}
++
+ /// End turn `turn_id` of `session_id`, if the session still exists.
+ async fn finish_turn(
+     state: &AcpState,
