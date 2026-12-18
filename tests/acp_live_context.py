@@ -10,9 +10,10 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
-def check(binary, cancel):
+def check(binary, cancel, compact=False):
     next_call = threading.Event()
     release = threading.Event()
+    calls = Queue()
 
     class Stub(BaseHTTPRequestHandler):
         def log_message(self, *_args):
@@ -20,23 +21,37 @@ def check(binary, cancel):
 
         def do_POST(self):
             request = json.loads(self.rfile.read(int(self.headers["content-length"])))
-            continued = any(m["role"] == "tool" for m in request["messages"])
-            if continued:
+            messages = request["messages"]
+            tools = [m for m in messages if m["role"] == "tool"]
+            summary = any(
+                "conversation summarizer" in str(m.get("content", ""))
+                for m in messages
+            )
+            continued = bool(tools)
+            tool_id = tools[-1]["tool_call_id"] if tools else None
+            resumed = any("Resume the saved work." in str(m.get("content", "")) for m in messages)
+            finished = resumed or (continued and (not compact or tool_id == "recent"))
+            if compact:
+                calls.put((summary, tool_id, messages))
+            if finished:
                 next_call.set()
                 release.wait(10)
             delta = {"role": "assistant"}
-            if continued:
+            if summary:
+                delta["content"] = "Verified older file; continue the requested comparison."
+            elif finished:
                 delta["content"] = "Finished once"
             else:
+                path = "recent.txt" if continued else "fixture.txt"
                 delta["tool_calls"] = [{
-                    "index": 0, "id": "fixture", "type": "function",
-                    "function": {"name": "read", "arguments": '{"path":"fixture.txt"}'},
+                    "index": 0, "id": "recent" if continued else "fixture", "type": "function",
+                    "function": {"name": "read", "arguments": json.dumps({"path": path})},
                 }]
-            prompt_tokens = 82_000 if continued else 81_000
+            prompt_tokens = (12_000 if compact else 82_000) if finished else 81_000
             self.send_response(200)
             self.send_header("content-type", "text/event-stream")
             self.end_headers()
-            for payload, stop in ((delta, None), ({}, "stop" if continued else "tool_calls")):
+            for payload, stop in ((delta, None), ({}, "stop" if finished or summary else "tool_calls")):
                 frame = {"id": "fixture", "object": "chat.completion.chunk", "model": "stub",
                          "choices": [{"index": 0, "delta": payload, "finish_reason": stop}]}
                 if stop:
@@ -53,13 +68,16 @@ def check(binary, cancel):
         root = Path(tmp)
         for name in ("project", "config", "data"):
             (root / name).mkdir()
-        (root / "project/fixture.txt").write_text("fixture")
+        (root / "project/fixture.txt").write_text("OLDER_FILE_EVIDENCE " * (300 if compact else 1))
+        (root / "project/recent.txt").write_text("RECENT_FILE_EVIDENCE " * 100)
+        live_config = "mid_turn_compact_threshold = 0.8\nkeep_recent_tokens = 128" if compact else ""
         (root / "config/config.toml").write_text(
             f"""provider = "local"
 model = "stub"
 context_window = 98304
 reserve_tokens = 20304
 compact_enabled = true
+{live_config}
 enable-exa-mcp = false
 [custom_providers.local]
 provider_type = "openai"
@@ -72,6 +90,7 @@ api_style = "completions"
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as process:
             replies, live = Queue(), threading.Event()
             usage = []
+            phases = []
 
             def send(**msg):
                 process.stdin.write(json.dumps(dict(msg, jsonrpc="2.0")) + "\n")
@@ -84,6 +103,7 @@ api_style = "completions"
                         update = msg["params"]["update"]
                         if update["sessionUpdate"] == "usage_update":
                             usage.append(update["used"])
+                            phases.append(update["_meta"]["phase"])
                             live.set()
                     elif msg.get("method") == "session/request_permission":
                         allow = next(o for o in msg["params"]["options"] if o["kind"] == "allow_once")
@@ -101,21 +121,61 @@ api_style = "completions"
                     "sessionId": sid, "prompt": [{"type": "text", "text": "Read the fixture."}],
                 })
                 assert next_call.wait(8), "next provider request never started"
-                assert live.wait(2) and usage == [81_000], usage
+                assert live.wait(2)
+                if compact:
+                    sequence = [calls.get(timeout=2) for _ in range(4)]
+                    assert [(summary, tool) for summary, tool, _ in sequence] == [
+                        (False, None), (False, "fixture"), (True, None), (False, "recent")
+                    ], [(summary, tool) for summary, tool, _ in sequence]
+                    assert "OLDER_FILE_EVIDENCE" in json.dumps(sequence[2][2])
+                    continued = json.dumps(sequence[3][2])
+                    assert "Verified older file" in continued and "RECENT_FILE_EVIDENCE" in continued
+                    assert "OLDER_FILE_EVIDENCE" not in continued
+                else:
+                    assert usage == [81_000], usage
                 if cancel:
                     send(method="session/cancel", params={"sessionId": sid})
                 else:
                     release.set()
                 stop = replies.get(timeout=8)["result"]["stopReason"]
                 assert stop == ("cancelled" if cancel else "end_turn"), stop
-                assert usage == ([81_000, 0] if cancel else [81_000, 82_000]), usage
+                if compact:
+                    assert phases.count("compacting") == phases.count("estimated") == 1, phases
+                    assert usage[-1] == (0 if cancel else 12_000), usage
+                else:
+                    assert usage == ([81_000, 0] if cancel else [81_000, 82_000]), usage
                 print(stop, usage)
             finally:
                 release.set()
                 process.terminate()
-                server.shutdown()
+                process.wait(timeout=5)
+
+        if compact and not cancel:
+            with subprocess.Popen(
+                [binary, "--acp", "--guarded"], cwd=root / "project", env=env,
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+            ) as process:
+                try:
+                    threading.Thread(target=read, daemon=True).start()
+                    send(id=4, method="initialize", params={"protocolVersion": 1, "clientCapabilities": {}})
+                    assert "result" in replies.get(timeout=8)
+                    send(id=5, method="session/load", params={
+                        "sessionId": sid, "cwd": str(root / "project"), "mcpServers": [],
+                    })
+                    assert "result" in replies.get(timeout=8)
+                    send(id=6, method="session/prompt", params={
+                        "sessionId": sid, "prompt": [{"type": "text", "text": "Resume the saved work."}],
+                    })
+                    assert replies.get(timeout=8)["result"]["stopReason"] == "end_turn"
+                    request = json.dumps(calls.get(timeout=2)[2])
+                    assert "Verified older file" in request and "Read the fixture." in request
+                    assert "OLDER_FILE_EVIDENCE" not in request
+                    print("reloaded compacted history with original request")
+                finally:
+                    process.terminate()
 
 
 if __name__ == "__main__":
     for cancel_prompt in (False, True):
         check(str(Path(sys.argv[1]).resolve()), cancel_prompt)
+        check(str(Path(sys.argv[1]).resolve()), cancel_prompt, compact=True)
