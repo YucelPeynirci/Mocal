@@ -1,0 +1,96 @@
+--- a/crates/oxil-backend/cpp/kernels_qsa_decode.cpp
++++ b/crates/oxil-backend/cpp/kernels_qsa_decode.cpp
+@@ -294,6 +294,11 @@
+     }
+     return std::make_unique<MlxArray>(mx::array(stack_buf, shape, dt));
+   }
++  if (reinterpret_cast<std::uintptr_t>(data.data()) % alignof(T) == 0) {
++    // Aligned caller buffer: MLX copies it once into its own allocation, no intermediate vector.
++    return std::make_unique<MlxArray>(
++        mx::array(reinterpret_cast<const T*>(data.data()), shape, dt));
++  }
+   std::vector<T> heap_buf(elem_count);
+   if (nbytes > 0) {
+     std::memcpy(heap_buf.data(), data.data(), nbytes);
+--- a/crates/oxil-models/src/qwen4/moe.rs
++++ b/crates/oxil-models/src/qwen4/moe.rs
+@@ -270,6 +270,43 @@
+         let shared = backend.mul(&shared_scale, shared_out)?;
+ 
+         Ok(backend.add(&routed, &shared)?)
++    }
++
++    /// Prefill `routed` for one slot group: `indices` holds the sentinel slot for routes outside
++    /// the group, which sort last, so only the first `valid` sorted routes run through
++    /// `gather_qmm`. The rest stay zero rows, exactly what a zero score contributed before.
++    #[allow(clippy::too_many_arguments)]
++    fn routed_compact(
++        &self,
++        backend: &MlxBackend,
++        x: &Tensor,
++        indices: &Tensor,
++        valid: usize,
++        scores: &Tensor,
++        shared_out: &Tensor,
++        shared_gate_logit: &Tensor,
++        gu: &SwitchLinearWeights,
++        dn: &SwitchLinearWeights,
++    ) -> Result<Tensor, ModelError> {
++        let (sorted_x, sorted_idx, inv_order) = backend.moe_sort_tokens_with_inv(x, indices)?;
++        let total = sorted_idx.shape().first().copied().unwrap_or(0);
++        let n = i32::try_from(valid).map_err(|_| ModelError::InvalidShape("route count overflow".into()))?;
++        let xs = sorted_x.shape();
++        let x_stop: Vec<i32> = xs.iter().enumerate()
++            .map(|(i, &d)| if i == 0 { n } else { i32::try_from(d).unwrap_or(0) }).collect();
++        let sx = backend.slice(&sorted_x, &vec![0; xs.len()], &x_stop)?;
++        let si = backend.slice(&sorted_idx, &[0], &[n])?;
++        let gate_up = gu.forward(backend, &sx, &si, true)?;
++        let act = backend.swiglu_split(&gate_up)?;
++        let y = dn.forward(backend, &act, &si, true)?;
++        let sorted_y = if valid < total {
++            let mut dims: Vec<i32> = y.shape().iter().map(|&d| i32::try_from(d).unwrap_or(0)).collect();
++            dims[0] = i32::try_from(total - valid).unwrap_or(0);
++            backend.concat2(&y, &backend.zeros_like_dtype(&dims, &y)?, 0)?
++        } else {
++            y
++        };
++        Ok(backend.moe_unsort_combine_prefill(&sorted_y, &inv_order, scores, shared_out, shared_gate_logit)?)
+     }
+ 
+     /// Low-memory path: routes on the GPU, syncs the top-k IDs, streams missing experts into
+@@ -331,15 +368,19 @@
+             for &(e, _) in *group {
+                 in_group[e] = true;
+             }
++            let (gu, dn) = pool.weights(src)?;
+             let mut remap = Vec::with_capacity(ids.len());
+             let mut mask = Vec::with_capacity(ids.len());
++            // Prefill groups compute only their own routes: other routes sort behind a sentinel
++            // slot and are sliced off before `gather_qmm` instead of running as masked work.
++            let compact = groups.len() > 1 && ids.len() >= 64 && !gu.is_trellis() && !dn.is_trellis();
++            let sentinel = i32::try_from(pool.capacity()).unwrap_or(i32::MAX);
+             for &e in &ids {
+                 let hit = in_group.get(e).copied().unwrap_or(false);
+-                remap.push(if hit { pool.slot_of(e).max(0) } else { 0 });
++                remap.push(if hit { pool.slot_of(e).max(0) } else if compact { sentinel } else { 0 });
+                 mask.push(i32::from(hit));
+             }
+             let idx = backend.tensor_from_i32(&remap, &idx_shape)?;
+-            let (gu, dn) = pool.weights(src)?;
+             if groups.len() == 1 {
+                 return self.routed(backend, x, &idx, &scores, &shared_out, &shared_gate_logit, &gu, &dn);
+             }
+@@ -351,7 +392,12 @@
+                 let dims: Vec<i32> = shared_out.shape().iter().map(|&d| i32::try_from(d).unwrap_or(0)).collect();
+                 backend.zeros_like_dtype(&dims, &shared_out)?
+             };
+-            let part = self.routed(backend, x, &idx, &scores_g, &shared_g, &shared_gate_logit, &gu, &dn)?;
++            let part = if compact {
++                let valid = mask.iter().filter(|&&m| m != 0).count();
++                self.routed_compact(backend, x, &idx, valid, &scores_g, &shared_g, &shared_gate_logit, &gu, &dn)?
++            } else {
++                self.routed(backend, x, &idx, &scores_g, &shared_g, &shared_gate_logit, &gu, &dn)?
++            };
+             drop((gu, dn));
+             // Accumulate group partials in f32 so grouping adds no bf16 rounding.
+             let part = backend.cast_f32(&part)?;
