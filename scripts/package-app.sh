@@ -68,6 +68,10 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 PLIST
+# Remove Mach-O debug records that carry build machine paths before signing.
+for f in "$APP"/Contents/MacOS/* "$APP"/Contents/Helpers/*; do
+  /usr/bin/strip -S "$f"
+done
 for f in "$APP"/Contents/Resources/mlx/*.dylib "$APP"/Contents/Helpers/*; do codesign --force $OPTS --sign "$ID" "$f"; done
 codesign --force $OPTS --sign "$ID" "$APP"
 codesign --verify --deep --strict "$APP"

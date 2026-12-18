@@ -131,6 +131,7 @@ The setup screen showed "Checking the download…" without progress during the m
 Use `APP_VERSION=0.0.13 APP_BUILD=13` for packaging. Build the locked Rust components with
 `RUSTFLAGS` remapping the release source, Cargo registry, and Rust toolchain directories
 with `--remap-path-prefix`. Build MLX with `MOCAL_RELOCATABLE_METAL_PATH=ON` so it keeps
-the bundle lookup without recording the build directory. Audit the packaged binaries
+the bundle lookup without recording the build directory. The packager removes Mach-O
+debug records before signing. Audit the packaged binaries
 for machine-specific paths before publishing. Publish the version-specific installer,
 ZIP, checksum and corresponding-source archives together.
