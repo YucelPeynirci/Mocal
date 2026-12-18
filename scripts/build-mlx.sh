@@ -37,7 +37,7 @@ cmake -S src/mlx -B "build-$TARGET" -G "Unix Makefiles" \
   -DFETCHCONTENT_SOURCE_DIR_GGUFLIB="$PWD/src/gguf" -DFETCHCONTENT_SOURCE_DIR_METAL_CPP="$PWD/src/metal-cpp" \
   -DFETCHCONTENT_SOURCE_DIR_FMT="$PWD/src/fmt" -DFETCHCONTENT_SOURCE_DIR_JSON="$PWD/src/json" \
   -DCMAKE_INSTALL_RPATH=@loader_path
-cmake --build "build-$TARGET" -j"$(sysctl -n hw.ncpu)"
+cmake --build "build-$TARGET" --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-$(sysctl -n hw.ncpu)}"
 cmake --install "build-$TARGET"
 cp src/mlx/LICENSE "$PREFIX/LICENSE"
 # Below macOS 26.2 upstream selects no_jaccl.cpp (and omits the Neural Accelerator kernels), so the
