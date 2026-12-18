@@ -151,3 +151,13 @@ final class DownloaderTests: XCTestCase {
         XCTAssertEqual(d.stringArray(forKey: "openFolders"), ["/a"])
     }
 }
+
+final class SetupProgressTests: XCTestCase {
+    /// Regression: after the first file's checksum check the screen stayed on
+    /// "Checking the download…" for the rest of the transfer.
+    func testBytesResumeProgressAfterVerifying() {
+        let s = Store.Setup.afterBytes(.verifying(received: 10, total: 100), received: 20, total: 100)
+        XCTAssertEqual(s, .downloading(received: 20, total: 100))
+        XCTAssertEqual(Store.Setup.afterBytes(.ready, received: 20, total: 100), .ready)
+    }
+}

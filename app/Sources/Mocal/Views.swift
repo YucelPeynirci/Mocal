@@ -497,9 +497,14 @@ struct SetupView: View {
                 Text("You can keep using your Mac. If you pause, Mocal keeps what’s already downloaded.")
                     .foregroundStyle(.secondary)
                 Button("Pause Download") { store.cancelDownload() }
-            case .verifying:
-                ProgressView()
-                Text("Checking the download…")
+            case .verifying(let received, let total):
+                heading("Downloading the AI model", icon: "arrow.down.to.line")
+                ProgressView(value: Double(received), total: Double(max(total, 1))) {
+                    Text("\(size(received)) of \(size(total))").monospacedDigit()
+                }
+                Text("Checking the file that just finished. The download continues right after.")
+                    .foregroundStyle(.secondary)
+                Button("Pause Download") { store.cancelDownload() }
             case .downloadFailed(let why):
                 heading("The download stopped", icon: "exclamationmark.triangle")
                 Text(why).foregroundStyle(.secondary)

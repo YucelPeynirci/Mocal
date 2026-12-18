@@ -135,11 +135,19 @@ final class Store: ObservableObject {
         case checking, external
         case needsConsent(total: Int64, remaining: Int64, freeDisk: Int64)
         case downloading(received: Int64, total: Int64)
-        case verifying
+        case verifying(received: Int64, total: Int64)
         case downloadFailed(String)       // resumable: partial files are kept
         case starting
         case ready
         case unavailable(String)          // inference unsafe or engine failed: retry, never another model
+
+        /// New bytes always resume the progress display, also after a file's checksum check.
+        static func afterBytes(_ current: Setup, received: Int64, total: Int64) -> Setup {
+            switch current {
+            case .downloading, .verifying: return .downloading(received: received, total: total)
+            default: return current
+            }
+        }
     }
 
     private var models: URL { Self.support.appendingPathComponent("models", isDirectory: true) }
@@ -175,7 +183,7 @@ final class Store: ObservableObject {
         downloader.onBytes = { n in
             let done = received.add(n)
             Task { @MainActor in
-                if case .downloading = self.setup { self.setup = .downloading(received: base + done, total: m.totalBytes) }
+                self.setup = Setup.afterBytes(self.setup, received: base + done, total: m.totalBytes)
             }
         }
         setup = .downloading(received: base, total: m.totalBytes)
@@ -190,7 +198,7 @@ final class Store: ObservableObject {
                 let before = received.add(0)
                 do {
                     try await downloader.fetch(m, into: models, onVerify: { Task { @MainActor in
-                        if case .downloading = self.setup { self.setup = .verifying } } })
+                        if case .downloading = self.setup { self.setup = .verifying(received: base + received.add(0), total: m.totalBytes) } } })
                     downloadNote = nil
                     await startEngine()
                 } catch is CancellationError {
