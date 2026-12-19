@@ -16,6 +16,13 @@ where `available` is free + inactive + purgeable + speculative memory and `reser
 
 Tests (`cargo test -p oxil-engine -p oxil-server --lib`, all pass): the policy is pure and covered for ample headroom, shrinking and restored headroom, critical pressure, swap growth, and equal treatment of equal headroom on different installed memory. A real-allocation test (`--ignored`) shows the sampler sees a 3 GiB allocation (available 9 -> 7 GiB on the development Mac).
 
+For the full Oxil workspace suite against the pinned MLX build, run
+`MLX_ENABLE_TF32=0 MLX_GATED_DELTA_FALLBACK=1 cargo test --release --locked --workspace`
+from the patched Oxil checkout. The GDN recurrence tests compare against a
+full-precision, step-by-step reference. On NAX hardware, the default TF32 path
+and MLX's fused BF16 recurrence can differ from that reference by more than
+the test's `1e-4` threshold. Apply these settings to the test process only.
+
 ## Measured limitation
 
 After the 3 GiB allocation was freed, `available` did not recover within 5 s (7 -> 7 GiB) on a Mac that was already compressing memory: the kernel immediately reused the pages. A reclaim pass may therefore release more tiers than strictly needed before headroom is observed. This is bounded by the fixed tier list and does not cause reload churn, but it is not yet measured under a real model.
