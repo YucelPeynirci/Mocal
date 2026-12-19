@@ -220,3 +220,52 @@ During a cold 5.5K-token prefill, a short request finished in 5.02 s instead of
 15.44 s. The first token on the long request took 20.59 s instead of 14.52 s.
 The measured runs recorded zero swap writes. The tests used the model's MTP
 draft path. Concurrent DFlash and vision serving were outside these tests.
+
+## Compact offload prefill and bounded Metal source storage
+
+Oxil patch 0015 passes the compact rows directly to the fused prefill
+combine. Out-of-group routes contribute the same zero rows without a padding
+tensor or concatenation. The full-row kernel still specializes without a
+tail check. The Metal test compares compact and explicitly padded BF16
+results exactly, keeping the weighted reduction and shared expert order.
+
+On an M6 with 32 GiB, the same Qwen4 oQ3e checkpoint, TQ4 KV, MTP plus
+DFlash, four configured decode slots and a 43/2,451-token input pair, the
+64-slot offload build reduced sampled concurrent peak physical footprint
+from 8,616 to 8,564 MiB. Steady physical footprint after both requests fell
+from 7,759 to 7,727 MiB. MLX's process-lifetime active peak fell from
+8.345 to 8.340 decimal GB. Long single-request prefill/delivery TTFT
+was 8.40 to 7.04 s and client-observed decode 32.95 to 35.14 tok/s.
+Under simultaneous 1 GiB touched RAM, four CPU threads and a Metal
+compute queue, long TTFT was 40.58 to 36.74 s and client-observed decode
+4.28 to 4.29 tok/s. These are individual runs, with OS cache and admission
+order affecting timing. Full residency at 256 slots showed no memory
+gain (sampled parallel peak 18,056 and 18,083 MiB). Both tiers matched
+all greedy output strings, completed idle reload correctly and produced
+zero swapouts. The three non-interleaved offload samples read the same
+6,935, 26,655 and 3,858 MiB from expert checkpoints; the counter is not
+attributed to individual interleaved requests. HYPIC recorded and
+hydrated the same chunk counts. Expert weights remain read-only.
+
+MLX patch 0003 compacts generated Metal source once when it enters the
+existing source cache. Generated code, cache keys and compiled pipelines
+are kept. With allocation stacks enabled and a 2,451-token request,
+the two baseline runs retained 18.77–18.79 MiB of live heap and the two
+candidate runs retained 16.37–16.59 MiB. The baseline retained 131
+source-generation allocations attributed to `write_signature`, about
+3.98 MiB at that call site. In matched low and high graphics states,
+physical footprint at 10 s after unload was 50.83 to 49.25 MiB and
+572.58 to 570.81 MiB. Both binaries exhibited a higher graphics
+accounting state around 524–525 MiB with zero MLX active bytes. The
+driver allocations responsible for that state were not isolated.
+Peak and steady results above use separate runs without stack logging.
+
+Idle unload drops the runtime that owns model/draft tensors and the
+expert pool, tokenizer, hot KV/GDN and HYPIC RAM state. It flushes
+persistent HYPIC records and clears the MLX tensor cache after those
+drops. Remaining live heap stacks include compiled Metal pipelines,
+shader archive metadata and source text. Heap object sizes do not
+include resident free allocator pages or all driver allocations. This
+profile does not assign every dirty page to a model subsystem. A trial
+that requested global malloc-zone pressure relief did not reliably
+improve footprint and was discarded.

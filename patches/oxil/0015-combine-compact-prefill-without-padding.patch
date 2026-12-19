@@ -1,0 +1,106 @@
+--- a/crates/oxil-backend/cpp/kernels_prefill_fused.cpp
++++ b/crates/oxil-backend/cpp/kernels_prefill_fused.cpp
+@@ -49,7 +49,10 @@
+   if (h >= uint(H)) return;
+   float acc = 0.0f;
+   for (int j = 0; j < TOPK; ++j) {
+-    const float yv = float(sorted_y[size_t(pos_s[j]) * size_t(H) + size_t(h)]);
++    const int pos = pos_s[j];
++    const float yv = PAD_TAIL && pos >= valid_rows
++        ? 0.0f
++        : float(sorted_y[size_t(pos) * size_t(H) + size_t(h)]);
+     acc += float(T(yv * sc_s[j]));
+   }
+   const float sh = float(T(sh_gate_s * float(shared_out[size_t(tok) * size_t(H) + size_t(h)])));
+@@ -232,7 +235,7 @@
+     const MlxArray& shared_gate_logit) {
+   static const auto k_comb = mx::fast::metal_kernel(
+       "oxil_moe_unsort_combine",
+-      {"sorted_y", "inv_order", "scores", "shared_out", "sh_gate_logit"},
++      {"sorted_y", "inv_order", "scores", "shared_out", "sh_gate_logit", "valid_rows"},
+       {"out"},
+       kMoeUnsortCombineSrc);
+ 
+@@ -251,13 +254,15 @@
+   mx::array sh_c = mx::contiguous(shared_out.inner);
+   mx::array sg_c = mx::contiguous(mx::reshape(shared_gate_logit.inner, {n_tok}));
+ 
++  const int rows = sy_c.shape(0);
++  mx::array valid_rows(rows, mx::int32);
+   auto outs = k_comb(
+-      {sy_c, inv_c, sc_c, sh_c, sg_c},
++      {sy_c, inv_c, sc_c, sh_c, sg_c, valid_rows},
+       {mx::Shape{b, l, h}},
+       {dt},
+       {grid_x, n_tok, 1},
+       {256, 1, 1},
+-      {{"T", dt}, {"H", h}, {"TOPK", top_k}},
++      {{"T", dt}, {"H", h}, {"TOPK", top_k}, {"PAD_TAIL", int(rows < n_tok * top_k)}},
+       std::nullopt,
+       false,
+       {});
+--- a/crates/oxil-backend/tests/prefill_fused.rs
++++ b/crates/oxil-backend/tests/prefill_fused.rs
+@@ -61,6 +61,25 @@
+ 
+     let diff = backend.rel_l2_diff(&fused, &expected)?;
+     assert!(diff < 3e-3, "moe_unsort_combine_prefill bf16 diff {diff}");
++
++    // Slot groups compute only a prefix of the sorted routes. A missing
++    // tail must produce exactly the same result as explicit zero padding.
++    let routes = seq_len * top_k;
++    let valid = routes / 3;
++    let compact = backend.slice(
++        &sorted_x,
++        &[0, 0, 0],
++        &[valid as i32, 1, hidden as i32],
++    )?;
++    let padding = backend.zeros_like_dtype(&[(routes - valid) as i32, 1, hidden as i32], &compact)?;
++    let padded = backend.concat2(&compact, &padding, 0)?;
++    let compact_output = backend.moe_unsort_combine_prefill(
++        &compact, &inv_order, &scores, &shared_out, &shared_gate,
++    )?;
++    let padded_output = backend.moe_unsort_combine_prefill(
++        &padded, &inv_order, &scores, &shared_out, &shared_gate,
++    )?;
++    assert_eq!(backend.rel_l2_diff(&compact_output, &padded_output)?, 0.0);
+ 
+     // Also verify exact FP32 identity (< 1e-6) so permutation & indexing are 100% proven exact.
+     let xf = backend.tensor_from_f32(&x_vals, &TensorShape::new(vec![1, seq_len, hidden]))?;
+--- a/crates/oxil-models/src/qwen4/moe.rs
++++ b/crates/oxil-models/src/qwen4/moe.rs
+@@ -289,7 +289,6 @@
+         dn: &SwitchLinearWeights,
+     ) -> Result<Tensor, ModelError> {
+         let (sorted_x, sorted_idx, inv_order) = backend.moe_sort_tokens_with_inv(x, indices)?;
+-        let total = sorted_idx.shape().first().copied().unwrap_or(0);
+         let n = i32::try_from(valid).map_err(|_| ModelError::InvalidShape("route count overflow".into()))?;
+         let xs = sorted_x.shape();
+         let x_stop: Vec<i32> = xs.iter().enumerate()
+@@ -299,14 +298,8 @@
+         let gate_up = gu.forward(backend, &sx, &si, true)?;
+         let act = backend.swiglu_split(&gate_up)?;
+         let y = dn.forward(backend, &act, &si, true)?;
+-        let sorted_y = if valid < total {
+-            let mut dims: Vec<i32> = y.shape().iter().map(|&d| i32::try_from(d).unwrap_or(0)).collect();
+-            dims[0] = i32::try_from(total - valid).unwrap_or(0);
+-            backend.concat2(&y, &backend.zeros_like_dtype(&dims, &y)?, 0)?
+-        } else {
+-            y
+-        };
+-        Ok(backend.moe_unsort_combine_prefill(&sorted_y, &inv_order, scores, shared_out, shared_gate_logit)?)
++        // The fused combine treats routes beyond the compact prefix as zero rows.
++        Ok(backend.moe_unsort_combine_prefill(&y, &inv_order, scores, shared_out, shared_gate_logit)?)
+     }
+ 
+     /// Low-memory path: routes on the GPU, syncs the top-k IDs, streams missing experts into
+--- a/crates/oxil-backend/src/ops_hypic.rs
++++ b/crates/oxil-backend/src/ops_hypic.rs
+@@ -149,6 +149,7 @@
+     }
+ 
+     /// Fused prefill `MoE` unsort + top-k weighted sum + sigmoid-gated shared expert addition.
++    /// Sorted routes past the supplied rows contribute zero, for compact offload groups.
+     pub fn moe_unsort_combine_prefill(
+         &self,
+         sorted_y: &Tensor,

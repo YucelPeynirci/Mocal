@@ -1,0 +1,11 @@
+--- a/mlx/backend/common/custom_kernel.cpp
++++ b/mlx/backend/common/custom_kernel.cpp
+@@ -355,6 +355,8 @@
+         kernel_source += template_def;
+         kernel_source += ";\n";
+       }
++      // Cache only the generated source bytes, not the temporary assembly capacity.
++      kernel_source.shrink_to_fit();
+       return kernel_source;
+     });
+ 
