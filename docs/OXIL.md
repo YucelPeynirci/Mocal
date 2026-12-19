@@ -1,5 +1,7 @@
 # Oxil integration
 
+**Benchmark conditions.** The project owner confirmed that the historical in-house benchmarks reported here ran with macOS Low Power Mode enabled.
+
 Pinned to upstream commit `d34a8c4ea5591e667163952da41b6056cf6f939f` (v0.1.7, Apache-2.0); `scripts/build-oxil.sh` applies `patches/oxil/`.
 
 ## What upstream already has (reused, not rewritten)

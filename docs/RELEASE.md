@@ -1,5 +1,7 @@
 # Installation
 
+**Benchmark conditions.** The project owner confirmed that the historical in-house benchmarks reported here ran with macOS Low Power Mode enabled.
+
 The prebuilt arm64 ZIP contains the app, ZeroStack, Oxil, both MLX libraries, the Metal library and the fixed model manifest. The installer uses only macOS tools and writes under `~/Applications`. The app keeps its model, chat data and cache under `~/Library/Application Support/Mocal`. Opening a project allows approved file changes in that project.
 
 Given `install.sh`, a trusted HTTPS archive URL and its expected SHA-256 digest from a trusted source, install or update with one terminal command.

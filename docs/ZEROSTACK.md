@@ -1,5 +1,7 @@
 # ZeroStack integration
 
+**Benchmark conditions.** The project owner confirmed that the historical in-house benchmarks reported here ran with macOS Low Power Mode enabled.
+
 Pinned to upstream commit `d6bae22e97f6d95f36d2f5263bc04c8be0a187f0` (v1.8.7, GPL-3.0-only), built with `--no-default-features --features acp,mcp` by `scripts/build-zerostack.sh`. Patches live in `patches/zerostack/` (0001-0010) and are intended for upstream submission.
 
 ## Patches

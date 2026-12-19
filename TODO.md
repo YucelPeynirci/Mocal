@@ -1,5 +1,7 @@
 # TODO
 
+**Benchmark conditions.** The project owner confirmed that the historical in-house benchmarks reported here ran with macOS Low Power Mode enabled.
+
 ## MVP
 
 - [x] Select GPL-3.0-only and upstream ZeroStack with ACP/stdio.

@@ -66,6 +66,8 @@ Then start it with `open ~/Applications/Mocal.app` (or `~/.local/bin/mocal`). Ru
 
 Measured on one Apple M6 Mac with 32 GiB (short tests, not a benchmark suite): about **44 tokens/s** decoding with the model fully resident (roughly 19–20 GiB footprint with a long context), and about **29 tokens/s** when limited to a 7 GiB footprint. Other Macs, including 8 GB machines, are not verified yet. [docs/RELEASE.md](docs/RELEASE.md) lists exactly what is and is not tested.
 
+**Benchmark conditions.** The project owner confirmed that the historical in-house benchmarks reported here ran with macOS Low Power Mode enabled.
+
 ## Built for long work on real projects
 
 Mocal is meant for long sessions on large codebases: explore, remember what it found, make a small targeted change, run the tests, review the diff.

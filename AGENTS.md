@@ -8,5 +8,6 @@
 - Optimize for live usable memory and system pressure, not installed RAM tiers or raw free memory. Treat equivalent headroom equivalently; adapt to competing applications during inference.
 - Use bounded, repeatable resource release under sustained pressure and demand-driven recovery. Avoid unnecessary swap writes, SSD activity and eviction/reload oscillation.
 - Prefer minimal backend patches over separate resource services. Test real CPU/GPU contention and recovery; do not claim unverified performance or compatibility.
+- For each benchmark, record the Mac model/chip and RAM, macOS version, power source and Low Power Mode state (check `pmset -g custom` and `pmset -g ps`), workload and competing load/concurrency, and the expert-slot setting and observed residency when applicable. Record missing conditions as unknown.
 - Keep personal data, credentials, machine-specific paths, runtime state, model weights and generated artifacts out of Git.
 - Pin reviewed dependencies and comply with GPL-3.0-only and third-party licensing.
