@@ -257,8 +257,8 @@ source-generation allocations attributed to `write_signature`, about
 physical footprint at 10 s after unload was 50.83 to 49.25 MiB and
 572.58 to 570.81 MiB. Both binaries exhibited a higher graphics
 accounting state around 524–525 MiB with zero MLX active bytes. The
-driver allocations responsible for that state were not isolated.
-Peak and steady results above use separate runs without stack logging.
+follow-up below identifies its largest mappings. Peak and steady
+results above use separate runs without stack logging.
 
 Idle unload drops the runtime that owns model/draft tensors and the
 expert pool, tokenizer, hot KV/GDN and HYPIC RAM state. It flushes
@@ -269,3 +269,37 @@ include resident free allocator pages or all driver allocations. This
 profile does not assign every dirty page to a model subsystem. A trial
 that requested global malloc-zone pressure relief did not reliably
 improve footprint and was discarded.
+
+
+## Metal graphics pages after idle unload
+
+On the measured M6 host, the recurring elevated graphics footprint included
+three `IOAccelerator (graphics)` regions at the former CPU-visible addresses
+of the main Qwen4 embedding weight, scale and bias buffers. The checkpoint
+sizes and mapped sizes matched exactly: 508,559,360 bytes and two regions of
+15,892,480 bytes. The three regions accounted for 515.31 MiB of dirty pages
+and had zero reclaimable bytes in that snapshot. The Metal buffer objects
+had already been deallocated. MLX active and cache counters were both zero,
+the Metal device reported 2.69 MiB allocated, and all 13,086 submitted command
+buffers had completed. The same PID lost all three mappings 32.35 s after
+unload without another request. This shows delayed driver-side retirement of
+real graphics pages following residency use. It does not establish a general
+release deadline or the driver's internal retirement algorithm.
+
+The same regions occurred with MTP and DFlash disabled and without malloc
+stack logging. In a four-run comparison under four CPU threads, 1 GiB of
+touched RAM and a simultaneous Metal workload, temporarily disabling
+MLX wiring eliminated the large second-unload footprint in both trials.
+With the default wiring, one run showed the high state and one settled
+immediately. Time to first token and footprint overlapped during inference.
+Staged logical removal of buffers from a Metal residency set already occurs
+in MLX during allocator cache clear. A separate probe called `endResidency`
+for all seven sets after idle cache clear and restored residency on demand.
+The second-unload footprint remained about 706–707 MiB, compared with
+700 MiB in the immediate control. The control dropped below 400 MiB after
+18.1 s. The two probe runs took 29.4 s and more than 35 s. All trials had
+zero swapouts. Parallel greedy text can vary with request interleaving.
+The runtime retains the existing residency and cache policies.
+
+Apple documents residency set lifecycle and resource removal in
+[Metal residency sets](https://developer.apple.com/documentation/metal/simplifying-gpu-resource-management-with-residency-sets).
