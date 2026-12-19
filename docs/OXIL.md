@@ -303,3 +303,50 @@ The runtime retains the existing residency and cache policies.
 
 Apple documents residency set lifecycle and resource removal in
 [Metal residency sets](https://developer.apple.com/documentation/metal/simplifying-gpu-resource-management-with-residency-sets).
+
+### Default MLX wiring
+
+Oxil patch 0016 drops its 85% Metal wired-limit override and leaves the MLX
+wired limit at its upstream default of zero. It retains the existing allocator
+cache limits and expert, KV and idle-unload policies.
+
+On the same 32 GiB M6, the dual-draft Qwen4 oQ3e checkpoint used 64 expert
+slots, TQ4 KV and four decode slots. A 2,451-token request preceded two
+concurrent requests with 1 GiB of touched RAM, four CPU matmul workers and one
+Metal compute worker. The engine unloaded on idle, answered a short demand
+reload, then unloaded again. The second idle observation lasted over 42 s.
+
+| Wiring limit | Second idle physical peak | Second idle graphics peak | Swapouts |
+| --- | ---: | ---: | ---: |
+| 85% of working set, two runs | 672–699 MiB | 524–526 MiB | 0 |
+| 8 GiB | 698 MiB | 526 MiB | 0 |
+| 12 GiB | 698 MiB | 526 MiB | 0 |
+| MLX default, two runs | 35–193 MiB | 3–21 MiB | 0 |
+
+Both MLX counters were zero at each second unload. All six runs gave the
+same greedy text for all requests. Parallel peak physical memory was
+8,419–8,442 MiB with full wiring and 8,429–8,435 MiB with no wiring.
+Long parallel decode was 5.20–5.37 versus 5.35–5.40 tokens/s. Physical
+process disk writes in the parallel phase were 102 MiB in each run, and
+physical reads were 146–447 versus 9–63 MiB. File-cache state varied between
+starts, so the read counts do not establish a general storage improvement.
+
+The longer matrix used 4,849 input tokens and separate MTP and DFlash
+runs with 64 slots under 4 GiB of competing RAM and 256 slots under 2 GiB,
+each with six CPU workers and one Metal worker. The 256-slot 4 GiB pilot
+with full wiring crossed the 128 MiB swapout guard and was stopped. The
+completed matrix had zero swapouts. At 256 slots, MTP repeated parallel
+decode was 12.19–12.23 versus 11.98–12.02 tokens/s, and quiet long decode
+was 44.97–46.37 versus 41.59–44.19 tokens/s. DFlash quiet decode was
+48.69 versus 47.38 tokens/s. Across those two draft paths, the short
+first token moved from 0.29–0.32 s to 0.96–1.00 s and the reload first
+token from 3.70–3.78 s to 4.80–5.43 s. The 256-slot MTP parallel SSD
+I/O was about 103 MiB read and 116 MiB written with either setting.
+Outputs matched at 256 slots. The first 64-slot MTP pair scheduled the
+parallel requests in different orders, and some parallel text differed;
+all non-interleaved outputs matched within each configuration pair.
+
+These measurements demonstrate removal of the delayed post-unload graphics
+state in the tested scenario. Active physical peaks and steady decode memory
+overlapped across settings. Other Apple GPU and macOS versions were outside
+this comparison.
