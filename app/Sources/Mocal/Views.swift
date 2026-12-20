@@ -101,12 +101,12 @@ struct TabBar: View {
                 }
             }
             .frame(height: 28)
-            Button { store.openFolder() } label: { Image(systemName: "plus") }
+            Button { store.openFolder() } label: { Image(systemName: "folder.badge.plus") }
                 .help("Open Folder (⌘O)").accessibilityLabel("Open Folder")
             if let tab = store.tabs.first(where: { $0.id == store.selection }) {
                 Button { NSWorkspace.shared.open(tab.folder) } label: { Image(systemName: "folder") }
                     .help("Open in Finder").accessibilityLabel("Open in Finder")
-                HistoryMenu(tab: tab)
+                ChatControls(tab: tab)
             }
         }.padding(.horizontal, 12).padding(.vertical, 8)
     }
@@ -142,18 +142,25 @@ private struct FolderTabButton: View {
 }
 
 /// Earlier conversations of this folder (stored by the agent, outside the folder).
-struct HistoryMenu: View {
+struct ChatControls: View {
     @ObservedObject var tab: ProjectTab
+
     var body: some View {
+        HStack(spacing: 8) {
+            Button { tab.newChat() } label: { Image(systemName: "square.and.pencil") }
+                .help("New Chat (⌘N)").accessibilityLabel("New Chat").keyboardShortcut("n")
+            history
+        }.disabled(!tab.ready || tab.busy)
+    }
+
+    private var history: some View {
         Menu {
-            Button("New Chat") { tab.newChat() }
-            if !tab.history.isEmpty { Divider() }
             ForEach(tab.history) { h in
                 Button(h.title.isEmpty ? "Conversation \(h.updatedAt.prefix(10))" : "\(h.title) · \(h.updatedAt.prefix(10))") { tab.open(h) }
             }
         } label: { Image(systemName: "clock.arrow.circlepath") }
         .help("Chat History").accessibilityLabel("Chat History")
-        .menuStyle(.borderlessButton).fixedSize().disabled(!tab.ready || tab.busy)
+        .menuStyle(.borderlessButton).fixedSize().disabled(tab.history.isEmpty)
     }
 }
 
@@ -164,6 +171,15 @@ struct ChatView: View {
     @State private var unseen = false
     private let bottom = "bottom"
 
+    static let columnWidth: CGFloat = 780
+    static let horizontalPadding: CGFloat = 20
+
+    private var waitingForReply: Bool {
+        guard tab.busy, tab.permission == nil else { return false }
+        if case .user = tab.items.last?.kind { return true }
+        return false
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             if tab.items.isEmpty && !tab.busy {
@@ -173,7 +189,7 @@ struct ChatView: View {
                         Text("Chat in \(tab.name)").font(.title2.weight(.semibold)).lineLimit(2)
                         Text("Ask a question about this folder or describe what you’d like done.")
                             .foregroundStyle(.secondary)
-                    } else {
+                    } else if !tab.needsReconnect {
                         ProgressView().controlSize(.small)
                         Text("Opening \(tab.name)…").foregroundStyle(.secondary)
                     }
@@ -191,7 +207,11 @@ struct ChatView: View {
                 .padding(10)
                 .background(.background.secondary)
             }
-            if let request = tab.permission { PermissionBar(tab: tab, request: request) }
+            if let request = tab.permission {
+                PermissionBar(tab: tab, request: request)
+                    .frame(maxWidth: Self.columnWidth).frame(maxWidth: .infinity)
+                    .padding(.horizontal, Self.horizontalPadding)
+            }
             Composer(tab: tab, draft: $tab.draft, submit: submit)
         }
         .task(id: store.setup) {
@@ -202,17 +222,27 @@ struct ChatView: View {
     private var transcript: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 10) {
+                LazyVStack(alignment: .leading, spacing: 0) {
                     let rows = tab.rows
+                    let lastID = rows.last?.id
                     ForEach(rows) { row in
-                        RowView(tab: tab, row: row, live: tab.busy && row.id == rows.last?.id)
+                        RowView(tab: tab, row: row, live: tab.busy && row.id == lastID)
+                            .padding(.bottom, row.id != lastID || waitingForReply ? 11 : 0)
+                    }
+                    if waitingForReply {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small).accessibilityHidden(true)
+                            Text("Preparing a reply…")
+                        }
+                        .font(.callout).foregroundStyle(.secondary)
                     }
                     // Visible only while the view is scrolled to the end.
                     Color.clear.frame(height: 1).id(bottom)
                         .onAppear { atBottom = true; unseen = false }
                         .onDisappear { atBottom = false }
                 }
-                .padding().frame(maxWidth: 820).frame(maxWidth: .infinity)
+                .frame(maxWidth: Self.columnWidth).frame(maxWidth: .infinity)
+                .padding(.horizontal, Self.horizontalPadding).padding(.vertical, 10)
             }
             .overlay(alignment: .bottom) {
                 if !atBottom {
@@ -245,8 +275,9 @@ struct Composer: View {
     let submit: () -> Void
     var body: some View {
         VStack(spacing: 6) {
-            TextField("Message \(tab.name)", text: $draft, axis: .vertical)
-                .textFieldStyle(.plain).lineLimit(1...8)
+            TextField(tab.busy ? "Draft your next message" : "Message \(tab.name)", text: $draft, axis: .vertical)
+                .textFieldStyle(.plain).lineLimit(1...6).font(.body)
+                .padding(.vertical, 3)
                 .onSubmit(submit).disabled(!tab.ready)
             HStack {
                 Menu {
@@ -263,20 +294,23 @@ struct Composer: View {
                 .accessibilityValue(tab.reasoning.label)
                 Spacer()
                 if tab.busy {
-                    Button { tab.stop() } label: { Image(systemName: "stop.circle.fill").font(.title2) }
-                        .buttonStyle(.plain).keyboardShortcut(".")
-                        .help("Stop (⌘.)").accessibilityLabel("Stop")
+                    Button { tab.stop() } label: { Label("Stop", systemImage: "stop.fill") }
+                        .buttonStyle(.bordered).keyboardShortcut(".")
+                        .help("Stop (⌘.)")
                 } else {
-                    Button(action: submit) { Image(systemName: "arrow.up.circle.fill").font(.title2) }
-                        .buttonStyle(.plain).disabled(!tab.ready || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                        .help("Send (Return)").accessibilityLabel("Send")
+                    Button(action: submit) { Label("Send", systemImage: "arrow.up") }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(!tab.ready || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .help("Send message")
                 }
             }
         }
+        .controlSize(.regular)
         .padding(10)
-        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.quaternary))
-        .frame(maxWidth: 820).frame(maxWidth: .infinity).padding(8)
+        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(.quaternary))
+        .frame(maxWidth: ChatView.columnWidth).frame(maxWidth: .infinity)
+        .padding(.horizontal, ChatView.horizontalPadding).padding(.vertical, 10)
     }
 }
 
@@ -297,11 +331,17 @@ struct ItemView: View {
     var body: some View {
         switch item.kind {
         case .user:
-            Text(item.text).textSelection(.enabled).padding(8)
-                .background(Color.accentColor.opacity(0.15), in: RoundedRectangle(cornerRadius: 8))
+            Text(item.text).textSelection(.enabled).lineSpacing(2)
+                .padding(.horizontal, 12).padding(.vertical, 8)
+                .background(Color.accentColor.opacity(0.13), in: RoundedRectangle(cornerRadius: 12))
+                .frame(maxWidth: 540, alignment: .trailing)
                 .frame(maxWidth: .infinity, alignment: .trailing)
+                .accessibilityLabel("You: \(item.text)")
         case .assistant:
-            MarkdownView(source: item.text)
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Mocal").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                MarkdownView(source: item.text)
+            }
         case .notice:
             Text(item.text).font(.callout).foregroundStyle(.orange).textSelection(.enabled)
         case .thought, .tool:
@@ -417,13 +457,14 @@ struct PermissionBar: View {
             }
         }
         .padding(12).frame(maxWidth: .infinity, alignment: .leading)
-        .background(.yellow.opacity(0.14))
+        .background(.yellow.opacity(0.13), in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.yellow.opacity(0.24)))
     }
 
     private var options: some View {
         ForEach(request.options, id: \.id) { option in
             Button(option.name) { tab.answer(option) }
-                .tint(option.kind.hasPrefix("reject") ? .red : nil)
+                .buttonStyle(.bordered)
         }
     }
 }

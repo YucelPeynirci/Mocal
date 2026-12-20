@@ -107,6 +107,7 @@ struct MarkdownView: View {
         VStack(alignment: .leading, spacing: 8) {
             ForEach(Markdown.blocks(source)) { BlockView(block: $0) }
         }
+        .lineSpacing(2)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 }

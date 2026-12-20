@@ -37,7 +37,7 @@ struct MocalSettings: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 560, height: 575)
+        .frame(minWidth: 520, idealWidth: 560, minHeight: 460, idealHeight: 575)
     }
 
     private func path(_ name: String, _ url: URL) -> some View {
@@ -47,6 +47,7 @@ struct MocalSettings: View {
                     .font(.caption.monospaced())
                     .lineLimit(1).truncationMode(.middle)
                     .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
                     .help(url.path)
                 Button {
                     // Reveal the closest existing parent before the first write.
@@ -59,7 +60,7 @@ struct MocalSettings: View {
                 .help("Show in Finder")
             }
         } label: {
-            Text(name)
+            Text(name).fixedSize(horizontal: true, vertical: false)
         }
     }
 }
@@ -83,7 +84,7 @@ struct ModelSourceControls: View {
                     .font(.caption)
             }
             HStack {
-                TextField("Hugging Face model URL", text: $input, prompt: Text("https://huggingface.co/owner/model"))
+                TextField("Hugging Face model URL", text: $input, prompt: Text(verbatim: "https://huggingface.co/owner/model"))
                     .labelsHidden()
                     .textFieldStyle(.roundedBorder)
                     .onChange(of: input) { _, _ in candidate = nil; lastError = nil }
