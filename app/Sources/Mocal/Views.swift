@@ -197,7 +197,7 @@ struct ChatView: View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 10) {
-                    let rows = chatRows(tab.items)
+                    let rows = tab.rows
                     ForEach(rows) { row in
                         RowView(tab: tab, row: row, live: tab.busy && row.id == rows.last?.id)
                     }

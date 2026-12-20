@@ -151,15 +151,21 @@ final class ProjectTab: ObservableObject, Identifiable {
     var name: String { folder.lastPathComponent }
 
     /// Changes whenever the visible chat content changes (new item, streamed text, tool output).
-    var contentVersion: Int {
-        var h = Hasher()
-        h.combine(items.count)
-        if let last = items.last {
-            h.combine(last.text.utf8.count)
-            if case .tool(let a) = last.kind { h.combine(a.output.utf8.count); h.combine(a.status) }
-        }
-        h.combine(permission != nil)
-        return h.finalize()
+    /// Stored counter: bumped in `handle`, so change detection is O(1) instead of
+    /// hashing the growing streamed text on every view evaluation.
+    @Published private(set) var contentVersion = 0
+    /// Cached folding of `items` into display rows; invalidated by `handle`.
+    private var cachedRows: [ChatRow]?
+    /// Rows for the transcript, rebuilt only when the content changed.
+    var rows: [ChatRow] {
+        if let cachedRows { return cachedRows }
+        let fresh = chatRows(items)
+        cachedRows = fresh
+        return fresh
+    }
+    func invalidate() {
+        contentVersion &+= 1
+        cachedRows = nil
     }
 
     private var client: ACPClient?
@@ -181,7 +187,7 @@ final class ProjectTab: ObservableObject, Identifiable {
             return
         }
         let previousItems = items
-        if needsReconnect { items = []; context = nil }
+        if needsReconnect { items = []; context = nil; invalidate() }
         needsReconnect = false
         appliedReasoning = reasoning
         client = connection
@@ -207,6 +213,7 @@ final class ProjectTab: ObservableObject, Identifiable {
             client = nil
             sessionID = nil
             items = previousItems
+            invalidate()
             needsReconnect = true
         }
     }
@@ -255,9 +262,10 @@ final class ProjectTab: ObservableObject, Identifiable {
             do {
                 items = []
                 context = nil
+                invalidate()
                 try await client.loadSession(id: summary.id, cwd: folder.path)
                 sessionID = summary.id
-            } catch { items.append(.init(kind: .notice, text: "\(error)")) }
+            } catch { items.append(.init(kind: .notice, text: "\(error)")); invalidate() }
         }
     }
 
@@ -267,8 +275,9 @@ final class ProjectTab: ObservableObject, Identifiable {
             do {
                 items = []
                 context = nil
+                invalidate()
                 sessionID = try await client.newSession(cwd: folder.path)
-            } catch { items.append(.init(kind: .notice, text: "\(error)")) }
+            } catch { items.append(.init(kind: .notice, text: "\(error)")); invalidate() }
         }
     }
 
@@ -279,6 +288,7 @@ final class ProjectTab: ObservableObject, Identifiable {
     func send(_ text: String) {
         guard client != nil, sessionID != nil, !busy, !text.isEmpty else { return }
         items.append(.init(kind: .user, text: text))
+        invalidate()
         sendCount += 1
         stopRequested = false
         busy = true
@@ -287,16 +297,19 @@ final class ProjectTab: ObservableObject, Identifiable {
                 if reasoning != appliedReasoning { try await applyReasoning() }
                 guard !stopRequested, let client, let sessionID else {
                     items.append(.init(kind: .notice, text: "Stopped"))
+                    invalidate()
                     busy = false
                     return
                 }
                 let stop = try await client.prompt(sessionID: sessionID, text: text)
-                if stop == "cancelled" { items.append(.init(kind: .notice, text: "Stopped")) }
+                if stop == "cancelled" { items.append(.init(kind: .notice, text: "Stopped")); invalidate() }
                 if stop == "refusal" {
                     items.append(.init(kind: .notice, text: "Reply interrupted. Send a new message to continue."))
+                    invalidate()
                 }
             } catch {
                 items.append(.init(kind: .notice, text: "\(error)"))
+                invalidate()
             }
             busy = false
             permission = nil
@@ -330,23 +343,29 @@ final class ProjectTab: ObservableObject, Identifiable {
         case .message(let t):
             if case .assistant = items.last?.kind { items[items.count - 1].text += t }
             else { items.append(.init(kind: .assistant, text: t)) }
+            invalidate()
         case .userMessage(let t):
             if case .user = items.last?.kind { items[items.count - 1].text += t }
             else { items.append(.init(kind: .user, text: t)) }
+            invalidate()
         case .thought(let t):
             if case .thought = items.last?.kind { items[items.count - 1].text += t }
             else { items.append(.init(kind: .thought, text: t)) }
+            invalidate()
         case .toolStarted(let id, let title):
             items.append(.init(kind: .tool(.init(id: id, title: title, status: "running"))))
+            invalidate()
         case .toolUpdated(let id, let status, let output):
             if let i = items.lastIndex(where: { if case .tool(let a) = $0.kind { return a.id == id } else { return false } }),
                case .tool(var a) = items[i].kind {
                 if !status.isEmpty { a.status = status }
                 if !output.isEmpty { a.output = output }
                 items[i].kind = .tool(a)
+                invalidate()
             }
         case .permission(let request):
             permission = request
+            contentVersion &+= 1
         case .usage(let used, let size, let phase):
             context = ContextUsage(used: used, size: size, compacting: phase == "compacting",
                                    estimated: phase == "estimated")

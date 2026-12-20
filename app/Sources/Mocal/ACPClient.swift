@@ -145,12 +145,30 @@ final class ACPClient: @unchecked Sendable {
         try? stdin.fileHandleForWriting.write(contentsOf: data)
     }
 
+    /// Index up to which `buffer` has already been scanned for a newline, so each
+    /// chunk only inspects newly arrived bytes (O(new bytes) instead of O(buffer)).
+    private var scanPos = 0
+
+    /// Splits incoming bytes into newline-delimited lines without rescanning the
+    /// whole buffer, and hands each line to a non-copying parser.
     private func consume(_ data: Data) {
         buffer.append(data)
-        while let nl = buffer.firstIndex(of: 0x0A) {
-            let line = buffer[buffer.startIndex..<nl]
-            buffer.removeSubrange(buffer.startIndex...nl)
-            if let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any] { handle(obj) }
+        var lineStart = 0
+        while scanPos < buffer.count {
+            if buffer[scanPos] == 0x0A {
+                if let obj = JSONParser.parse(Data(buffer[lineStart..<scanPos])) as? [String: Any] { handle(obj) }
+                lineStart = scanPos + 1
+            }
+            scanPos += 1
+        }
+        if lineStart > 0 {
+            if lineStart == buffer.count {
+                buffer.removeAll(keepingCapacity: true)
+                scanPos = 0
+            } else {
+                buffer = Data(buffer[lineStart...])
+                scanPos -= lineStart
+            }
         }
     }
 
