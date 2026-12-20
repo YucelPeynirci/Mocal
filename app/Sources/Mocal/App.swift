@@ -74,6 +74,7 @@ struct MocalApp: App {
                 Button("Open Folder…") { store.openFolder() }.keyboardShortcut("o")
             }
         }
+        Settings { MocalSettings().environmentObject(store) }
     }
 }
 
@@ -93,7 +94,9 @@ final class Store: ObservableObject {
     let engine = Engine()
     let updater = AppUpdater()
     private let tabsKey = "openFolders", recentsKey = "recentFolders"
-    private var manifest: Manifest?
+    @Published private(set) var defaultModel: Manifest.Model?
+    @Published private(set) var selectedModel: Manifest.Model?
+    private var switchingModel = false
     private var downloadTask: Task<Void, Never>?
 
     init() {
@@ -106,7 +109,7 @@ final class Store: ObservableObject {
         AppDelegate.quitImpact = { [weak self] in
             guard let self else { return (0, false) }
             var downloading = false
-            if case .downloading = self.setup { downloading = true }
+            switch self.setup { case .downloading, .verifying: downloading = true; default: break }
             return (self.tabs.filter(\.busy).count, downloading)
         }
         engine.onUnexpectedExit = { [weak self] in
@@ -150,33 +153,72 @@ final class Store: ObservableObject {
         }
     }
 
-    private var models: URL { Self.support.appendingPathComponent("models", isDirectory: true) }
+    var models: URL { Self.support.appendingPathComponent("models", isDirectory: true) }
     static var support: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Mocal", isDirectory: true)
     }
 
-    /// Launch path: nothing to do if the verified model is there, otherwise ask once.
-    /// MOCAL_ENDPOINT (developer use) bypasses model and engine.
-    func prepare() async {
-        if ProcessInfo.processInfo.environment["MOCAL_ENDPOINT"] != nil { setup = .external; return }
-        do {
-            let m = try Manifest.bundled()
-            manifest = m
-            if ModelDownloader.isInstalled(m.model, in: models) { await startEngine() }
-            else {
-                let dir = ModelDownloader.directory(of: m.model, in: models)
-                setup = .needsConsent(total: m.model.totalBytes,
-                                      remaining: ModelDownloader.remainingBytes(of: m.model, in: models),
-                                      freeDisk: ModelDownloader.free(at: dir.deletingLastPathComponent().existsOrParent))
+    var modelDirectory: URL? {
+        selectedModel.map { ModelDownloader.directory(of: $0, in: models) }
+    }
+
+    var cacheDirectory: URL {
+        let cache = Self.support.appendingPathComponent("cache", isDirectory: true)
+        guard let model = selectedModel, model.experimental == true else { return cache }
+        return Self.support.appendingPathComponent("experimental-cache", isDirectory: true)
+            .appendingPathComponent(model.directoryName, isDirectory: true)
+    }
+
+    var canSelectModel: Bool {
+        guard defaultModel != nil, !switchingModel, downloadTask == nil else { return false }
+        switch setup {
+        case .starting, .checking, .external, .downloading, .verifying: return false
+        default: return true
+        }
+    }
+
+    func selectModel(_ model: Manifest.Model, download: Bool) async -> Bool {
+        guard canSelectModel, !tabs.contains(where: \.busy) else { return false }
+        if selectedModel?.directoryName != model.directoryName {
+            switchingModel = true
+            setup = .checking
+            tabs.forEach { $0.reconnectForModelChange() }
+            guard await engine.stopForModelChange() else {
+                switchingModel = false
+                setup = .unavailable("The previous model is still shutting down. Try again shortly.")
+                return false
             }
-        } catch { setup = .unavailable("Mocal is incomplete. Please reinstall it.") }
+            selectedModel = model
+            await prepare()
+            switchingModel = false
+        }
+        if download, case .needsConsent = setup { startDownload() }
+        if download, case .downloadFailed = setup { startDownload() }
+        return true
+    }
+
+    /// Launch with the pinned default, or recheck the explicitly selected model.
+    func prepare() async {
+        if defaultModel == nil { defaultModel = (try? Manifest.bundled())?.model }
+        if ProcessInfo.processInfo.environment["MOCAL_ENDPOINT"] != nil { setup = .external; return }
+        if selectedModel == nil { selectedModel = defaultModel }
+        guard let model = selectedModel else {
+            setup = .unavailable("Mocal is incomplete. Please reinstall it.")
+            return
+        }
+        if ModelDownloader.isInstalled(model, in: models) { await startEngine() }
+        else {
+            setup = .needsConsent(total: model.totalBytes,
+                                  remaining: ModelDownloader.remainingBytes(of: model, in: models),
+                                  freeDisk: ModelDownloader.free(at: models.existsOrParent))
+        }
     }
 
     /// Called only from the consent button. Starts at once on any Mac: neither RAM
     /// nor current headroom is a reason not to download.
     func startDownload() {
-        guard let m = manifest?.model, downloadTask == nil else { return }
+        guard let m = selectedModel, downloadTask == nil else { return }
         let downloader = ModelDownloader()
         let base = m.totalBytes - ModelDownloader.remainingBytes(of: m, in: models)
         let received = Counter()
@@ -226,17 +268,16 @@ final class Store: ObservableObject {
     func cancelDownload() { downloadTask?.cancel() }
 
     func retry() async {
-        guard let m = manifest?.model else { await prepare(); return }
+        guard let m = selectedModel else { await prepare(); return }
         if ModelDownloader.isInstalled(m, in: models) { await startEngine() } else { await prepare() }
     }
 
     private func startEngine() async {
-        guard let m = manifest?.model else { return }
+        guard let m = selectedModel else { return }
         switch setup {
         case .starting, .ready: return
         default: break
         }
-        // Inference safety is separate from download: the model stays fixed, we only explain.
         let memory = Headroom.sample()
         switch Readiness.inference(model: m, availableBytes: memory.availableBytes,
                                    physicalBytes: ProcessInfo.processInfo.physicalMemory,
@@ -255,13 +296,16 @@ final class Store: ObservableObject {
         setup = .starting
         await engine.start(executable: Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/oxil-server"),
                            modelDir: ModelDownloader.directory(of: m, in: models),
-                           cacheDir: Self.support.appendingPathComponent("cache", isDirectory: true))
+                           cacheDir: cacheDirectory)
         if engine.state == .ready {
+            let contextWindow = await engine.contextWindow()
+            guard engine.state == .ready else { return }
             settings.endpoint = engine.endpoint
-            settings.contextWindow = await engine.contextWindow()
+            settings.contextWindow = contextWindow
             setup = .ready
         }
         else if case .failed(let why) = engine.state { setup = .unavailable("The model could not start (\(why)). Please try again.") }
+        else if engine.state == .stopped { setup = .unavailable("The previous model is still shutting down. Try again shortly.") }
     }
 
     // MARK: Folders. The canonical path is the whole identity; closing a tab deletes nothing.
@@ -309,7 +353,7 @@ final class Store: ObservableObject {
     private func persistTabs() { UserDefaults.standard.set(tabs.map(\.folder.path), forKey: tabsKey) }
 }
 
-private extension URL {
+extension URL {
     /// The nearest ancestor that exists (free-space queries need a real path).
     var existsOrParent: URL {
         var u = self

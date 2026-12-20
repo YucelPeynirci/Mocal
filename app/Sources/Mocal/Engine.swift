@@ -8,6 +8,10 @@ final class Engine: ObservableObject {
     @Published private(set) var state: State = .stopped
     var onUnexpectedExit: (() -> Void)?
     private var process: Process?
+    private var telemetry: URL?
+    private var telemetryStart: UInt64 = 0
+    private var telemetryEnd: UInt64 = 0
+    private var lastPerformance: InferencePerformance?
     let port: Int
 
     init(port: Int = 18080) { self.port = port }
@@ -15,12 +19,21 @@ final class Engine: ObservableObject {
     var endpoint: String { "http://127.0.0.1:\(port)/v1" }
 
     func start(executable: URL, modelDir: URL, cacheDir: URL) async {
-        guard state == .stopped || { if case .failed = state { return true } else { return false } }() else { return }
+        guard process == nil else { return }
+        switch state {
+        case .stopped, .failed: break
+        case .starting, .ready: return
+        }
         state = .starting
         Self.stopStale(executable)
         do {
             try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true,
                                                     attributes: [.posixPermissions: 0o700])
+            let log = cacheDir.appendingPathComponent("telemetry.jsonl")
+            telemetry = log
+            telemetryStart = (try? log.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(UInt64.init) ?? 0
+            telemetryEnd = telemetryStart
+            lastPerformance = nil
             let p = Process()
             p.executableURL = executable
             let args = ["--model-dir", modelDir.path, "--host", "127.0.0.1", "--port", "\(port)",
@@ -32,6 +45,7 @@ final class Engine: ObservableObject {
                 Task { @MainActor in
                     guard let self, self.process === proc else { return }
                     self.process = nil
+                    guard self.state != .stopped else { return }
                     let wasReady = self.state == .ready
                     self.state = .failed("engine exited (\(proc.terminationStatus))")
                     if wasReady { self.onUnexpectedExit?() }
@@ -74,6 +88,43 @@ final class Engine: ObservableObject {
         process = nil
     }
 
+    func stopForModelChange() async -> Bool {
+        guard let old = process else { state = .stopped; return true }
+        state = .stopped
+        if old.isRunning { old.terminate() }
+        for _ in 0..<50 where old.isRunning {
+            // Wait for the port and the old model's memory before starting another engine.
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        guard !old.isRunning else { return false }
+        if process === old { process = nil }
+        return true
+    }
+
+    func latestPerformance() -> InferencePerformance? {
+        guard state == .ready, let telemetry, let file = try? FileHandle(forReadingFrom: telemetry) else { return nil }
+        defer { try? file.close() }
+        guard let end = try? file.seekToEnd(), end > telemetryStart else { return nil }
+        if end == telemetryEnd { return lastPerformance }
+        let start = max(telemetryStart, end > 65_536 ? end - 65_536 : 0)
+        do {
+            try file.seek(toOffset: start)
+            guard let bytes = try file.read(upToCount: Int(end - start)) else { return nil }
+            let lines = bytes.split(separator: 10, omittingEmptySubsequences: false)
+            // Ignore partial records at either end of the bounded read.
+            if bytes.last == 10 { telemetryEnd = end }
+            let complete = lines.dropFirst(start > telemetryStart ? 1 : 0).dropLast()
+            for line in complete.reversed() {
+                if let record = try? JSONDecoder().decode(InferencePerformance.Record.self, from: Data(line)),
+                   !record.cancelled {
+                    lastPerformance = InferencePerformance(record)
+                    break
+                }
+            }
+        } catch { return nil }
+        return lastPerformance
+    }
+
     /// The engine's real context limit, asked once after startup (no polling).
     /// `nil` when it does not report one.
     func contextWindow() async -> UInt64? {
@@ -92,5 +143,25 @@ final class Engine: ObservableObject {
         req.timeoutInterval = 1
         guard let (_, resp) = try? await URLSession.shared.data(for: req) else { return false }
         return (resp as? HTTPURLResponse)?.statusCode == 200
+    }
+}
+
+struct InferencePerformance: Equatable {
+    struct Record: Decodable {
+        let recomputed_tokens: Int
+        let prefill_ms: Double
+        let decode_tok_s: Double
+        let completion_tokens: Int
+        let cancelled: Bool
+    }
+
+    let prefill: Double?
+    let decode: Double?
+
+    init(_ record: Record) {
+        let uncached = Double(record.recomputed_tokens)
+        let rate = uncached * 1_000 / record.prefill_ms
+        prefill = uncached > 0 && record.prefill_ms > 0 && rate.isFinite ? rate : nil
+        decode = record.completion_tokens > 1 && record.decode_tok_s > 0 ? record.decode_tok_s : nil
     }
 }

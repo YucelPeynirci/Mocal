@@ -186,6 +186,7 @@ final class ProjectTab: ObservableObject, Identifiable {
             needsReconnect = true
             return
         }
+        let preferredSession = sessionID
         let previousItems = items
         if needsReconnect { items = []; context = nil; invalidate() }
         needsReconnect = false
@@ -197,7 +198,7 @@ final class ProjectTab: ObservableObject, Identifiable {
             // Resume the newest stored conversation of this folder, else start fresh.
             let sessions = try await connection.listSessions(cwd: folder.path)
             let id: String
-            if let last = sessions.first {
+            if let last = sessions.first(where: { $0.id == preferredSession }) ?? sessions.first {
                 try await connection.loadSession(id: last.id, cwd: folder.path)
                 id = last.id
             } else {
@@ -211,7 +212,7 @@ final class ProjectTab: ObservableObject, Identifiable {
             guard client === connection else { return }
             connection.terminate()
             client = nil
-            sessionID = nil
+            sessionID = preferredSession
             items = previousItems
             invalidate()
             needsReconnect = true
@@ -259,25 +260,38 @@ final class ProjectTab: ObservableObject, Identifiable {
     func open(_ summary: ACPClient.SessionSummary) {
         guard let client, !busy, summary.id != sessionID else { return }
         Task {
+            guard self.client === client else { return }
             do {
                 items = []
                 context = nil
                 invalidate()
                 try await client.loadSession(id: summary.id, cwd: folder.path)
+                guard self.client === client else { return }
                 sessionID = summary.id
-            } catch { items.append(.init(kind: .notice, text: "\(error)")); invalidate() }
+            } catch {
+                guard self.client === client else { return }
+                items.append(.init(kind: .notice, text: "\(error)"))
+                invalidate()
+            }
         }
     }
 
     func newChat() {
         guard let client, !busy else { return }
         Task {
+            guard self.client === client else { return }
             do {
                 items = []
                 context = nil
                 invalidate()
-                sessionID = try await client.newSession(cwd: folder.path)
-            } catch { items.append(.init(kind: .notice, text: "\(error)")); invalidate() }
+                let id = try await client.newSession(cwd: folder.path)
+                guard self.client === client else { return }
+                sessionID = id
+            } catch {
+                guard self.client === client else { return }
+                items.append(.init(kind: .notice, text: "\(error)"))
+                invalidate()
+            }
         }
     }
 
@@ -336,6 +350,14 @@ final class ProjectTab: ObservableObject, Identifiable {
         client?.terminate()
         client = nil
         sessionID = nil
+    }
+
+    func reconnectForModelChange() {
+        let current = sessionID
+        close()
+        sessionID = current
+        needsReconnect = true
+        context = nil
     }
 
     private func handle(_ event: ACPClient.Event) {

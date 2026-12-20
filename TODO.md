@@ -30,7 +30,7 @@
 
 ## Guardrails
 
-- Design for first-time local AI users: one fixed model, explicit first-download consent, automatic readiness, folder picker and chat. No project registry or technical setup.
+- Design for first-time local AI users: one pinned default model, explicit first-download consent, automatic readiness, folder picker and chat. Keep compatible model experiments optional and avoid project registration.
 
 - Single-command installation without admin rights, Homebrew or external prerequisites is mandatory; reject dependencies that cannot be bundled or used in unprivileged user space.
 

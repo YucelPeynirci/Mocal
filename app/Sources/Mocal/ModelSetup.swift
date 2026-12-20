@@ -1,18 +1,28 @@
 import Foundation
 import CryptoKit
 
-/// The one supported checkpoint (release/model-manifest.json): pinned revision,
-/// sizes and SHA-256 per file. There is nothing to choose.
+/// A checkpoint pinned to a revision with verified file sizes and digests.
 struct Manifest: Codable {
-    struct File: Codable { let path: String; let size: Int64; let sha256: String }
+    struct File: Codable {
+        let path: String
+        let size: Int64
+        let sha256: String
+        var gitBlobOID: String? = nil
+    }
     struct Model: Codable {
         let repo: String, revision: String
         let license: String?
         let min_working_set_gib: Double
         let files: [File]
+        var experimental: Bool? = nil
+        var name: String { String(repo.split(separator: "/").last ?? "model") }
+        var source: URL { URL(string: "https://huggingface.co/\(repo)")! }
         var totalBytes: Int64 { files.reduce(0) { $0 + $1.size } }
         /// Directory name; changes with the pinned revision so versions never mix.
-        var directoryName: String { "\(repo.split(separator: "/").last ?? "model")-\(revision.prefix(8))" }
+        var directoryName: String {
+            if experimental == true { return "experiment-\(repo.replacingOccurrences(of: "/", with: "@"))@\(revision)" }
+            return "\(name)-\(revision.prefix(8))"
+        }
         var minWorkingSetBytes: UInt64 { UInt64(min_working_set_gib * 1_073_741_824) }
     }
     let version: Int
@@ -195,12 +205,22 @@ final class ModelDownloader: NSObject, URLSessionDataDelegate, @unchecked Sendab
             throw ModelSetupError.sizeMismatch(file.path)
         }
         try Task.checkCancellation()
-        guard try Self.sha256(of: part) == file.sha256 else {
+        guard try Self.matches(file, at: part) else {
             try? FileManager.default.removeItem(at: part)
             throw ModelSetupError.checksumMismatch(file.path)
         }
         try? FileManager.default.removeItem(at: final)
         try FileManager.default.moveItem(at: part, to: final)
+    }
+
+    private static func matches(_ file: Manifest.File, at url: URL) throws -> Bool {
+        guard let oid = file.gitBlobOID else { return try sha256(of: url) == file.sha256 }
+        let h = try FileHandle(forReadingFrom: url)
+        defer { try? h.close() }
+        var hasher = Insecure.SHA1()
+        hasher.update(data: Data("blob \(file.size)\0".utf8))
+        while let chunk = try h.read(upToCount: 4 << 20), !chunk.isEmpty { hasher.update(data: chunk) }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined() == oid
     }
 
     static func sha256(of url: URL) throws -> String {

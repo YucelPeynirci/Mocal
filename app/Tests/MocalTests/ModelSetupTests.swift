@@ -97,6 +97,15 @@ final class DownloaderTests: XCTestCase {
         do { try await task.value; XCTFail("cancelled fetch must not succeed") } catch {}
         XCTAssertFalse(ModelDownloader.isInstalled(model(good), in: root3))
 
+        var gitBlob = Data("blob \(blob.count)\0".utf8)
+        gitBlob.append(blob)
+        let oid = Insecure.SHA1.hash(data: gitBlob).map { String(format: "%02x", $0) }.joined()
+        let experiment = Manifest.Model(repo: "r/t", revision: "v", license: nil, min_working_set_gib: 6,
+                                        files: [.init(path: "blob.bin", size: Int64(blob.count),
+                                                      sha256: "", gitBlobOID: oid)], experimental: true)
+        try await ModelDownloader(baseURL: url).fetch(experiment, into: root)
+        XCTAssertTrue(ModelDownloader.isInstalled(experiment, in: root))
+
         // Wrong hash: discarded, never installed.
         let root2 = root.appendingPathComponent("bad")
         do { try await ModelDownloader(baseURL: url).fetch(model(String(repeating: "0", count: 64)), into: root2); XCTFail() }

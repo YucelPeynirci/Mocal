@@ -10,6 +10,12 @@ struct ContentView: View {
             }
             if store.setup == .ready || store.setup == .external { workspace } else { SetupView() }
         }
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                SettingsLink { Label("Settings", systemImage: "gearshape") }
+                    .help("Open Mocal Settings")
+            }
+        }
     }
 
     private var workspace: some View {
@@ -22,7 +28,7 @@ struct ContentView: View {
                 Welcome()
             }
             Divider()
-            StatusBar(tab: store.tabs.first(where: { $0.id == store.selection }))
+            StatusBar(tab: store.tabs.first(where: { $0.id == store.selection }), engine: store.engine)
         }
     }
 }
@@ -425,22 +431,51 @@ struct PermissionBar: View {
 /// Minimal local performance indicators; sampled only while the window exists.
 struct StatusBar: View {
     let tab: ProjectTab?
+    @ObservedObject var engine: Engine
     @State private var headroom = Headroom.sample()
+    @State private var performance: InferencePerformance?
     var body: some View {
-        HStack(spacing: 12) {
-            Label(label, systemImage: "memorychip").foregroundStyle(color)
-            Text("headroom \(gib(headroom.availableBytes)) GiB")
-            Text("swap \(gib(headroom.swapUsedBytes)) GiB")
-            Spacer()
-            if let tab { ContextIndicator(tab: tab) }
-        }.font(.caption).padding(.horizontal, 8).padding(.vertical, 4)
-        .task {
+        ViewThatFits(in: .horizontal) {
+            indicators(showMemoryDetails: true)
+            indicators(showMemoryDetails: false)
+        }
+        .font(.caption).monospacedDigit().padding(.horizontal, 12).padding(.vertical, 6)
+        .task(id: engine.state) {
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(5))
                 headroom = Headroom.sample()
+                performance = engine.latestPerformance()
+                do { try await Task.sleep(for: .seconds(5)) } catch { return }
             }
         }
     }
+
+    private func indicators(showMemoryDetails: Bool) -> some View {
+        HStack(spacing: 12) {
+            Label(label, systemImage: "memorychip").foregroundStyle(color)
+                .help("Memory pressure: \(label). Available: \(gib(headroom.availableBytes)) GiB. Swap: \(gib(headroom.swapUsedBytes)) GiB.")
+            if showMemoryDetails {
+                Text("headroom \(gib(headroom.availableBytes)) GiB")
+                Text("swap \(gib(headroom.swapUsedBytes)) GiB")
+            }
+            Spacer(minLength: 8)
+            if let tab { ContextIndicator(tab: tab).fixedSize(horizontal: true, vertical: false) }
+            if engine.state == .ready {
+                Divider().frame(height: 12)
+                rate("Prefill", performance?.prefill)
+                    .help("Uncached prompt tokens per second in the latest completed model call across all folders.")
+                rate("Decode", performance?.decode)
+                    .help("Generated tokens per second after the first token in the latest completed model call across all folders.")
+            }
+        }
+    }
+
+    private func rate(_ label: String, _ value: Double?) -> some View {
+        HStack(spacing: 4) {
+            Text(label).foregroundStyle(.secondary)
+            Text(value.map { "\($0.formatted(.number.precision(.fractionLength(1)))) tok/s" } ?? "—")
+        }.fixedSize(horizontal: true, vertical: false).accessibilityElement(children: .combine)
+    }
+
     private var label: String { headroom.pressure == .normal ? "normal" : headroom.pressure == .warning ? "warning" : "critical" }
     private var color: Color { headroom.pressure == .normal ? .green : headroom.pressure == .warning ? .orange : .red }
     private func gib(_ b: UInt64) -> String { String(format: "%.1f", Double(b) / 1_073_741_824) }
@@ -458,10 +493,18 @@ struct ContextIndicator: View {
     }
 }
 
-/// First launch and every state before chat is possible. One model, no options.
+/// First launch and the states before chat is available.
 struct SetupView: View {
     @EnvironmentObject var store: Store
     var body: some View {
+        GeometryReader { geometry in
+            ScrollView {
+                setupContent.frame(minHeight: geometry.size.height)
+            }
+        }
+    }
+
+    private var setupContent: some View {
         VStack(spacing: 16) {
             switch store.setup {
             case .checking, .starting:
@@ -473,6 +516,9 @@ struct SetupView: View {
                 Text("After this one-time download, Mocal runs on your Mac and can work offline.")
                     .foregroundStyle(.secondary)
                 VStack(spacing: 8) {
+                    if let model = store.selectedModel {
+                        Text(model.name).font(.callout.weight(.medium))
+                    }
                     sizeRow("Model size", total)
                     if remaining < total { sizeRow("Still to download", remaining) }
                     Divider()
@@ -515,6 +561,13 @@ struct SetupView: View {
                 Button("Try Again") { Task { await store.retry() } }.buttonStyle(.borderedProminent)
             case .ready, .external:
                 EmptyView()
+            }
+            if store.canSelectModel {
+                DisclosureGroup("Model source") {
+                    ModelSourceControls().padding(.top, 8)
+                }
+                .font(.callout)
+                .multilineTextAlignment(.leading)
             }
         }
         .multilineTextAlignment(.center)

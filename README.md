@@ -53,12 +53,12 @@ Then start it with `open ~/Applications/Mocal.app` (or `~/.local/bin/mocal`). Ru
 | 💬 **A real agent, not just chat** | It reads files, edits them and runs commands in your folder, and asks before changes. A run of actions folds into one line such as "Completed 6 actions"; open it to see every step. Replies render as Markdown with copyable code blocks. |
 | 🧠 **One reasoning dial** | Off, Low, High or Extra high, per tab. Nothing else to configure. |
 | 📊 **Honest context meter** | The bottom bar shows how much of the context window is used. Mocal summarizes older messages for you before it runs out. |
-| 🔒 **Stays on your Mac** | Local-only engine, no telemetry. Commands run inside the macOS sandbox, confined to your project folder. |
+| 🔒 **Stays on your Mac** | Local inference. Performance measurements stay on your Mac. Commands run inside the macOS sandbox, confined to your project folder. |
 | ⏻ **Quits completely** | Close the window and the engine and agents stop. Nothing runs in the background. |
 
 ## Why it is light on memory
 
-- ⚡ **One fixed, tuned model.** Qwen4-35B-A3B is a mixture-of-experts model: only about 3B parameters work per token. It ships at 3-bit quantization with multi-token prediction. Nothing to choose or misconfigure.
+- ⚡ **A tuned default model.** Qwen4-35B-A3B is a mixture-of-experts model: only about 3B parameters work per token. It ships at 3-bit quantization with multi-token prediction.
 - 🧩 **Experts load on demand.** Only the currently useful experts stay in RAM; the rest are read from the SSD. The working set can be far smaller than the model file.
 - 🌡️ **It follows live memory pressure, not installed RAM.** When you open other apps, Mocal gives memory back step by step and takes it again when there is room. It avoids swap and needless SSD writes.
 - 🔗 **One shared engine.** All tabs use a single model process.
@@ -76,11 +76,17 @@ Mocal is meant for long sessions on large codebases: explore, remember what it f
 - 🗂️ **It leaves your project clean.** Shell temp files go to a private temp folder, not into your repository.
 - 📈 **Measured, with limits.** On a real 225K-line Python repository, a long investigation followed by a real bug fix and recall questions finished in 3 of 3 runs (8–16 minutes), where the previous version failed 2 of 2. The generated fix missed three edge cases that the upstream tests check, so treat its changes as a draft to review. Method and caveats: [docs/RELEASE.md](docs/RELEASE.md).
 
+## Settings and performance
+
+The bottom bar shows the selected chat’s context and the shared engine’s latest completed prefill and decode rates. Settings shows model, conversation and cache paths with Finder shortcuts.
+
+Open **Model Source** during setup or in Settings to see the default URL or check a public Hugging Face URL for an experimental MLX Qwen4 MoE model. Mocal shows the download size before you confirm, verifies the files, and uses the selected model for the current launch. Downloaded files can be reused on future launches.
+
 ## Privacy and safety
 
-- Inference is local. There is no account, API key, cloud service or telemetry.
+- Inference and performance measurements stay on your Mac. No account or API key is required.
 - Analysis is read-only. The agent asks before it writes files or runs commands, and terminal commands run in a macOS sandbox with the network denied.
-- Conversations and recent folders live in `~/Library/Application Support/Mocal`, never in your project folder or in this repository.
+- Conversations live in `~/Library/Application Support/Mocal`. Recent folder paths live in Mocal’s macOS preferences.
 - No helper files are written into your project.
 
 ## FAQ
@@ -102,7 +108,7 @@ Mocal is meant for long sessions on large codebases: explore, remember what it f
 | Interface | Swift / SwiftUI |
 | Agent | [ZeroStack](https://github.com/gi-dellav/zerostack), GPL-3.0-only, with small patches |
 | UI-to-agent transport | ACP over stdio |
-| Model | [Qwen4-35B-A3B-oQ3e-mtp](https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ3e-mtp), the single fixed checkpoint |
+| Model | [Qwen4-35B-A3B-oQ3e-mtp](https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ3e-mtp), the pinned default checkpoint |
 | Inference | [Oxil](https://github.com/zach0028/oxil) on MLX, one shared engine, with small patches for live memory pressure and expert offload |
 
 Mocal reuses upstream tools, permissions, context and session storage. It adds no gateway, resource daemon, supervisor, custom session database or cloud service.
