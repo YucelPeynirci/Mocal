@@ -368,3 +368,18 @@ AC, Low Power Mode on), two runs per binary from one cloned cache image gave
 identical restart restores (460, 478 and 456 cached tokens), TTFT of 0.49–0.63 s
 in both, and no swapouts. No speed or SSD-write benefit was measured; this is a
 reliability fix only.
+
+## Patch 0018: large prefill steps unless a request is waiting
+
+With expert slots below 256 every prefill step streams the whole expert set again (about 19.5 GB logical for 64 slots, 40 layers), so step size sets the cost of a cold prompt. Since patch 0013 the worker used 512-token steps whenever more than one decode slot was configured, even with nobody else waiting. The worker now uses 2,048-token steps (the single-slot size) and drops to 512 only while another request is queued or running.
+
+Pinned Oxil plus 0001-0017, Qwen4-35B-A3B-oQ3e-mtp, TQ4, MTP, 64 expert slots, two decode slots, 12 GiB engine ceiling, 32 GiB Mac mini M6, macOS 27.2.1, AC, Low Power Mode on, no new swapouts in any run, two repeats per arm. A test-only override of the step size gave:
+
+| Step | 4,092-token cold TTFT | 18,321-token cold TTFT | Sampled peak (18K) |
+|---|---|---|---|
+| 512 (old) | 16.8-17.9 s | 64.8-65.0 s | 8.3 GiB |
+| 2,048 | 11.5 s | 40.0-40.3 s | 8.7 GiB |
+| 4,096 | 10.5 s | 38.4-38.6 s | 9.5 GiB |
+| 8,192 | 10.5 s | 37.1-37.6 s | 10.5 GiB |
+
+Larger than 2,048 gains 4-9% for 0.8-1.8 GiB more footprint and was not adopted. With the adopted policy a single request measured 11.4-11.6 s and 39.6-39.9 s. With a short request submitted one second after a cold 4K prompt: the 4K prompt finished first token in 13.8-14.8 s instead of 16.8-17.6 s, while the short request waited 9.7-10.3 s (one run 6.8 s) instead of 5.9-6.8 s, because it can only start at the next step boundary of the 2,048-token step already running. Token boundaries changed, so greedy text is not bit-identical to the 512-step run after the first few tokens (the same holds for any change in step size); equality between step sizes was not claimed.
