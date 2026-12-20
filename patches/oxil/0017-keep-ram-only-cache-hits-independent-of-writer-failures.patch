@@ -1,0 +1,238 @@
+--- a/crates/oxil-kv/src/nvme_store.rs
++++ b/crates/oxil-kv/src/nvme_store.rs
+@@ -1,6 +1,5 @@
+ //! Content-addressed `NVMe` SSD persistence tier for `HYPIC-Qwen4` (Blake3-verified zero-copy `mmap`).
+ 
+-use std::collections::HashSet;
+ use std::fs;
+ use std::path::{Path, PathBuf};
+ use std::sync::atomic::{AtomicU64, Ordering};
+@@ -36,8 +35,6 @@
+     max_disk_bytes: u64,
+     disk_bytes: Arc<AtomicU64>,
+     writer: Mutex<AsyncNvmeWriter>,
+-    pending_chunks: Mutex<HashSet<ChunkHash>>,
+-    pending_boundaries: Mutex<HashSet<ChunkHash>>,
+ }
+ 
+ impl NvmeTier {
+@@ -63,8 +60,6 @@
+             max_disk_bytes,
+             writer: Mutex::new(AsyncNvmeWriter::spawn(Arc::clone(&disk_bytes))),
+             disk_bytes,
+-            pending_chunks: Mutex::new(HashSet::new()),
+-            pending_boundaries: Mutex::new(HashSet::new()),
+         })
+     }
+ 
+@@ -91,12 +86,6 @@
+             .lock()
+             .map_err(|_| KvError::Io("NVMe writer lock poisoned".into()))?;
+         let _ = writer.flush()?;
+-        if let Ok(mut pending) = self.pending_chunks.lock() {
+-            pending.clear();
+-        }
+-        if let Ok(mut pending) = self.pending_boundaries.lock() {
+-            pending.clear();
+-        }
+         Ok(())
+     }
+ 
+@@ -154,38 +143,33 @@
+ 
+     /// Queues an atomic single-pass `.safetensors` + Blake3 write on the background I/O thread.
+     pub fn persist_chunk(&mut self, entry: &CachedChunkEntry) -> Result<u64, KvError> {
+-        let hex = entry.hash.to_hex();
+-        if self.chunks_dir.join(format!("{hex}.json")).is_file()
+-            || !mark_pending(&self.pending_chunks, entry.hash)?
+-        {
+-            return Ok(0);
+-        }
+-        let job = prepare_chunk_write_job(&self.chunks_dir, entry)?;
+-        self.submit_job(job)
++        let manifest = self.chunks_dir.join(format!("{}.json", entry.hash.to_hex()));
++        self.submit_job(manifest, || prepare_chunk_write_job(&self.chunks_dir, entry))
+     }
+ 
+     /// Queues an atomic prefix boundary snapshot manifest (and optional overrides) on the background thread.
+     pub fn persist_boundary(&mut self, snap: &PrefixBoundarySnapshot) -> Result<u64, KvError> {
+-        let hex = snap.chain_hash.to_hex();
+-        if self.boundaries_dir.join(format!("{hex}.json")).is_file()
+-            || !mark_pending(&self.pending_boundaries, snap.chain_hash)?
+-        {
+-            return Ok(0);
+-        }
+-        let job = prepare_boundary_write_job(&self.boundaries_dir, snap)?;
+-        self.submit_job(job)
+-    }
+-
+-    fn submit_job(&self, job: WriteJob) -> Result<u64, KvError> {
++        let manifest = self.boundaries_dir.join(format!("{}.json", snap.chain_hash.to_hex()));
++        self.submit_job(manifest, || prepare_boundary_write_job(&self.boundaries_dir, snap))
++    }
++
++    fn submit_job(
++        &self,
++        manifest: PathBuf,
++        prepare: impl FnOnce() -> Result<WriteJob, KvError>,
++    ) -> Result<u64, KvError> {
+         let mut writer = self
+             .writer
+             .lock()
+             .map_err(|_| KvError::Io("NVMe writer lock poisoned".into()))?;
+-        writer.submit(job)
++        writer.submit(manifest, prepare)
+     }
+ 
+     /// Verifies Blake3 digests of multiple chunks in parallel across CPU cores (`~10 GB/s`).
+     pub fn verify_chunks_parallel(&self, hashes: &[ChunkHash]) -> Result<(), KvError> {
++        if hashes.is_empty() {
++            return Ok(());
++        }
+         self.flush()?;
+         if hashes.len() <= 1 {
+             for &h in hashes {
+@@ -261,7 +245,6 @@
+         backend: &MlxBackend,
+         hash: ChunkHash,
+     ) -> Result<CachedChunkEntry, KvError> {
+-        self.flush()?;
+         touch_chunk_mtime(&self.chunks_dir, hash);
+         load_chunk_files(&self.chunks_dir, backend, hash, true)
+     }
+@@ -271,13 +254,6 @@
+         self.flush()?;
+         load_boundary_files(&self.boundaries_dir, chain_hash)
+     }
+-}
+-
+-fn mark_pending(set: &Mutex<HashSet<ChunkHash>>, hash: ChunkHash) -> Result<bool, KvError> {
+-    let mut guard = set
+-        .lock()
+-        .map_err(|_| KvError::Io("NVMe pending lock poisoned".into()))?;
+-    Ok(guard.insert(hash))
+ }
+ 
+ fn prepare_boundary_write_job(
+--- a/crates/oxil-kv/src/nvme_writer.rs
++++ b/crates/oxil-kv/src/nvme_writer.rs
+@@ -1,6 +1,7 @@
+ //! Bounded background `NVMe` SSD writer overlapping single-pass `.safetensors` + Blake3 I/O
+ //! with GPU prefill of the next chunk while returning tensor handles to the main thread for `Drop`.
+ 
++use std::collections::VecDeque;
+ use std::fs;
+ use std::path::PathBuf;
+ use std::sync::Arc;
+@@ -38,7 +39,7 @@
+ pub(crate) struct AsyncNvmeWriter {
+     tx: Option<SyncSender<WriteJob>>,
+     done_rx: Receiver<WriteDone>,
+-    in_flight: usize,
++    pending: VecDeque<PathBuf>,
+     disk_bytes: Arc<AtomicU64>,
+     handle: Option<JoinHandle<()>>,
+ }
+@@ -55,14 +56,22 @@
+         Self {
+             tx: handle.as_ref().map(|_| tx),
+             done_rx,
+-            in_flight: 0,
++            pending: VecDeque::new(),
+             disk_bytes,
+             handle,
+         }
+     }
+ 
+-    pub(crate) fn submit(&mut self, job: WriteJob) -> Result<u64, KvError> {
++    pub(crate) fn submit(
++        &mut self,
++        manifest: PathBuf,
++        prepare: impl FnOnce() -> Result<WriteJob, KvError>,
++    ) -> Result<u64, KvError> {
+         let (completed, _) = self.drain_nonblocking()?;
++        if self.pending.contains(&manifest) || manifest.is_file() {
++            return Ok(completed);
++        }
++        let job = prepare()?;
+         let Some(tx) = self.tx.as_ref() else {
+             let added = execute_job_sync(job)?;
+             if added > 0 {
+@@ -72,16 +81,16 @@
+         };
+         tx.send(job)
+             .map_err(|_| KvError::Io("NVMe background writer channel closed".into()))?;
+-        self.in_flight += 1;
++        self.pending.push_back(manifest);
+         Ok(completed)
+     }
+ 
+     pub(crate) fn flush(&mut self) -> Result<u64, KvError> {
+         let mut total = 0u64;
+         let mut first_err: Option<KvError> = None;
+-        while self.in_flight > 0 {
++        while !self.pending.is_empty() {
+             if let Ok(done) = self.done_rx.recv() {
+-                self.in_flight -= 1;
++                self.pending.pop_front();
+                 drop(done.shard);
+                 match done.result {
+                     Ok(bytes) => total += bytes,
+@@ -89,7 +98,7 @@
+                     Err(_) => {}
+                 }
+             } else {
+-                self.in_flight = 0;
++                self.pending.clear();
+                 if first_err.is_none() {
+                     first_err = Some(KvError::Io("NVMe background writer exited early".into()));
+                 }
+@@ -108,7 +117,7 @@
+         loop {
+             match self.done_rx.try_recv() {
+                 Ok(done) => {
+-                    self.in_flight = self.in_flight.saturating_sub(1);
++                    self.pending.pop_front();
+                     drop(done.shard);
+                     drained += 1;
+                     match done.result {
+@@ -119,7 +128,7 @@
+                 }
+                 Err(TryRecvError::Empty) => break,
+                 Err(TryRecvError::Disconnected) => {
+-                    self.in_flight = 0;
++                    self.pending.clear();
+                     break;
+                 }
+             }
+--- a/crates/oxil-kv/tests/nvme_tier.rs
++++ b/crates/oxil-kv/tests/nvme_tier.rs
+@@ -454,3 +454,28 @@
+     let _ = fs::remove_dir_all(&dir);
+     Ok(())
+ }
++
++#[test]
++fn ram_only_verification_does_not_wait_for_writes_and_failed_boundary_is_retryable()
++-> Result<(), KvError> {
++    let dir = unique_temp_dir("ram_only");
++    let result = (|| {
++        let mut tier = oxil_kv::NvmeTier::open(&dir)?;
++        let chain = ChunkHash::compute("chain", &[TokenId(1)]);
++        let chunk = ChunkHash::compute("chunk", &[TokenId(1)]);
++        let snapshot = PrefixBoundarySnapshot::referencing_chunk(chain, 1, chunk);
++        let blocked = dir.join("boundaries").join(format!("{}.json.tmp", chain.to_hex()));
++        fs::create_dir(&blocked).expect("block the manifest temporary file");
++
++        tier.persist_boundary(&snapshot)?;
++        tier.verify_chunks_parallel(&[])?;
++        assert!(tier.flush().is_err(), "explicit flush must report the failed write");
++
++        fs::remove_dir(blocked).expect("restore boundary writes");
++        tier.persist_boundary(&snapshot)?;
++        assert_eq!(tier.load_boundary(chain)?.terminal_chunk_hash, chunk);
++        Ok(())
++    })();
++    fs::remove_dir_all(dir).expect("remove temporary cache");
++    result
++}

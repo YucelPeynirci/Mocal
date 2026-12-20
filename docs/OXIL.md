@@ -352,3 +352,19 @@ These measurements demonstrate removal of the delayed post-unload graphics
 state in the tested scenario. Active physical peaks and steady decode memory
 overlapped across settings. Other Apple GPU and macOS versions were outside
 this comparison.
+
+### RAM-only cache hits and failed SSD writes
+
+Oxil patch 0017 stops an empty HYPIC verification plan (a RAM-only hit) from
+synchronizing the SSD writer. On the pinned engine, a queued write that failed
+with an ordinary filesystem error was returned to that unrelated request. The
+patch tracks ordered manifest paths only until completion, so a failed boundary
+write is reported by the explicit writer flush and the boundary is persisted on
+retry. A test with an injected failure covers both.
+
+The oxil-kv library and NVMe tier tests (10) pass, including cold reopen,
+integrity, TQ4 and the LRU quota checks. On a 32 GiB Mac mini M6 (macOS 27.2.1,
+AC, Low Power Mode on), two runs per binary from one cloned cache image gave
+identical restart restores (460, 478 and 456 cached tokens), TTFT of 0.49–0.63 s
+in both, and no swapouts. No speed or SSD-write benefit was measured; this is a
+reliability fix only.
