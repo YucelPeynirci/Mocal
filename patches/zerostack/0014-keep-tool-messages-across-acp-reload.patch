@@ -1,0 +1,106 @@
+--- a/src/extras/acp/mod.rs
++++ b/src/extras/acp/mod.rs
+@@ -1521,7 +1521,10 @@
+     };
+     // Record the answer (or roll the prompt back if there was none) before
+     // responding, so a follow-up prompt never races the bookkeeping.
+-    if let Some(sess) = state.sessions.lock().await.get_mut(&session_id) {
++    // A turn that compacted mid-run is already summarised: its tool output stays out.
++    if completed_summary.is_none()
++        && let Some(sess) = state.sessions.lock().await.get_mut(&session_id)
++    {
+         sess.record_turn(turn_id, turn_messages);
+     }
+     finish_turn_with_metrics(
+@@ -1919,7 +1922,30 @@
+     }
+     if let Err(e) = crate::session::storage::save_session(&stored) {
+         tracing::warn!("ACP session {id} not saved: {e}");
++        return;
++    }
++    // The transcript above is text only. The model-side history (tool calls and
++    // results) goes next to it so a reloaded session still knows what it did.
++    // Tools are never re-run: this is only what the model is shown.
++    let state_json = serde_json::json!({ "turns": sess.transcript.len(), "messages": &sess.messages });
++    let saved = crate::session::storage::run_state_path(&id)
++        .and_then(|path| crate::session::storage::atomic_write(&path, &state_json.to_string()));
++    if let Err(e) = saved {
++        tracing::warn!("ACP session {id} history not saved: {e}");
++    }
++}
++
++/// The saved model-side history of `id`, only when it still matches the
++/// stored transcript of `turns` entries (otherwise the text history is used).
++fn load_run_state(id: &str, turns: usize) -> Option<Vec<Message>> {
++    #[derive(serde::Deserialize)]
++    struct RunState {
++        turns: usize,
++        messages: Vec<Message>,
+     }
++    let path = crate::session::storage::run_state_path(id).ok()?;
++    let state: RunState = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
++    (state.turns == turns).then_some(state.messages)
+ }
+ 
+ // --- Permission ---
+@@ -2109,7 +2135,8 @@
+ 
+     #[cfg(feature = "mcp")]
+     let mut session_state = SessionState::new(
+-        crate::agent::runner::convert_history(&stored),
++        load_run_state(&id, transcript.len())
++            .unwrap_or_else(|| crate::agent::runner::convert_history(&stored)),
+         transcript,
+         req.cwd.clone(),
+     );
+@@ -2120,7 +2147,8 @@
+     }
+     #[cfg(not(feature = "mcp"))]
+     let mut session_state = SessionState::new(
+-        crate::agent::runner::convert_history(&stored),
++        load_run_state(&id, transcript.len())
++            .unwrap_or_else(|| crate::agent::runner::convert_history(&stored)),
+         transcript,
+         req.cwd.clone(),
+     );
+@@ -2348,6 +2376,14 @@
+     }
+ 
+     #[test]
++    fn run_state_survives_json_and_ignores_a_missing_file() {
++        let history = vec![Message::user("fix it"), Message::assistant("Fixed.")];
++        let json = serde_json::to_string(&history).unwrap();
++        assert_eq!(serde_json::from_str::<Vec<Message>>(&json).unwrap(), history);
++        assert!(load_run_state("no-such-session-id", 0).is_none());
++    }
++
++    #[test]
+     fn cancelled_turn_keeps_the_prompt_and_partial_answer() {
+         let mut session = empty_session();
+         answered_turn(&mut session, "first", "reply");
+--- a/src/session/storage.rs
++++ b/src/session/storage.rs
+@@ -72,6 +72,12 @@
+         anyhow::bail!("invalid session id '{}'", id.escape_debug());
+     }
+     Ok(session_dir().join(format!("{id}.json")))
++}
++
++/// Sidecar of a stored session: the model-side history of the conversation
++/// (tool calls and results included), which the text transcript cannot hold.
++pub fn run_state_path(id: &str) -> anyhow::Result<PathBuf> {
++    Ok(session_path(id)?.with_extension("run"))
+ }
+ 
+ /// True when a session file with this id already exists.
+--- a/src/sandbox.rs
++++ b/src/sandbox.rs
+@@ -971,7 +971,7 @@
+ /// Shown to the model when a sandboxed command is refused something. Without
+ /// it the raw "Operation not permitted" reads like a broken machine.
+ #[cfg(target_os = "macos")]
+-const MACOS_SANDBOX_HINT: &str = "\n[Shell sandbox] The command was denied access by its sandbox. Use authorized paths and tools for this session. Network access is disabled in this sandbox.\n";
++const MACOS_SANDBOX_HINT: &str = "\n[Shell sandbox] The command was denied access by its sandbox. Use authorized paths and tools for this session. Folders outside the project cannot be reached from the shell; the read, grep and list_dir tools can open them after the user approves the path. Network access is disabled in this sandbox.\n";
+ 
+ /// Symlink-resolved containment: whether `inner` is `outer` or lives under it.
+ /// The mount policy turns on this question twice (which masks a read-write

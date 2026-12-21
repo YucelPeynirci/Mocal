@@ -189,6 +189,24 @@ final class ProjectTab: ObservableObject, Identifiable {
     }
 
     /// Appends the buffered text to the chat now; call before anything that must see it.
+    /// A stopped turn is stored as plain assistant text ending in the agent's
+    /// interruption marker; shown again, it reads as the same "Stopped" note as live.
+    private func markStoppedTurns() {
+        var result: [ChatItem] = []
+        for var item in items {
+            guard case .assistant = item.kind else { result.append(item); continue }
+            let whole = "[Interrupted by the user before I replied.]", tail = "\n\n[Interrupted by the user.]"
+            if item.text == whole {
+                result.append(.init(kind: .notice, text: "Stopped"))
+            } else if item.text.hasSuffix(tail) {
+                item.text.removeLast(tail.count)
+                result.append(item)
+                result.append(.init(kind: .notice, text: "Stopped"))
+            } else { result.append(item) }
+        }
+        if result != items { items = result }
+    }
+
     func flushStream() {
         flushTask?.cancel()
         flushTask = nil
@@ -255,6 +273,7 @@ final class ProjectTab: ObservableObject, Identifiable {
                 return
             }
             flushStream()
+            markStoppedTurns()
             history = sessions
             sessionID = id
             ready = true
@@ -323,6 +342,7 @@ final class ProjectTab: ObservableObject, Identifiable {
                 try await client.loadSession(id: summary.id, cwd: folder.path)
                 guard self.client === client else { return }
                 flushStream()
+                markStoppedTurns()
                 sessionID = summary.id
             } catch {
                 guard self.client === client else { return }
@@ -503,7 +523,7 @@ struct AgentSettings {
         Keep answers under four lines unless the user asks for detail. Skip preambles and code summaries unless asked.
         Read before editing, verify changes, and follow existing code patterns. Avoid unrelated edits, new dependencies, and unsolicited code comments.
         Use the fewest tool calls necessary. Batch independent calls, read sufficiently large sections, and reuse results. The agent blocks repeated reads of the same section until the file changes.
-        Ask before changing system settings or adding dependencies. If a shell command is blocked, use project tools or installed tools. When something must run outside the sandbox, explain what the user can run.
+        Ask before changing system settings or adding dependencies. To look at another folder, open it with the read, grep or list_dir tools using its full path; the shell cannot reach it. If a shell command is blocked, use project tools or installed tools. When something must run outside the sandbox, explain what the user can run.
         """
         try policy.write(to: configDir.appendingPathComponent("mocal.md"), atomically: true, encoding: .utf8)
         let window = contextWindow.map { "compact_enabled = true\ncontext_window = \($0)\n" } ?? ""
