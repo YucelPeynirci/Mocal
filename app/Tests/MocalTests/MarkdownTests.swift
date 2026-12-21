@@ -51,3 +51,15 @@ final class MarkdownTests: XCTestCase {
         XCTAssertEqual(Markdown.parse("").count, 0)
     }
 }
+
+final class MarkdownRenderTests: XCTestCase {
+    func testOneStringHoldsEveryBlockSoSelectionCanSpanThem() {
+        let s = Markdown.attributed("# Title\n\nHello **bold** `x`.\n\n- one\n- two\n\n```\nlet a = 1\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n[ok](https://example.com)")
+        XCTAssertEqual(s.string, "Title\nHello bold x.\n•\tone\n•\ttwo\nlet a = 1\na\tb\n1\t2\nok")
+        let link = s.attribute(.link, at: s.length - 1, effectiveRange: nil) as? URL
+        XCTAssertEqual(link?.absoluteString, "https://example.com")
+        let bold = s.attribute(.font, at: 12, effectiveRange: nil) as? NSFont
+        XCTAssertTrue(bold?.fontDescriptor.symbolicTraits.contains(.bold) ?? false)
+    }
+    func testEmptyReplyIsEmpty() { XCTAssertEqual(Markdown.attributed("").length, 0) }
+}

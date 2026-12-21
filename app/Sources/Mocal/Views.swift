@@ -344,8 +344,12 @@ struct ItemView: View {
                 .accessibilityLabel("You: \(item.text)")
         case .assistant:
             VStack(alignment: .leading, spacing: 6) {
-                Text("Mocal").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                MarkdownView(source: item.text)
+                HStack {
+                    Text("Mocal").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                    CopyButton(text: item.text)
+                }
+                SelectableText(text: Markdown.attributed(item.text))
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
         case .notice:
             Text(item.text).font(.callout).foregroundStyle(.orange).textSelection(.enabled)
@@ -799,5 +803,23 @@ struct ScrollAnchor: NSViewRepresentable {
                 MainActor.assumeIsolated { self.state.attach(scrollView) }
             }
         }
+    }
+}
+
+/// Copies a whole reply as the Markdown the model wrote.
+struct CopyButton: View {
+    let text: String
+    @State private var copied = false
+    var body: some View {
+        Button {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(text, forType: .string)
+            copied = true
+            Task { try? await Task.sleep(for: .seconds(1.5)); copied = false }
+        } label: {
+            Image(systemName: copied ? "checkmark" : "doc.on.doc").font(.caption)
+        }
+        .buttonStyle(.plain).foregroundStyle(.secondary)
+        .help("Copy reply").accessibilityLabel("Copy reply")
     }
 }

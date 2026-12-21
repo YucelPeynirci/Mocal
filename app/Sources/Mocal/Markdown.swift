@@ -101,94 +101,139 @@ enum Markdown {
     }
 }
 
-struct MarkdownView: View {
-    let source: String
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            ForEach(Markdown.blocks(source)) { BlockView(block: $0) }
-        }
-        .lineSpacing(2)
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-}
+extension Markdown {
+    private static let attributedCache: NSCache<NSString, NSAttributedString> = { let c = NSCache<NSString, NSAttributedString>(); c.countLimit = 200; return c }()
 
-private struct BlockView: View {
-    let block: MDBlock
-    var body: some View {
-        switch block.kind {
-        case .paragraph:
-            Text(block.text).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-        case .heading(let level):
-            Text(block.text).font(headingFont(level)).textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true).padding(.top, 4)
-                .accessibilityAddTraits(.isHeader)
-        case .item(let marker, let depth):
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text(marker).frame(minWidth: 16, alignment: .trailing).foregroundStyle(.secondary)
-                Text(block.text).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-            }.padding(.leading, CGFloat(depth - 1) * 20)
-        case .quote:
-            HStack(spacing: 8) {
-                Rectangle().fill(.quaternary).frame(width: 3)
-                Text(block.text).foregroundStyle(.secondary).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-            }
-        case .rule:
-            Divider()
-        case .code(let language):
-            CodeBlock(language: language, code: String(block.text.characters))
-        case .table:
-            Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 4) {
-                ForEach(Array(block.rows.enumerated()), id: \.offset) { index, row in
-                    GridRow {
-                        ForEach(Array(row.enumerated()), id: \.offset) { _, cell in
-                            Text(cell).fontWeight(index == 0 ? .semibold : .regular).textSelection(.enabled)
-                        }
+    /// The whole reply as one attributed string, so a single text view can select and copy
+    /// across paragraphs, lists, code and tables.
+    static func attributed(_ source: String) -> NSAttributedString {
+        if let hit = attributedCache.object(forKey: source as NSString) { return hit }
+        let result = render(blocks(source))
+        attributedCache.setObject(result, forKey: source as NSString)
+        return result
+    }
+
+    private static let bodySize: CGFloat = 13
+
+    static func render(_ blocks: [MDBlock]) -> NSAttributedString {
+        let out = NSMutableAttributedString()
+        let body = NSFont.systemFont(ofSize: bodySize)
+        for (index, block) in blocks.enumerated() {
+            let style = NSMutableParagraphStyle()
+            style.lineSpacing = 2
+            style.paragraphSpacing = 8
+            let piece = NSMutableAttributedString()
+            if index > 0, case .code = blocks[index - 1].kind { style.paragraphSpacingBefore = 8 }   // code lines carry no spacing of their own
+            switch block.kind {
+            case .paragraph:
+                piece.append(inline(block.text, font: body))
+            case .heading(let level):
+                let size: CGFloat = [1: 18, 2: 16, 3: 14][level] ?? 13
+                piece.append(inline(block.text, font: .boldSystemFont(ofSize: size)))
+                style.paragraphSpacingBefore = index == 0 ? 0 : 6
+            case .item(let marker, let depth):
+                let indent = CGFloat(depth - 1) * 20
+                style.firstLineHeadIndent = marker.isEmpty ? indent + 18 : indent
+                style.headIndent = indent + 18
+                style.tabStops = [NSTextTab(textAlignment: .left, location: indent + 18)]
+                style.paragraphSpacing = 3
+                if !marker.isEmpty { piece.append(NSAttributedString(string: marker + "\t", attributes: [.font: body, .foregroundColor: NSColor.secondaryLabelColor])) }
+                piece.append(inline(block.text, font: body))
+            case .quote(let depth):
+                style.firstLineHeadIndent = CGFloat(depth) * 14
+                style.headIndent = CGFloat(depth) * 14
+                piece.append(inline(block.text, font: body))
+                piece.addAttribute(.foregroundColor, value: NSColor.secondaryLabelColor, range: NSRange(location: 0, length: piece.length))
+            case .rule:
+                piece.append(NSAttributedString(string: String(repeating: "\u{2500}", count: 24),
+                                                attributes: [.font: body, .foregroundColor: NSColor.tertiaryLabelColor]))
+            case .code:
+                let mono = NSFont.monospacedSystemFont(ofSize: bodySize - 1, weight: .regular)
+                piece.append(NSAttributedString(string: String(block.text.characters), attributes: [
+                    .font: mono, .foregroundColor: NSColor.labelColor, .backgroundColor: NSColor.labelColor.withAlphaComponent(0.07)]))
+                style.lineSpacing = 1
+                style.paragraphSpacing = 0
+                style.paragraphSpacingBefore = 6
+            case .table:
+                let columns = block.rows.map(\.count).max() ?? 0
+                var widths = [CGFloat](repeating: 0, count: columns)
+                for (r, row) in block.rows.enumerated() {
+                    for (c, cell) in row.enumerated() {
+                        widths[c] = max(widths[c], inline(cell, font: r == 0 ? .boldSystemFont(ofSize: bodySize) : body).size().width)
                     }
-                    if index == 0 { Divider().gridCellUnsizedAxes(.horizontal).gridCellColumns(max(row.count, 1)) }
+                }
+                var location: CGFloat = 0
+                style.tabStops = widths.dropLast().map { width in location += width + 24; return NSTextTab(textAlignment: .left, location: location) }
+                style.paragraphSpacing = 2
+                for (r, row) in block.rows.enumerated() {
+                    for (c, cell) in row.enumerated() {
+                        if c > 0 { piece.append(NSAttributedString(string: "\t", attributes: [.font: body])) }
+                        piece.append(inline(cell, font: r == 0 ? .boldSystemFont(ofSize: bodySize) : body))
+                    }
+                    if r < block.rows.count - 1 { piece.append(NSAttributedString(string: "\n", attributes: [.font: body])) }
                 }
             }
-            .padding(8).background(.background.secondary, in: RoundedRectangle(cornerRadius: 6))
+            piece.addAttribute(.paragraphStyle, value: style, range: NSRange(location: 0, length: piece.length))
+            out.append(piece)
+            if index < blocks.count - 1 { out.append(NSAttributedString(string: "\n", attributes: [.font: body, .paragraphStyle: style])) }
         }
+        return out
     }
-    private func headingFont(_ level: Int) -> Font {
-        switch level {
-        case 1: .title2.bold()
-        case 2: .title3.bold()
-        case 3: .headline
-        default: .subheadline.bold()
+
+    private static func inline(_ text: AttributedString, font: NSFont) -> NSMutableAttributedString {
+        let out = NSMutableAttributedString()
+        for run in text.runs {
+            var f = font
+            let intent = run.inlinePresentationIntent ?? []
+            if intent.contains(.code) { f = .monospacedSystemFont(ofSize: font.pointSize - 1, weight: .regular) }
+            if intent.contains(.stronglyEmphasized) { f = NSFontManager.shared.convert(f, toHaveTrait: .boldFontMask) }
+            if intent.contains(.emphasized) { f = NSFontManager.shared.convert(f, toHaveTrait: .italicFontMask) }
+            var attributes: [NSAttributedString.Key: Any] = [.font: f, .foregroundColor: NSColor.labelColor]
+            if intent.contains(.code) { attributes[.backgroundColor] = NSColor.labelColor.withAlphaComponent(0.07) }
+            if intent.contains(.strikethrough) { attributes[.strikethroughStyle] = NSUnderlineStyle.single.rawValue }
+            if let link = run.link { attributes[.link] = link }
+            out.append(NSAttributedString(string: String(text[run.range].characters), attributes: attributes))
         }
+        return out
     }
 }
 
-/// Monospaced code, scrolls sideways instead of wrapping, with a copy button.
-struct CodeBlock: View {
-    let language: String
-    let code: String
-    @State private var copied = false
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Text(language.isEmpty ? "code" : language).font(.caption).foregroundStyle(.secondary)
-                Spacer()
-                Button {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(code, forType: .string)
-                    copied = true
-                    Task { try? await Task.sleep(for: .seconds(1.5)); copied = false }
-                } label: {
-                    Label(copied ? "Copied" : "Copy", systemImage: copied ? "checkmark" : "doc.on.doc").font(.caption)
-                }
-                .buttonStyle(.plain).foregroundStyle(.secondary)
-                .accessibilityLabel("Copy code")
-            }
-            .padding(.horizontal, 10).padding(.vertical, 5)
-            Divider()
-            ScrollView(.horizontal) {
-                Text(code).font(.system(.callout, design: .monospaced)).textSelection(.enabled)
-                    .fixedSize(horizontal: true, vertical: true).padding(10)
-            }
-        }
-        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 8))
-        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.quaternary))
+/// Read-only text that wraps to the width it is given and selects freely across everything in it.
+struct SelectableText: NSViewRepresentable {
+    let text: NSAttributedString
+
+    func makeNSView(context: Context) -> WrappingTextView {
+        let view = WrappingTextView(usingTextLayoutManager: false)
+        view.isEditable = false
+        view.isSelectable = true
+        view.drawsBackground = false
+        view.textContainerInset = .zero
+        view.textContainer?.lineFragmentPadding = 0
+        view.isVerticallyResizable = false
+        view.isHorizontallyResizable = false
+        view.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        return view
     }
+
+    func updateNSView(_ view: WrappingTextView, context: Context) {
+        guard !(view.textStorage?.isEqual(to: text) ?? false) else { return }
+        view.textStorage?.setAttributedString(text)
+        view.invalidateIntrinsicContentSize()
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: WrappingTextView, context: Context) -> CGSize? {
+        let width = proposal.width.flatMap { $0.isFinite ? $0 : nil } ?? 600
+        return CGSize(width: width, height: nsView.height(for: width))
+    }
+}
+
+final class WrappingTextView: NSTextView {
+    func height(for width: CGFloat) -> CGFloat {
+        guard let container = textContainer, let layout = layoutManager else { return 0 }
+        container.containerSize = NSSize(width: width, height: .greatestFiniteMagnitude)
+        layout.ensureLayout(for: container)
+        return ceil(layout.usedRect(for: container).height)
+    }
+    // Scrolling belongs to the chat; a plain wheel or trackpad swipe over the text goes there.
+    override func scrollWheel(with event: NSEvent) { nextResponder?.scrollWheel(with: event) }
 }
