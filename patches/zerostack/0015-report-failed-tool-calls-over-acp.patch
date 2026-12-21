@@ -1,0 +1,86 @@
+diff --git a/src/agent/runner.rs b/src/agent/runner.rs
+index 4eaaaaf..a477b46 100644
+--- a/src/agent/runner.rs
++++ b/src/agent/runner.rs
+@@ -387,6 +387,7 @@ pub fn spawn_agent(
+                                 call_id: CompactString::from(call_id),
+                                 name: tool_name,
+                                 output: CompactString::from(output),
++                                is_error: tool_result.is_error,
+                             })
+                             .await;
+                     }
+diff --git a/src/engine/mod.rs b/src/engine/mod.rs
+index a88b263..632b689 100644
+--- a/src/engine/mod.rs
++++ b/src/engine/mod.rs
+@@ -318,6 +318,7 @@ impl Engine {
+                     call_id: event_id,
+                     name,
+                     output,
++                    ..
+                 } => {
+                     if self.turn_trace.len() < 64 {
+                         self.turn_trace.push(CompactString::from(format!(
+diff --git a/src/event.rs b/src/event.rs
+index 101888b..ca2c7ef 100644
+--- a/src/event.rs
++++ b/src/event.rs
+@@ -20,6 +20,8 @@ pub enum AgentEvent {
+         call_id: CompactString,
+         name: CompactString,
+         output: CompactString,
++        /// The tool reported a failure (its `output` is the error text the model reads).
++        is_error: bool,
+     },
+     #[cfg(any(feature = "subagents", feature = "acp"))]
+     SubagentToolCall {
+diff --git a/src/extras/acp/mod.rs b/src/extras/acp/mod.rs
+index 338f7f9..f0bbb28 100644
+--- a/src/extras/acp/mod.rs
++++ b/src/extras/acp/mod.rs
+@@ -1410,6 +1410,7 @@ async fn run_prompt(
+             AgentEvent::ToolResult {
+                 call_id: event_id,
+                 output,
++                is_error,
+                 ..
+             } => {
+                 // No announced ToolCall to update: an update carrying a
+@@ -1424,7 +1425,11 @@ async fn run_prompt(
+                     continue;
+                 };
+                 let fields = ToolCallUpdateFields::new()
+-                    .status(ToolCallStatus::Completed)
++                    .status(if is_error {
++                        ToolCallStatus::Failed
++                    } else {
++                        ToolCallStatus::Completed
++                    })
+                     .content(vec![ToolCallContent::from(ContentBlock::Text(
+                         TextContent::new(output.to_string()),
+                     ))]);
+diff --git a/src/tests/parallel_tool_call_tests.rs b/src/tests/parallel_tool_call_tests.rs
+index 3f68fe9..0575cf0 100644
+--- a/src/tests/parallel_tool_call_tests.rs
++++ b/src/tests/parallel_tool_call_tests.rs
+@@ -216,6 +216,7 @@ async fn spawn_agent_events_pair_each_result_with_its_own_call_by_id() {
+                 call_id,
+                 name,
+                 output,
++                ..
+             } => log.push(ToolEvent::Result {
+                 id: call_id,
+                 name: name.to_string(),
+diff --git a/src/ui/event_handler.rs b/src/ui/event_handler.rs
+index 3915efb..e84e248 100644
+--- a/src/ui/event_handler.rs
++++ b/src/ui/event_handler.rs
+@@ -154,6 +154,7 @@ pub async fn handle_agent_event(
+             call_id: event_id,
+             name,
+             output,
++            ..
+         } => {
+             let call_id = resolve_tool_result_call_id(run, ui.session, &event_id, &name);
+             ui.session.add_tool_result(call_id, &name, &output);
