@@ -28,7 +28,6 @@ dist/
 *.mobileprovision
 secrets/
 credentials/
-KAMIL.md
 AGENTS.local.md
 
 # Runtime data and model artifacts
