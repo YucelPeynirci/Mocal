@@ -234,6 +234,8 @@ final class WrappingTextView: NSTextView {
         layout.ensureLayout(for: container)
         return ceil(layout.usedRect(for: container).height)
     }
+    // The first click in an inactive window starts a selection instead of only focusing it.
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     // Scrolling belongs to the chat; a plain wheel or trackpad swipe over the text goes there.
     override func scrollWheel(with event: NSEvent) { nextResponder?.scrollWheel(with: event) }
 }
