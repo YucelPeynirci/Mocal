@@ -141,9 +141,10 @@ api_style = "completions"
                 assert stop == ("cancelled" if cancel else "end_turn"), stop
                 if compact:
                     assert phases.count("compacting") == phases.count("estimated") == 1, phases
-                    assert usage[-1] == (0 if cancel else 12_000), usage
+                    # A stopped turn stays in the history, so the restored estimate is small but not zero.
+                    assert (0 < usage[-1] < 1_000) if cancel else usage[-1] == 12_000, usage
                 else:
-                    assert usage == ([81_000, 0] if cancel else [81_000, 82_000]), usage
+                    assert (usage[0] == 81_000 and len(usage) == 2 and 0 < usage[1] < 1_000) if cancel else usage == [81_000, 82_000], usage
                 print(stop, usage)
             finally:
                 release.set()
