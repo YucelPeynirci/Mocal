@@ -140,14 +140,14 @@ final class ProjectTab: ObservableObject, Identifiable {
     @Published private(set) var context: ContextUsage?
     @Published var draft = ""
     /// Chosen in the composer; takes effect with the next message of this tab only.
-    @Published var reasoning: ReasoningLevel = .off
+    @Published var reasoning: ReasoningLevel = .low
     /// Bumped when the user sends, so the chat can jump to their message.
     @Published var sendCount = 0
     /// Bumped when another conversation is shown, so the chat starts at its end.
     @Published private(set) var conversationCount = 0
     /// Groups the user opened (they stay open while the chat changes).
     @Published var expanded: Set<UUID> = []
-    private var appliedReasoning: ReasoningLevel = .off
+    private var appliedReasoning: ReasoningLevel = .low
     private var stopRequested = false
     @Published var history: [ACPClient.SessionSummary] = []
     var name: String { folder.lastPathComponent }
@@ -491,7 +491,7 @@ struct AgentSettings {
     /// Writes a minimal config (local endpoint, nothing else) and starts the
     /// agent in `--guarded` mode: reads inside the project are free, anything
     /// else asks.
-    func launch(folder: URL, reasoning: ReasoningLevel = .off) throws -> ACPClient {
+    func launch(folder: URL, reasoning: ReasoningLevel = .low) throws -> ACPClient {
         // One read-only config per level, so tabs with different levels never share a file.
         // Conversations stay in the shared data directory.
         let configDir = dataDir.appendingPathComponent("config-\(reasoning.rawValue)", isDirectory: true)

@@ -175,7 +175,7 @@ final class ContextUsageTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
         var settings = AgentSettings(executable: URL(fileURLWithPath: "/usr/bin/false"), dataDir: root,
                                      endpoint: "http://127.0.0.1:1/v1")
-        let file = root.appendingPathComponent("config-off/config.toml")
+        let file = root.appendingPathComponent("config-low/config.toml")
         _ = try? settings.launch(folder: root)
         let plain = try String(contentsOf: file, encoding: .utf8)
         XCTAssertFalse(plain.contains("context_window"))
@@ -252,15 +252,15 @@ final class ReasoningTests: XCTestCase {
         XCTAssertTrue(a.ready && b.ready)
 
         a.send("effort?"); try await settle(a)
-        XCTAssertEqual(replies(a), ["effort=none"], "default is an explicit off")
+        XCTAssertEqual(replies(a), ["effort=low"], "the default level is Low")
 
         a.reasoning = .high                                   // chosen while idle, used by the next message
         a.send("effort?"); try await settle(a)
-        XCTAssertEqual(replies(a), ["effort=none", "effort=high"])
+        XCTAssertEqual(replies(a), ["effort=low", "effort=high"])
         XCTAssertEqual(a.items.filter { if case .user = $0.kind { return true } else { return false } }.count, 2, "chat stays on screen")
 
         b.send("effort?"); try await settle(b)                // the other tab is unaffected
-        XCTAssertEqual(replies(b), ["effort=none"])
+        XCTAssertEqual(replies(b), ["effort=low"])
         b.reasoning = .xhigh
         b.send("effort?"); try await settle(b)
         XCTAssertEqual(replies(b).last, "effort=xhigh")
