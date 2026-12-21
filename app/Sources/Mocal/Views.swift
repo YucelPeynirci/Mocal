@@ -167,9 +167,8 @@ struct ChatControls: View {
 struct ChatView: View {
     @EnvironmentObject var store: Store
     @ObservedObject var tab: ProjectTab
-    @State private var atBottom = true
+    @StateObject private var scroll = ScrollState()
     @State private var unseen = false
-    private let bottom = "bottom"
 
     static let columnWidth: CGFloat = 780
     static let horizontalPadding: CGFloat = 20
@@ -220,47 +219,51 @@ struct ChatView: View {
     }
 
     private var transcript: some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 0) {
-                    let rows = tab.rows
-                    let lastID = rows.last?.id
-                    ForEach(rows) { row in
-                        RowView(tab: tab, row: row, live: tab.busy && row.id == lastID)
-                            .padding(.bottom, row.id != lastID || waitingForReply ? 11 : 0)
-                    }
-                    if waitingForReply {
-                        HStack(spacing: 8) {
-                            ProgressView().controlSize(.small).accessibilityHidden(true)
-                            Text("Preparing a reply…")
-                        }
-                        .font(.callout).foregroundStyle(.secondary)
-                    }
-                    // Visible only while the view is scrolled to the end.
-                    Color.clear.frame(height: 1).id(bottom)
-                        .onAppear { atBottom = true; unseen = false }
-                        .onDisappear { atBottom = false }
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 0) {
+                let rows = tab.rows
+                let lastID = rows.last?.id
+                ForEach(rows) { row in
+                    RowView(row: row, live: tab.busy && row.id == lastID,
+                            open: tab.expanded.contains(row.id), toggle: toggle)
+                        .equatable()
+                        .padding(.bottom, row.id != lastID || waitingForReply ? 11 : 0)
                 }
-                .frame(maxWidth: Self.columnWidth).frame(maxWidth: .infinity)
-                .padding(.horizontal, Self.horizontalPadding).padding(.vertical, 10)
-            }
-            .overlay(alignment: .bottom) {
-                if !atBottom {
-                    Button { proxy.scrollTo(bottom, anchor: .bottom) } label: {
-                        Label(unseen ? "New messages" : "Latest", systemImage: "arrow.down")
+                if waitingForReply {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small).accessibilityHidden(true)
+                        Text("Preparing a reply…")
                     }
-                    .buttonStyle(.borderedProminent).controlSize(.small).shadow(radius: 2).padding(8)
-                    .accessibilityHint("Scrolls to the end of the conversation")
+                    .font(.callout).foregroundStyle(.secondary)
                 }
             }
-            .onAppear { proxy.scrollTo(bottom, anchor: .bottom) }
-            // Follow new content only when the reader is already at the end.
-            .onChange(of: tab.contentVersion) { _, _ in
-                if atBottom { proxy.scrollTo(bottom, anchor: .bottom) } else { unseen = true }
+            .frame(maxWidth: Self.columnWidth).frame(maxWidth: .infinity)
+            .padding(.horizontal, Self.horizontalPadding).padding(.vertical, 10)
+            // Follows growing content only while the reader is at the end.
+            .background(ScrollAnchor(state: scroll))
+        }
+        .overlay(alignment: .bottom) {
+            if !scroll.pinned {
+                Button { scroll.pin() } label: {
+                    Label(unseen ? "New messages" : "Latest", systemImage: "arrow.down")
+                }
+                .buttonStyle(.borderedProminent).controlSize(.small).shadow(radius: 2).padding(8)
+                .accessibilityHint("Scrolls to the end of the conversation")
             }
-            .onChange(of: tab.sendCount) { _, _ in proxy.scrollTo(bottom, anchor: .bottom) }
+        }
+        .onChange(of: tab.contentVersion) { _, _ in if !scroll.pinned { unseen = true } }
+        .onChange(of: scroll.pinned) { _, pinned in if pinned { unseen = false } }
+        .onChange(of: tab.sendCount) { _, _ in scroll.pin() }
+        .onChange(of: tab.conversationCount) { _, _ in scroll.pin() }
+    }
+
+    private func toggle(_ id: UUID) {
+        if tab.expanded.contains(id) { tab.expanded.remove(id) } else {
+            tab.expanded.insert(id)
+            scroll.release()   // keep the opened details where the reader is looking
         }
     }
+
     private func submit() {
         guard tab.ready, !tab.busy, !tab.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         tab.send(tab.draft)
@@ -314,14 +317,16 @@ struct Composer: View {
     }
 }
 
-struct RowView: View {
-    @ObservedObject var tab: ProjectTab
+struct RowView: View, Equatable {
     let row: ChatRow
     let live: Bool
+    let open: Bool
+    let toggle: (UUID) -> Void
+    static func == (a: RowView, b: RowView) -> Bool { a.row == b.row && a.live == b.live && a.open == b.open }
     var body: some View {
         switch row {
         case .item(let item): ItemView(item: item).id(item.id)
-        case .activity(let group): ActivityView(tab: tab, group: group, live: live).id(group.id)
+        case .activity(let group): ActivityView(group: group, live: live, open: open, toggle: toggle).id(group.id)
         }
     }
 }
@@ -352,15 +357,13 @@ struct ItemView: View {
 
 /// A run of tool calls and thoughts: one closed line, every detail inside.
 struct ActivityView: View {
-    @ObservedObject var tab: ProjectTab
     let group: ActivityGroup
     let live: Bool
-    private var open: Bool { tab.expanded.contains(group.id) }
+    let open: Bool
+    let toggle: (UUID) -> Void
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Button {
-                if open { tab.expanded.remove(group.id) } else { tab.expanded.insert(group.id) }
-            } label: {
+            Button { toggle(group.id) } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "chevron.right").rotationEffect(.degrees(open ? 90 : 0)).font(.caption2.bold())
                     if live { ProgressView().controlSize(.small) }
@@ -419,26 +422,37 @@ struct ThoughtDetail: View {
     }
 }
 
-/// Selectable text in a bounded, scrollable box. Very long output shows its
-/// start first; "Show all" reveals the rest (nothing is discarded).
+/// Selectable text, a few lines first. It never scrolls on its own, so the
+/// mouse wheel always moves the conversation; "Show all" reveals the rest
+/// (very large output is cut on screen and stays fully copyable).
 struct OutputBox: View {
     let text: String
     var mono = true
     @State private var all = false
-    private static let preview = 4000
+    private static let previewCharacters = 4000
+    private static let previewLines = 10
+    private static let screenCharacters = 100_000
     var body: some View {
-        let long = text.count > Self.preview
-        let shown = long && !all ? String(text.prefix(Self.preview)) : text
+        let big = text.utf8.count > Self.screenCharacters
+        let lines = text.utf8.prefix(Self.previewCharacters * 4).reduce(0) { $1 == 0x0A ? $0 + 1 : $0 }
+        let long = lines >= Self.previewLines || text.utf8.count > Self.previewCharacters
+        let shown: String = !long || !all ? String(text.prefix(Self.previewCharacters))
+            : big ? String(text.prefix(Self.screenCharacters)) : text
         VStack(alignment: .leading, spacing: 2) {
-            ScrollView(.vertical) {
-                Text(shown).font(mono ? .system(.caption, design: .monospaced) : .caption)
-                    .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(6)
-            }
-            .frame(maxHeight: all ? 420 : 160)
-            .background(.background.secondary, in: RoundedRectangle(cornerRadius: 6))
+            Text(shown).font(mono ? .system(.caption, design: .monospaced) : .caption)
+                .lineLimit(all || !long ? nil : Self.previewLines)
+                .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(6)
+                .background(.background.secondary, in: RoundedRectangle(cornerRadius: 6))
             if long {
-                Button(all ? "Show less" : "Show all (\(text.count) characters)") { all.toggle() }
-                    .buttonStyle(.link).font(.caption)
+                HStack(spacing: 12) {
+                    Button(all ? "Show less" : "Show all") { all.toggle() }
+                    if all && big {
+                        Button("Copy all (\(text.count) characters)") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(text, forType: .string)
+                        }
+                    }
+                }.buttonStyle(.link).font(.caption)
             }
         }
     }
@@ -683,6 +697,106 @@ struct UpdateBanner: View {
                 .padding(.horizontal, 12).padding(.vertical, 8)
                 .background(Color.orange.opacity(0.10))
                 Divider()
+            }
+        }
+    }
+}
+
+/// Whether the transcript is at its end, and the one place that scrolls it.
+/// Reads the enclosing NSScrollView directly: it stays exact while rows of
+/// different heights are created lazily, and works on macOS 14.
+@MainActor
+final class ScrollState: ObservableObject {
+    @Published private(set) var pinned = true
+    private weak var scrollView: NSScrollView?
+    private var observers: [NSObjectProtocol] = []
+    private var dragging = false
+    private var programmatic = false
+    private static let slack: CGFloat = 24
+
+    func attach(_ view: NSScrollView) {
+        guard scrollView !== view else { return }
+        detach()
+        scrollView = view
+        let clip = view.contentView
+        clip.postsBoundsChangedNotifications = true
+        clip.postsFrameChangedNotifications = true
+        view.documentView?.postsFrameChangedNotifications = true
+        let center = NotificationCenter.default
+        func observe(_ name: Notification.Name, _ object: Any?, _ action: @escaping @MainActor (ScrollState) -> Void) {
+            observers.append(center.addObserver(forName: name, object: object, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { if let self { action(self) } }
+            })
+        }
+        observe(NSView.boundsDidChangeNotification, clip) { $0.boundsChanged() }
+        observe(NSView.frameDidChangeNotification, clip) { $0.contentChanged() }
+        if let document = view.documentView { observe(NSView.frameDidChangeNotification, document) { $0.contentChanged() } }
+        observe(NSScrollView.willStartLiveScrollNotification, view) { $0.dragging = true }
+        observe(NSScrollView.didEndLiveScrollNotification, view) { $0.dragging = false; $0.boundsChanged() }
+        if pinned { scrollToEnd() }
+    }
+
+    private func detach() {
+        observers.forEach(NotificationCenter.default.removeObserver)
+        observers = []
+    }
+
+    deinit { observers.forEach(NotificationCenter.default.removeObserver) }
+
+    /// Jump to the end and follow new content from now on.
+    func pin() {
+        setPinned(true)
+        scrollToEnd()
+    }
+
+    /// Stop following (the reader opened details and wants to stay there).
+    func release() { setPinned(false) }
+
+    private func setPinned(_ value: Bool) { if pinned != value { pinned = value } }
+
+    private func distanceFromEnd() -> CGFloat? {
+        guard let view = scrollView, let document = view.documentView else { return nil }
+        let clip = view.contentView.bounds
+        return document.isFlipped ? document.bounds.maxY - clip.maxY : clip.minY - document.bounds.minY
+    }
+
+    private func boundsChanged() {
+        guard !programmatic, let distance = distanceFromEnd() else { return }
+        setPinned(distance <= Self.slack)
+    }
+
+    /// Content or window size changed: stay at the end if that is where the reader was.
+    private func contentChanged() {
+        if pinned && !dragging { scrollToEnd() }
+    }
+
+    private func scrollToEnd() {
+        guard let view = scrollView, let document = view.documentView else { return }
+        let clip = view.contentView
+        let y = document.isFlipped ? max(document.bounds.maxY - clip.bounds.height, document.bounds.minY) : document.bounds.minY
+        guard abs(clip.bounds.minY - y) > 0.5 else { return }
+        programmatic = true
+        clip.scroll(to: NSPoint(x: clip.bounds.minX, y: y))
+        view.reflectScrolledClipView(clip)
+        programmatic = false
+    }
+}
+
+/// Invisible view inside the scroll content that hands its NSScrollView to the state.
+struct ScrollAnchor: NSViewRepresentable {
+    let state: ScrollState
+    func makeNSView(context: Context) -> NSView { Anchor(state: state) }
+    func updateNSView(_ view: NSView, context: Context) {}
+
+    private final class Anchor: NSView {
+        let state: ScrollState
+        init(state: ScrollState) { self.state = state; super.init(frame: .zero) }
+        required init?(coder: NSCoder) { nil }
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let scrollView = self.enclosingScrollView else { return }
+                MainActor.assumeIsolated { self.state.attach(scrollView) }
             }
         }
     }

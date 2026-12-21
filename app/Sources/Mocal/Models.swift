@@ -1,15 +1,15 @@
 import Foundation
 import SwiftUI
 
-struct ToolActivity: Identifiable {
+struct ToolActivity: Identifiable, Equatable {
     let id: String
     var title: String
     var status: String
     var output: String = ""
 }
 
-struct ChatItem: Identifiable {
-    enum Kind { case user, assistant, thought, tool(ToolActivity), notice }
+struct ChatItem: Identifiable, Equatable {
+    enum Kind: Equatable { case user, assistant, thought, tool(ToolActivity), notice }
     let id = UUID()
     var kind: Kind
     var text: String = ""
@@ -32,7 +32,7 @@ enum ReasoningLevel: String, CaseIterable, Identifiable {
 }
 
 /// Consecutive tool calls and thoughts of one assistant turn, shown as one line.
-struct ActivityGroup: Identifiable {
+struct ActivityGroup: Identifiable, Equatable {
     var entries: [ChatItem]
     var id: UUID { entries[0].id }
 
@@ -66,7 +66,7 @@ struct ActivityGroup: Identifiable {
     }
 }
 
-enum ChatRow: Identifiable {
+enum ChatRow: Identifiable, Equatable {
     case item(ChatItem)
     case activity(ActivityGroup)
     var id: UUID {
@@ -143,6 +143,8 @@ final class ProjectTab: ObservableObject, Identifiable {
     @Published var reasoning: ReasoningLevel = .off
     /// Bumped when the user sends, so the chat can jump to their message.
     @Published var sendCount = 0
+    /// Bumped when another conversation is shown, so the chat starts at its end.
+    @Published private(set) var conversationCount = 0
     /// Groups the user opened (they stay open while the chat changes).
     @Published var expanded: Set<UUID> = []
     private var appliedReasoning: ReasoningLevel = .off
@@ -168,6 +170,50 @@ final class ProjectTab: ObservableObject, Identifiable {
         cachedRows = nil
     }
 
+    // Streamed text arrives token by token; it is shown a dozen times a second.
+    private enum Stream { case message, userMessage, thought }
+    private var pendingStream: (kind: Stream, text: String)?
+    private var flushTask: Task<Void, Never>?
+    private static let flushInterval: Duration = .milliseconds(80)
+
+    private func stream(_ kind: Stream, _ text: String) {
+        if pendingStream?.kind == kind { pendingStream?.text += text }
+        else { flushStream(); pendingStream = (kind, text) }
+        if flushTask == nil {
+            flushTask = Task { [weak self] in
+                try? await Task.sleep(for: Self.flushInterval)
+                guard !Task.isCancelled else { return }
+                self?.flushStream()
+            }
+        }
+    }
+
+    /// Appends the buffered text to the chat now; call before anything that must see it.
+    func flushStream() {
+        flushTask?.cancel()
+        flushTask = nil
+        guard let (kind, text) = pendingStream else { return }
+        pendingStream = nil
+        switch kind {
+        case .message:
+            if case .assistant = items.last?.kind { items[items.count - 1].text += text }
+            else { items.append(.init(kind: .assistant, text: text)) }
+        case .userMessage:
+            if case .user = items.last?.kind { items[items.count - 1].text += text }
+            else { items.append(.init(kind: .user, text: text)) }
+        case .thought:
+            if case .thought = items.last?.kind { items[items.count - 1].text += text }
+            else { items.append(.init(kind: .thought, text: text)) }
+        }
+        invalidate()
+    }
+
+    private func dropStream() {
+        flushTask?.cancel()
+        flushTask = nil
+        pendingStream = nil
+    }
+
     private var client: ACPClient?
     private var sessionID: String?
     private let settings: () -> AgentSettings
@@ -188,7 +234,7 @@ final class ProjectTab: ObservableObject, Identifiable {
         }
         let preferredSession = sessionID
         let previousItems = items
-        if needsReconnect { items = []; context = nil; invalidate() }
+        if needsReconnect { dropStream(); items = []; context = nil; conversationCount += 1; invalidate() }
         needsReconnect = false
         appliedReasoning = reasoning
         client = connection
@@ -208,6 +254,7 @@ final class ProjectTab: ObservableObject, Identifiable {
                 connection.terminate()
                 return
             }
+            flushStream()
             history = sessions
             sessionID = id
             ready = true
@@ -268,11 +315,14 @@ final class ProjectTab: ObservableObject, Identifiable {
         Task {
             guard self.client === client else { return }
             do {
+                dropStream()
                 items = []
                 context = nil
+                conversationCount += 1
                 invalidate()
                 try await client.loadSession(id: summary.id, cwd: folder.path)
                 guard self.client === client else { return }
+                flushStream()
                 sessionID = summary.id
             } catch {
                 guard self.client === client else { return }
@@ -287,8 +337,10 @@ final class ProjectTab: ObservableObject, Identifiable {
         Task {
             guard self.client === client else { return }
             do {
+                dropStream()
                 items = []
                 context = nil
+                conversationCount += 1
                 invalidate()
                 let id = try await client.newSession(cwd: folder.path)
                 guard self.client === client else { return }
@@ -324,15 +376,18 @@ final class ProjectTab: ObservableObject, Identifiable {
                     return
                 }
                 let stop = try await client.prompt(sessionID: sessionID, text: text)
+                flushStream()
                 if stop == "cancelled" { items.append(.init(kind: .notice, text: "Stopped")); invalidate() }
                 if stop == "refusal" {
                     items.append(.init(kind: .notice, text: "Reply interrupted. Send a new message to continue."))
                     invalidate()
                 }
             } catch {
+                flushStream()
                 items.append(.init(kind: .notice, text: "\(error)"))
                 invalidate()
             }
+            flushStream()
             busy = false
             permission = nil
             await refreshHistory()
@@ -368,20 +423,17 @@ final class ProjectTab: ObservableObject, Identifiable {
         context = nil
     }
 
-    private func handle(_ event: ACPClient.Event) {
+    func handle(_ event: ACPClient.Event) {
         switch event {
-        case .message(let t):
-            if case .assistant = items.last?.kind { items[items.count - 1].text += t }
-            else { items.append(.init(kind: .assistant, text: t)) }
-            invalidate()
-        case .userMessage(let t):
-            if case .user = items.last?.kind { items[items.count - 1].text += t }
-            else { items.append(.init(kind: .user, text: t)) }
-            invalidate()
-        case .thought(let t):
-            if case .thought = items.last?.kind { items[items.count - 1].text += t }
-            else { items.append(.init(kind: .thought, text: t)) }
-            invalidate()
+        case .message(let t): stream(.message, t); return
+        case .userMessage(let t): stream(.userMessage, t); return
+        case .thought(let t): stream(.thought, t); return
+        case .usage: break
+        default: flushStream()
+        }
+        switch event {
+        case .message, .userMessage, .thought:
+            break
         case .toolStarted(let id, let title):
             items.append(.init(kind: .tool(.init(id: id, title: title, status: "running"))))
             invalidate()
@@ -400,6 +452,7 @@ final class ProjectTab: ObservableObject, Identifiable {
             context = ContextUsage(used: used, size: size, compacting: phase == "compacting",
                                    estimated: phase == "estimated")
         case .exited:
+            dropStream()
             if ready {
                 ready = false
                 busy = false

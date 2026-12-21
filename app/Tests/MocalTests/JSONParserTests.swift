@@ -75,4 +75,26 @@ final class JSONParserTests: XCTestCase {
             XCTAssertGreaterThan(tab.contentVersion, before, "streamed text must bump the version")
         }
     }
+
+    func testStreamedTextIsBatchedAndKeepsOrder() async throws {
+        await MainActor.run {
+            let tab = ProjectTab(folder: URL(fileURLWithPath: "/tmp/mocal-test"), settings: { fatalError("not used") })
+            let before = tab.contentVersion
+            for word in ["a", "b", "c", "d"] { tab.handle(.message(word)) }
+            XCTAssertEqual(tab.contentVersion, before, "token text waits for the next flush")
+            tab.handle(.toolStarted(id: "t", title: "T"))     // must see the text before it
+            tab.handle(.message("e"))
+            tab.flushStream()
+            XCTAssertEqual(tab.items.map(\.text), ["abcd", "", "e"])
+            XCTAssertEqual(tab.contentVersion - before, 3)
+        }
+        let tab = await MainActor.run { () -> ProjectTab in
+            let t = ProjectTab(folder: URL(fileURLWithPath: "/tmp/mocal-test"), settings: { fatalError("not used") })
+            t.handle(.thought("x"))
+            return t
+        }
+        try await Task.sleep(for: .milliseconds(300))
+        let text = await MainActor.run { tab.items.map(\.text) }
+        XCTAssertEqual(text, ["x"], "buffered text appears without further events")
+    }
 }
