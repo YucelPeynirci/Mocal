@@ -204,12 +204,18 @@ final class ProjectTab: ObservableObject, Identifiable {
             } else {
                 id = try await connection.newSession(cwd: folder.path)
             }
-            guard client === connection else { return }
+            guard client === connection else {
+                connection.terminate()
+                return
+            }
             history = sessions
             sessionID = id
             ready = true
         } catch {
-            guard client === connection else { return }
+            guard client === connection else {
+                connection.terminate()
+                return
+            }
             connection.terminate()
             client = nil
             sessionID = preferredSession
@@ -310,8 +316,10 @@ final class ProjectTab: ObservableObject, Identifiable {
             do {
                 if reasoning != appliedReasoning { try await applyReasoning() }
                 guard !stopRequested, let client, let sessionID else {
-                    items.append(.init(kind: .notice, text: "Stopped"))
-                    invalidate()
+                    if stopRequested {
+                        items.append(.init(kind: .notice, text: "Stopped"))
+                        invalidate()
+                    }
                     busy = false
                     return
                 }

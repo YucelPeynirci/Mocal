@@ -125,6 +125,13 @@ final class DownloaderTests: XCTestCase {
         XCTAssertEqual(DownloadRetry.delay(attempt: 50), .seconds(60))
     }
 
+    func testInsufficientDiskMessageFormatsSubGiBShortfall() {
+        let msg = ModelSetupError.insufficientDisk(needed: 500_000_000, free: 2_000_000_000).description
+        XCTAssertFalse(msg.contains("0 GiB"))
+        XCTAssertTrue(msg.contains("MB"))
+        XCTAssertTrue(msg.contains("GB"))
+    }
+
     func testLegacyDataIsRenamedOnceAndNeverOverwritten() throws {
         let fm = FileManager.default
         let base = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)

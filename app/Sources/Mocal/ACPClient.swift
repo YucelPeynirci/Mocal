@@ -114,12 +114,16 @@ final class ACPClient: @unchecked Sendable {
     }
 
     func cancel(sessionID: String) {
-        send(["jsonrpc": "2.0", "method": "session/cancel", "params": ["sessionId": sessionID]])
+        queue.async {
+            self.send(["jsonrpc": "2.0", "method": "session/cancel", "params": ["sessionId": sessionID]])
+        }
     }
 
     func answer(_ request: PermissionRequest, optionID: String?) {
         let outcome: [String: Any] = optionID.map { ["outcome": "selected", "optionId": $0] } ?? ["outcome": "cancelled"]
-        send(["jsonrpc": "2.0", "id": request.rpcID, "result": ["outcome": outcome]])
+        queue.async {
+            self.send(["jsonrpc": "2.0", "id": request.rpcID, "result": ["outcome": outcome]])
+        }
     }
 
     // MARK: Transport
@@ -140,7 +144,8 @@ final class ACPClient: @unchecked Sendable {
     }
 
     private func send(_ object: [String: Any]) {
-        guard var data = try? JSONSerialization.data(withJSONObject: object) else { return }
+        dispatchPrecondition(condition: .onQueue(queue))
+        guard process.isRunning, var data = try? JSONSerialization.data(withJSONObject: object) else { return }
         data.append(0x0A)
         try? stdin.fileHandleForWriting.write(contentsOf: data)
     }

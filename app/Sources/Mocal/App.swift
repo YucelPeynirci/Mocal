@@ -119,6 +119,7 @@ final class Store: ObservableObject {
             MainActor.assumeIsolated { self?.tabs.forEach { $0.close() }; self?.engine.stop() }
         }
         // Terminal-style quits (kill, logout) skip willTerminate; stop children first.
+        signal(SIGPIPE, SIG_IGN)
         for sig in [SIGTERM, SIGHUP, SIGINT] {
             signal(sig, SIG_IGN)
             let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)

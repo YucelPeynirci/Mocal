@@ -68,7 +68,10 @@ enum ModelSetupError: Error, CustomStringConvertible {
     case checksumMismatch(String)
     var description: String {
         switch self {
-        case .insufficientDisk(let n, let f): return "Not enough free disk space: about \(n >> 30) GiB more is needed and \(f >> 30) GiB is free."
+        case .insufficientDisk(let n, let f):
+            let needText = ByteCountFormatter.string(fromByteCount: n, countStyle: .file)
+            let freeText = ByteCountFormatter.string(fromByteCount: f, countStyle: .file)
+            return "Not enough free disk space: \(needText) more is needed and \(freeText) is free."
         case .badStatus(let c): return "Download failed (HTTP \(c))."
         case .sizeMismatch(let p): return "Size mismatch for \(p)."
         case .checksumMismatch(let p): return "Checksum mismatch for \(p); file discarded."
@@ -158,7 +161,8 @@ final class ModelDownloader: NSObject, URLSessionDataDelegate, @unchecked Sendab
         let missing = model.files.filter { !Self.isComplete($0, in: dir) }
         let needed = Self.remainingBytes(of: model, in: root)
         let free = Self.free(at: dir)
-        if Readiness.diskShortfall(remaining: needed, free: free) > 0 { throw ModelSetupError.insufficientDisk(needed: needed, free: free) }
+        let shortfall = Readiness.diskShortfall(remaining: needed, free: free)
+        if shortfall > 0 { throw ModelSetupError.insufficientDisk(needed: shortfall, free: free) }
         let session = URLSession(configuration: .ephemeral, delegate: self, delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
         for file in missing {
@@ -182,7 +186,13 @@ final class ModelDownloader: NSObject, URLSessionDataDelegate, @unchecked Sendab
         if !FileManager.default.fileExists(atPath: part.path) {
             FileManager.default.createFile(atPath: part.path, contents: nil, attributes: [.posixPermissions: 0o600])
         }
-        let have = (try FileManager.default.attributesOfItem(atPath: part.path)[.size] as? Int64) ?? 0
+        var have = (try FileManager.default.attributesOfItem(atPath: part.path)[.size] as? Int64) ?? 0
+        if have > file.size {
+            try? FileManager.default.removeItem(at: part)
+            FileManager.default.createFile(atPath: part.path, contents: nil, attributes: [.posixPermissions: 0o600])
+            onBytes?(-file.size)
+            have = 0
+        }
         if have < file.size {
             var request = URLRequest(url: baseURL(model, file))
             if have > 0 { request.setValue("bytes=\(have)-", forHTTPHeaderField: "Range") }
