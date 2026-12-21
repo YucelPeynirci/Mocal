@@ -299,7 +299,8 @@ final class ReasoningTests: XCTestCase {
         tab.send("multi"); try await settle(tab)
         let groups = chatRows(tab.items).compactMap { r -> ActivityGroup? in if case .activity(let g) = r { return g } else { return nil } }
         XCTAssertEqual(groups.last?.tools.count, 3, "three consecutive reads form one group")
-        XCTAssertEqual(groups.last?.summary(live: false), "Completed 3 actions")
+        // The stub reads the same file three times; the agent blocks the two repeats and ACP now reports them as failed.
+        XCTAssertEqual(groups.last?.summary(live: false), "3 actions · 2 failed")
         tab.close()
     }
 }
