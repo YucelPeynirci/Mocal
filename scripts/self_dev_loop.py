@@ -206,7 +206,7 @@ def write_zerostack_config(state: dict[str, Any], work_dir: Path) -> Path:
         "enable-exa-mcp = false\n"
         "enable-context7-mcp = false\n"
         "enable-grepapp-mcp = false\n"
-        "deny_repeated_reads = false\n"
+        "deny_repeated_reads = true\n"
         "compact_enabled = true\n"
         f"compact_on_slowdown = {compact_on_slowdown}\n"
         f"context_window = {context_window}\n"
@@ -376,7 +376,7 @@ class ACPAgent:
             self._events_log.close()
 
 
-def build_round_prompt(state: dict[str, Any], round_num: int, resumed: bool) -> str:
+def build_decide_prompt(state: dict[str, Any], round_num: int, resumed: bool) -> str:
     max_rounds = state["max_rounds"]
     feedback = state.get("pending_feedback")
     history = state.get("rounds", [])
@@ -398,7 +398,6 @@ def build_round_prompt(state: dict[str, Any], round_num: int, resumed: bool) -> 
         intro = (
             f"You are running headless self-improvement Round {round_num} of {max_rounds} "
             "on Mocal in an isolated git worktree.\n"
-            "First read AGENTS.md, README.md, and TODO.md to align with project goals and guardrails.\n"
         )
     else:
         intro = (
@@ -410,14 +409,24 @@ def build_round_prompt(state: dict[str, Any], round_num: int, resumed: bool) -> 
         intro
         + prior_summary
         + feedback_block
-        + "Decide yourself what to inspect, test, and improve based on Mocal's project goals:\n"
-        "1. Keep this round brisk and focused (do not read the entire repo; inspect only a few relevant files "
-        "and/or run `cd app && swift test` or targeted tests you choose) to pick ONE concrete, high-value bug, "
-        "missing unit test, or reliability/performance improvement.\n"
-        "2. Implement that ONE focused, minimal fix aligned with AGENTS.md, and add or update unit tests where appropriate. "
-        "Never use bash (`sed`, `cat`, `head`, `tail`) to inspect files; use `read`/`grep`/`edit` directly and edit promptly once you spot a concrete issue.\n"
-        "3. Run verification tests after your edit and confirm they pass. Do not commit or push; "
-        "the supervisor will review your diff and commit if approved.\n"
+        + "Phase 1 (Decide only — do NOT edit files yet):\n"
+        "1. Read AGENTS.md and TODO.md (skip if already in this session), list `app/Sources/Mocal` and `app/Tests/MocalTests`, "
+        "and inspect at most 2-3 source/test files of your choice (never read the whole repo, never use bash sed/cat to read files).\n"
+        "2. Based on Mocal's project goals, choose ONE concrete, high-value bug, missing unit test, or reliability/performance improvement.\n"
+        "3. Reply concisely with:\n"
+        "   - Target file(s)\n"
+        "   - Exact bug or improvement and why it matters\n"
+        "   - Verification test you will run\n"
+    )
+
+
+def build_implement_prompt() -> str:
+    return (
+        "Phase 2 (Implement & Verify):\n"
+        "Now implement ONLY the single focused fix/improvement you just chose in Phase 1.\n"
+        "1. Apply the minimal edit directly with `edit`/`write` (add or update a unit test if appropriate).\n"
+        "2. Run `cd app && swift test` (and any other targeted test you chose) via `bash` and confirm it passes.\n"
+        "3. Do not commit or push; the supervisor will review your diff.\n"
         "4. End your reply with these exact marker lines:\n"
         "SUMMARY: <one concise sentence describing what you tested and changed>\n"
         "NEXT_SESSION: <same or fresh — your recommendation for the next round after restart>\n"
@@ -576,14 +585,26 @@ def cmd_run_round(args: argparse.Namespace) -> None:
             sid = res["sessionId"]
             resumed = False
 
-        prompt_text = args.prompt or build_round_prompt(state, round_num, resumed=resumed)
         before_events = len(agent.events)
         t0 = time.time()
-        prompt_res = agent.call(
-            "session/prompt",
-            {"sessionId": sid, "prompt": [{"type": "text", "text": prompt_text}]},
-            timeout=args.timeout,
-        )
+        if args.prompt:
+            prompt_res = agent.call(
+                "session/prompt",
+                {"sessionId": sid, "prompt": [{"type": "text", "text": args.prompt}]},
+                timeout=args.timeout,
+            )
+        else:
+            decide_timeout = max(120, args.timeout // 2)
+            agent.call(
+                "session/prompt",
+                {"sessionId": sid, "prompt": [{"type": "text", "text": build_decide_prompt(state, round_num, resumed=resumed)}]},
+                timeout=decide_timeout,
+            )
+            prompt_res = agent.call(
+                "session/prompt",
+                {"sessionId": sid, "prompt": [{"type": "text", "text": build_implement_prompt()}]},
+                timeout=args.timeout,
+            )
         elapsed = round(time.time() - t0, 1)
         time.sleep(0.2)
         evs = agent.events[before_events:]
