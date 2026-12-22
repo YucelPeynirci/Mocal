@@ -521,7 +521,8 @@ struct ModelsSettingsTab: View {
                 let found = try await ModelSource.search(query: trimmed)
                 results = found
                 if found.isEmpty {
-                    searchError = "No public MLX models matched “\(trimmed.isEmpty ? "qwen4" : trimmed)”."
+                    let term = trimmed.isEmpty ? "qwen4" : trimmed
+                    searchError = "No compatible public MLX Qwen4 MoE models matched “\(term)”. Try “qwen4” or click Browse Qwen4."
                 }
             } catch {
                 searchError = "Could not reach Hugging Face. Check your internet connection and try again."

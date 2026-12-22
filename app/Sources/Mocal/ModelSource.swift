@@ -3,12 +3,13 @@ import Foundation
 /// Resolve a public Hugging Face model page to a fixed set of model files.
 enum ModelSource {
     enum SourceError: LocalizedError {
-        case invalidURL, unavailable, unsupported
+        case invalidURL, unavailable, unsupported, gated
         var errorDescription: String? {
             switch self {
             case .invalidURL: return "Enter a public Hugging Face model URL, such as https://huggingface.co/owner/model."
             case .unavailable: return "Couldn’t read the model from Hugging Face. Check the link and try again."
             case .unsupported: return "Choose an MLX Qwen4 MoE checkpoint with SafeTensors weights and a tokenizer."
+            case .gated: return "This model requires Hugging Face access approval or sign-in and cannot be downloaded without an account."
             }
         }
     }
@@ -89,18 +90,26 @@ enum ModelSource {
         return parts.joined(separator: "/")
     }
 
-    /// Searches public MLX checkpoints on Hugging Face Hub.
+    /// Searches public Oxil-compatible MLX Qwen4 MoE checkpoints on Hugging Face Hub.
     static func search(query: String, limit: Int = 20) async throws -> [SearchResult] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let term = trimmed.isEmpty ? "qwen4" : trimmed
         var comps = URLComponents(string: "https://huggingface.co/api/models")!
-        comps.queryItems = [
-            URLQueryItem(name: "search", value: term),
+        var items = [
             URLQueryItem(name: "filter", value: "mlx"),
+            URLQueryItem(name: "filter", value: "qwen4_moe"),
             URLQueryItem(name: "sort", value: "downloads"),
             URLQueryItem(name: "direction", value: "-1"),
             URLQueryItem(name: "limit", value: "\(max(1, min(limit, 50)))"),
+            URLQueryItem(name: "expand[]", value: "gated"),
+            URLQueryItem(name: "expand[]", value: "downloads"),
+            URLQueryItem(name: "expand[]", value: "likes"),
+            URLQueryItem(name: "expand[]", value: "tags"),
+            URLQueryItem(name: "expand[]", value: "private"),
         ]
+        if !trimmed.isEmpty {
+            items.insert(URLQueryItem(name: "search", value: trimmed), at: 0)
+        }
+        comps.queryItems = items
         guard let url = comps.url else { throw SourceError.unavailable }
         let session = URLSession(configuration: .ephemeral)
         defer { session.finishTasksAndInvalidate() }
@@ -168,7 +177,9 @@ enum ModelSource {
     private static func read(_ value: String, session: URLSession, allowPaginationHeader: Bool = false) async throws -> Data {
         let request = URLRequest(url: URL(string: value)!, timeoutInterval: 20)
         let (bytes, response) = try await session.bytes(for: request)
-        guard let response = response as? HTTPURLResponse, response.statusCode == 200,
+        guard let response = response as? HTTPURLResponse else { throw SourceError.unavailable }
+        if response.statusCode == 401 || response.statusCode == 403 { throw SourceError.gated }
+        guard response.statusCode == 200,
               (allowPaginationHeader || response.value(forHTTPHeaderField: "Link") == nil) else { throw SourceError.unavailable }
         let limit = 4 << 20
         guard response.expectedContentLength <= limit else { throw SourceError.unavailable }
