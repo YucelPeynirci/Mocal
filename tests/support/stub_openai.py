@@ -45,8 +45,10 @@ class H(BaseHTTPRequestHandler):
             # prompts. WARM: whole prefix reused (cached, fast). HOT: prefix reused but the first
             # token is slow anyway (machine load). Cached counts are reported like Oxil does.
             cached=ptok if "WARM" in utext else (max(0,ptok-1000) if "HOT" in utext else 0)
-            if ptok>=24576 and "WARM" not in utext:
-                time.sleep(20 if "HOT" in utext else ptok*int(os.environ.get("STUB_SLOW_US_PER_TOKEN","0"))/1e6)
+            # LOADED: the machine is busy (other apps), so the same prefill runs 2x slower.
+            if ptok>=2048 and "WARM" not in utext:
+                base_s = ptok * int(os.environ.get("STUB_SLOW_US_PER_TOKEN","0")) / 1e6
+                time.sleep(20 if "HOT" in utext else base_s * (2 if "LOADED" in utext else 1))
             e2=chunk({},"stop"); e2["usage"]={"prompt_tokens":ptok,"completion_tokens":1,"total_tokens":ptok+1,"prompt_tokens_details":{"cached_tokens":cached}}
             for e in (chunk({"role":"assistant","content":"users=%d"%n}),e2): self.wfile.write(("data: "+json.dumps(e)+"\n\n").encode())
             self.wfile.write(b"data: [DONE]\n\n")

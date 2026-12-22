@@ -12,6 +12,7 @@ final class Engine: ObservableObject {
     private var telemetryStart: UInt64 = 0
     private var telemetryEnd: UInt64 = 0
     private var lastPerformance: InferencePerformance?
+    private(set) var bestPrefillTps: Double?
     let port: Int
 
     init(port: Int = 18080) { self.port = port }
@@ -34,6 +35,7 @@ final class Engine: ObservableObject {
             telemetryStart = (try? log.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(UInt64.init) ?? 0
             telemetryEnd = telemetryStart
             lastPerformance = nil
+            bestPrefillTps = nil
             let p = Process()
             p.executableURL = executable
             let args = ["--model-dir", modelDir.path, "--host", "127.0.0.1", "--port", "\(port)",
@@ -88,9 +90,11 @@ final class Engine: ObservableObject {
         state = .stopped
         process?.terminate()
         process = nil
+        bestPrefillTps = nil
     }
 
     func stopForModelChange() async -> Bool {
+        bestPrefillTps = nil
         guard let old = process else { state = .stopped; return true }
         state = .stopped
         if old.isRunning { old.terminate() }
@@ -116,15 +120,26 @@ final class Engine: ObservableObject {
             // Ignore partial records at either end of the bounded read.
             if bytes.last == 10 { telemetryEnd = end }
             let complete = lines.dropFirst(start > telemetryStart ? 1 : 0).dropLast()
-            for line in complete.reversed() {
+            for line in complete {
                 if let record = try? JSONDecoder().decode(InferencePerformance.Record.self, from: Data(line)),
                    !record.cancelled {
-                    lastPerformance = InferencePerformance(record)
-                    break
+                    let perf = InferencePerformance(record)
+                    lastPerformance = perf
+                    if record.recomputed_tokens >= 1024, record.prefill_ms >= 200,
+                       let rate = perf.prefill, rate <= 20_000 {
+                        bestPrefillTps = max(bestPrefillTps ?? 0, rate)
+                    }
                 }
             }
         } catch { return nil }
         return lastPerformance
+    }
+
+    /// Best normal prefill speed seen in the current engine session (tokens/s),
+    /// used to seed new Auto-context agent processes against false load triggers.
+    func prefillBaselineTps() -> Double? {
+        _ = latestPerformance()
+        return bestPrefillTps
     }
 
     /// The engine's real context limit, asked once after startup (no polling).

@@ -334,7 +334,11 @@ final class Store: ObservableObject {
 
     private func add(_ url: URL, save: Bool) {
         if let existing = tabs.first(where: { $0.folder == url }) { selection = existing.id; return }
-        let tab = ProjectTab(folder: url, settings: { [unowned self] in self.settings })
+        let tab = ProjectTab(folder: url, settings: { [unowned self] in
+            var s = self.settings
+            s.prefillBaselineTps = self.engine.prefillBaselineTps()
+            return s
+        })
         tabs.append(tab)
         selection = tab.id
         if save {

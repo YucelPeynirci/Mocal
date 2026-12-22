@@ -515,6 +515,9 @@ struct AgentSettings {
     /// The engine's real context limit, when it reported one. The agent then
     /// summarizes older messages only as the conversation nears this limit.
     var contextWindow: UInt64?
+    /// Best normal prefill speed (tokens/s) seen in the current engine session,
+    /// seeded into Auto-mode agents so a tab opened under load still recognizes load.
+    var prefillBaselineTps: Double? = nil
 
     static func resolve() -> AgentSettings {
         let env = ProcessInfo.processInfo.environment
@@ -556,7 +559,9 @@ struct AgentSettings {
         Ask before changing system settings or adding dependencies. To look at another folder, open it with the read, grep or list_dir tools using its full path; the shell cannot reach it. If a shell command is blocked, use project tools or installed tools. When something must run outside the sandbox, explain what the user can run.
         """
         try policy.write(to: configDir.appendingPathComponent("mocal.md"), atomically: true, encoding: .utf8)
-        let window = effective.map { "compact_enabled = true\ncompact_on_slowdown = \(adaptive)\ncontext_window = \($0)\n" } ?? ""
+        let baseline = (adaptive && prefillBaselineTps.map { $0 > 0 } == true)
+            ? "prefill_baseline_tps = \(Int(prefillBaselineTps!.rounded()))\n" : ""
+        let window = effective.map { "compact_enabled = true\ncompact_on_slowdown = \(adaptive)\n\(baseline)context_window = \($0)\n" } ?? ""
         let config = """
         provider = "local"
         model = "\(model)"

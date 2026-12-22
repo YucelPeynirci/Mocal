@@ -6,7 +6,7 @@ import json, os, subprocess, sys, tempfile, time, threading, queue
 
 exe = sys.argv[1]
 here = os.path.dirname(os.path.abspath(__file__))
-os.environ["STUB_SLOW_US_PER_TOKEN"] = "1000"   # simulated cold prefill, 1 ms/token, for prompts >= 24576 tokens
+os.environ["STUB_SLOW_US_PER_TOKEN"] = "650"    # simulated cold prefill, 0.65 ms/token (~1538 tok/s)
 stub = subprocess.Popen([sys.executable, "-I", os.path.join(here, "support", "stub_openai.py")],
                         stderr=open(os.environ.get("STUBLOG", os.devnull), "w"))
 time.sleep(1)
@@ -105,6 +105,22 @@ try:
     # C: large prompt and cold first token on consecutive turns: compacts once, then cools down.
     ph = phases_of("", 4)
     check("measured slow large context compacts early, once", ph.count("compacting") == 1 and "estimated" in ph, ph)
+    # E: the same large cold prefills, but 2x slower than this machine has been (other apps): not the context.
+    p, say = run(1_048_576, 2000)
+    ph = []
+    ph += [x[2] for x in usage(say("count? BASE " + "x " * 12000))]   # normal speed seen first
+    for i in range(2): ph += [x[2] for x in usage(say("count? LOADED " + str(i) + big))]
+    p.kill()
+    check("slow because of machine load is not compacted early", "compacting" not in ph, ph)
+    # F: cold reloads separated by warm turns still add up, at normal speed.
+    p, say = run(1_048_576, 2000)
+    ph = []
+    ph += [x[2] for x in usage(say("count? BASE " + "x " * 12000))]
+    ph += [x[2] for x in usage(say("count? COLD1 " + big))]
+    for i in range(2): ph += [x[2] for x in usage(say("count? WARM " + big))]
+    for i in range(2): ph += [x[2] for x in usage(say("count? COLD2 " + str(i) + big))]
+    p.kill()
+    check("cold reloads split by warm turns still compact", ph.count("compacting") == 1, ph)
     # D: same slow large context, but without the Auto flag: only the real limit compacts.
     p, say = run(1_048_576, 2000, adaptive=False)
     ph = []

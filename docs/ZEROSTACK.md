@@ -2,7 +2,7 @@
 
 **Benchmark conditions.** The project owner confirmed that the historical in-house benchmarks reported here ran with macOS Low Power Mode enabled.
 
-Pinned to upstream commit `d6bae22e97f6d95f36d2f5263bc04c8be0a187f0` (v1.8.7, GPL-3.0-only), built with `--no-default-features --features acp,mcp` by `scripts/build-zerostack.sh`. Patches live in `patches/zerostack/` (0001-0016) and are intended for upstream submission.
+Pinned to upstream commit `d6bae22e97f6d95f36d2f5263bc04c8be0a187f0` (v1.8.7, GPL-3.0-only), built with `--no-default-features --features acp,mcp` by `scripts/build-zerostack.sh`. Patches live in `patches/zerostack/` (0001-0017) and are intended for upstream submission.
 
 ## Patches
 
@@ -27,6 +27,7 @@ Pinned to upstream commit `d6bae22e97f6d95f36d2f5263bc04c8be0a187f0` (v1.8.7, GP
 
 14. **Failed tool calls are reported as failed (0015).** The ACP layer marked every tool result `Completed`, so a failed `edit` (for example "search text not found") looked like a success to the client, and clients that rely on the status never saw it. The tool result's error flag (already set by the agent library) now travels with `AgentEvent::ToolResult` and the ACP update uses `Failed` for it; the error text still goes to the model unchanged. Verified with a scripted loopback model: reading an existing file reports `completed`, reading a missing one reports `failed` (unpatched: `completed` for both); the 1095 upstream unit tests pass.
 15. **Early compaction only when asked (0016).** The early trigger of 0006 now runs only with the config key `compact_on_slowdown = true` (needs `compact_enabled`; default off). Mocal sets it for the *Auto* context choice. The near-limit trigger is unchanged.
+16. **Distinguish context slowdown from machine load and fix tool-heavy compaction accounting (0017).** Each model call with >= 1,024 uncached tokens (and >= 200 ms TTFT, <= 20,000 tok/s) updates the session's observed peak prefill speed (optionally seeded via `prefill_baseline_tps` from Mocal's current engine telemetry). A large slow prefill (>= 24,576 uncached tokens, >= 15 s TTFT, >= 250 ms per 1K tokens) counts toward Auto compaction only when its speed is at least 65% of that baseline; slower prefills are classified as external machine load (GPU/RAM contention) and suppress early compaction. Warm turns no longer reset the cold-reload counter. Also fixes three multi-tool bugs: restarts the TTFT clock on `ToolResult` and `Retrying` (excluding tool/permission waits), records every `CompletionCall` in a turn instead of only the last one, and counts/summarizes `ToolCall` and `ToolResult` messages via `compaction::summarize_message` while keeping compaction cuts off `ToolResult` boundaries.
 
 ## Context policy (v0.0.5, early trigger v0.0.6)
 
@@ -36,7 +37,12 @@ Measured on the real engine (cold, distinct prompts, 32 GiB Mac, no competing lo
 
 **Context choice (status bar).** *Auto* (default): the engine's window plus the early trigger above. *Maximum*: the engine's window only. 32K to 512K: a smaller window, so older messages are summarized earlier. A new choice applies to that tab's next message.
 
-Auto, measured on the real engine (Mac18,5 / Apple M6, 32 GB, macOS 27.2.1, AC power, Low Power Mode on per `pmset -g custom`, one session, no other load, expert-slot setting and residency unknown): a 33.9K-token context, then five turns that each started on a freshly started engine with an empty cache, so each had to prefill the whole context again. Auto: 72 s, 126 s (the second slow prefill triggered a compaction, 34,038 to 8,746 tokens, which includes the summary), then 26, 26, 27 s. Without Auto: 72, 72, 73, 74, 75 s. A compaction therefore pays back from the third repeated cold prefill. Not measured: contexts above 34K with repeated cold prefills, recall after an Auto compaction (the earlier recall tests used a fixed small window), and the M5.
+Auto, measured on the real engine (Mac18,5 / Apple M6, 32 GB, macOS 27.2.1, AC power, Low Power Mode on per `pmset -g custom`, one session, no other load, expert-slot setting and residency unknown): a 33.9K-token context, then five turns that each started on a freshly started engine with an empty cache, so each had to prefill the whole context again. Auto: 72 s, 126 s (the second slow prefill triggered a compaction, 34,038 to 8,746 tokens, which includes the summary), then 26, 26, 27 s. Without Auto: 72, 72, 73, 74, 75 s. A compaction therefore pays back from the third repeated cold prefill.
+
+Auto with patch 0017 (`tests/auto_load_vs_context.py`, same Mac18,5 / Apple M6, 32 GB, macOS 27.2.1, AC power, Low Power Mode 1, single session, expert-slot setting and residency unknown):
+- **Context bloat (idle, ~32K tokens, warm turn between cold reloads):** `cold1` 68.2 s, `warm1` 1.7 s, `cold2` 119.2 s (Auto compacted 32,169 -> 7,833 tokens), `cold3` 22.0 s (3.1x faster) and recalled both first-turn facts (`AMBER-4917`, `7342`) without tools.
+- **External GPU contention (continuous 4096×4096 FP32 `MPSMatrixMultiplication`, same ~32K tokens, 2 cold reloads):** `loaded_cold1` 509.9 s, `loaded_cold2` 515.0 s (~7.5x slower than baseline), **0 compactions** (context kept at 32,111 tokens).
+Not measured: contexts above 34K with repeated cold prefills, RAM-only contention under patch 0017, and the M5.
 
 Rejected: an Auto trigger on slow *decoding*. With the context warm (prefix cached), decode and a 2K-token append stayed as fast at 151K tokens as at 1.5K (answers of 250 words took 10.8 to 13.3 s, baseline 13.5 to 20 s; appends 3.5 s throughout). Under real GPU contention (a looping matrix multiply, decode 33 to ~3 tokens/s) a decode trigger compacted a 37K context once (a 370 s summary) and the later turns were no faster (114 to 158 s against 138 to 162 s without it): contention, not context, was the cause. A long warm context is not the slowdown; repeated cold prefills are.
 
