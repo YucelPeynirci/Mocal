@@ -198,16 +198,22 @@ struct MocalSettings: View {
     }
 }
 
-private struct ModelsSettingsTab: View {
+struct ModelsSettingsTab: View {
     @EnvironmentObject private var store: Store
-    @State private var query = ""
+    @State private var query: String
     @State private var searching = false
     @State private var inspectingRepo: String?
-    @State private var results: [ModelSource.SearchResult] = []
+    @State private var results: [ModelSource.SearchResult]
     @State private var candidate: Manifest.Model?
     @State private var searchError: String?
     @State private var actionStatus: String?
     @State private var switching = false
+
+    init(query: String = "", results: [ModelSource.SearchResult] = [], candidate: Manifest.Model? = nil) {
+        _query = State(initialValue: query)
+        _results = State(initialValue: results)
+        _candidate = State(initialValue: candidate)
+    }
 
     private var physicalBytes: UInt64 { ProcessInfo.processInfo.physicalMemory }
 
@@ -301,7 +307,7 @@ private struct ModelsSettingsTab: View {
                     HStack(spacing: 8) {
                         TextField("Search MLX models or paste Hugging Face URL",
                                   text: $query,
-                                  prompt: Text("e.g. qwen4 or https://huggingface.co/owner/model"))
+                                  prompt: Text(verbatim: "e.g. qwen4 or https://huggingface.co/owner/model"))
                             .labelsHidden()
                             .textFieldStyle(.roundedBorder)
                             .onSubmit(runSearchOrInspect)
@@ -397,6 +403,7 @@ private struct ModelsSettingsTab: View {
                         }
                     }
                 }
+                .tint(.accentColor)
                 Text("Downloading in the background. You can keep chatting while it finishes.")
                     .font(.caption).foregroundStyle(.secondary)
             }
@@ -450,9 +457,21 @@ private struct ModelsSettingsTab: View {
                     .font(.caption).foregroundStyle(.orange)
             }
             HStack {
+                let isDownloadingThis: Bool = {
+                    switch store.optionalDownload {
+                    case .downloading(let m, _, _), .verifying(let m, _, _):
+                        return m.directoryName == model.directoryName
+                    default: return false
+                    }
+                }()
                 if alreadyInstalled {
                     Label("Already downloaded", systemImage: "checkmark.circle.fill")
                         .font(.callout).foregroundStyle(.green)
+                } else if isDownloadingThis {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        Text("Downloading…").font(.callout).foregroundStyle(.secondary)
+                    }
                 } else {
                     Button(remaining < model.totalBytes ? "Resume Download" : "Download Model") {
                         store.downloadOptionalModel(model)

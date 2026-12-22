@@ -226,6 +226,32 @@ final class Store: ObservableObject {
         Task { await prepare() }
         updater.checkOnLaunch()
     }
+
+    /// Inert store for in-process UI/visual tests (no network, engine, or UserDefaults side effects).
+    init(inertForTesting: Bool) {
+        self.ssdCacheLimitGiB = Engine.defaultSsdCacheLimitGiB
+    }
+
+    func seedVisualState(
+        defaultModel: Manifest.Model?,
+        selectedModel: Manifest.Model?,
+        installedOptionalModels: [Manifest.Model] = [],
+        optionalDownload: OptionalDownload = .idle,
+        optionalDownloadRate: Double? = nil,
+        switchingToModelName: String? = nil,
+        recents: [String] = [],
+        setup: Setup = .ready
+    ) {
+        self.defaultModel = defaultModel
+        self.selectedModel = selectedModel
+        self.installedOptionalModels = installedOptionalModels
+        self.optionalDownload = optionalDownload
+        self.optionalDownloadRate = optionalDownloadRate
+        self.switchingToModelName = switchingToModelName
+        self.recents = recents
+        self.setup = setup
+    }
+
     private var signalSources: [DispatchSourceSignal] = []
 
     enum Setup: Equatable {

@@ -77,17 +77,10 @@ struct Welcome: View {
                     .foregroundStyle(.secondary).multilineTextAlignment(.center)
             }
 
-            HStack(spacing: 10) {
-                Button { store.openFolder() } label: {
-                    Label("Open Folder…", systemImage: "folder")
-                }
-                .buttonStyle(.borderedProminent).controlSize(.large)
-
-                SettingsLink {
-                    Label("Models & Settings", systemImage: "slider.horizontal.3")
-                }
-                .buttonStyle(.bordered).controlSize(.large)
+            Button { store.openFolder() } label: {
+                Label("Open Folder…", systemImage: "folder")
             }
+            .buttonStyle(.borderedProminent).controlSize(.large)
 
             if let model = store.selectedModel ?? store.defaultModel {
                 let extraCount = store.installedOptionalModels.count
@@ -103,6 +96,11 @@ struct Welcome: View {
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
+                    Divider().frame(height: 11)
+                    SettingsLink {
+                        Text("Manage…").font(.caption)
+                    }
+                    .buttonStyle(.link)
                 }
                 .padding(.horizontal, 12).padding(.vertical, 5)
                 .background(.background.secondary, in: Capsule())
