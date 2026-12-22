@@ -198,7 +198,7 @@ def write_zerostack_config(state: dict[str, Any], work_dir: Path) -> Path:
     reasoning = state.get("reasoning", "low")
     context_mode = state.get("context_mode", "auto")
     context_window = int(state.get("context_window", DEFAULT_CONTEXT_WINDOW))
-    compact_early = "true" if context_mode == "auto" else "false"
+    compact_on_slowdown = "true" if context_mode == "auto" else "false"
     cfg_text = (
         'provider = "local"\n'
         'model = "qwen4"\n'
@@ -208,7 +208,7 @@ def write_zerostack_config(state: dict[str, Any], work_dir: Path) -> Path:
         "enable-grepapp-mcp = false\n"
         "deny_repeated_reads = true\n"
         "compact_enabled = true\n"
-        f"compact_early = {compact_early}\n"
+        f"compact_on_slowdown = {compact_on_slowdown}\n"
         f"context_window = {context_window}\n"
         "reserve_tokens = 4096\n"
         "keep_recent_tokens = 12000\n"
@@ -395,10 +395,10 @@ def build_round_prompt(state: dict[str, Any], round_num: int, resumed: bool) -> 
         + prior_summary
         + feedback_block
         + "Decide yourself what to inspect, test, and improve based on Mocal's project goals:\n"
-        "1. Audit the codebase and/or run tests (`cd app && swift test`, or targeted tests you choose) "
-        "to find a concrete, high-value bug, missing unit test, or performance/reliability improvement.\n"
-        "2. Implement ONE focused, well-scoped fix or improvement (keep changes minimal and aligned with AGENTS.md). "
-        "Add or update unit tests where appropriate.\n"
+        "1. Keep this round brisk and focused (do not read the entire repo; inspect only a few relevant files "
+        "and/or run `cd app && swift test` or targeted tests you choose) to pick ONE concrete, high-value bug, "
+        "missing unit test, or reliability/performance improvement.\n"
+        "2. Implement that ONE focused, minimal fix aligned with AGENTS.md, and add or update unit tests where appropriate.\n"
         "3. Run verification tests after your edit and confirm they pass. Do not commit or push; "
         "the supervisor will review your diff and commit if approved.\n"
         "4. End your reply with these exact marker lines:\n"
@@ -788,7 +788,7 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Session continuation policy across restarts.")
     p_init.add_argument("--context-mode", choices=("auto", "max"), default="auto")
     p_init.add_argument("--context-window", type=int, default=DEFAULT_CONTEXT_WINDOW)
-    p_init.add_argument("--reasoning", choices=("off", "low", "high", "xhigh"), default="low")
+    p_init.add_argument("--reasoning", choices=("off", "low", "high", "xhigh"), default="off")
     p_init.add_argument("--port", type=int, default=DEFAULT_PORT)
     p_init.add_argument("--ssd-max-gb", type=int, default=20)
     p_init.add_argument("--app-bundle", default=str(default_app_bundle()))
