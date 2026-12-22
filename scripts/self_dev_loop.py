@@ -229,10 +229,13 @@ DENY_PATTERNS = [
     re.compile(r"\bgh\s+release\b", re.IGNORECASE),
     re.compile(r"\bsudo\b", re.IGNORECASE),
     re.compile(r"\bsed\s+-n\b", re.IGNORECASE),
+    re.compile(r">\s*/tmp/", re.IGNORECASE),
 ]
 
 
-def should_allow_permission(title: str) -> tuple[bool, str]:
+def should_allow_permission(title: str, allow_mutations: bool = True) -> tuple[bool, str]:
+    if not allow_mutations:
+        return False, "Phase 1 is read-only; finish your plan reply without running bash or editing files"
     for pat in DENY_PATTERNS:
         if pat.search(title):
             return False, f"blocked by safety rule: {pat.pattern}"
@@ -270,6 +273,7 @@ class ACPAgent:
         self._lock = threading.Lock()
         self._responses: queue.Queue[dict[str, Any]] = queue.Queue()
         self._next_id = 0
+        self.allow_mutations = True
         self.events: list[dict[str, Any]] = []
         self.permissions: list[dict[str, Any]] = []
         self._reader = threading.Thread(target=self._read_loop, daemon=True)
@@ -317,7 +321,7 @@ class ACPAgent:
         tool_call = params.get("toolCall") or {}
         title = str(tool_call.get("title") or params.get("title") or "")
         options = params.get("options") or []
-        allow, reason = should_allow_permission(title)
+        allow, reason = should_allow_permission(title, allow_mutations=self.allow_mutations)
         if allow:
             pick = next(
                 (o for o in options if o.get("kind") in ("allow_once", "allow_always")),
@@ -595,11 +599,13 @@ def cmd_run_round(args: argparse.Namespace) -> None:
             )
         else:
             decide_timeout = max(120, args.timeout // 2)
+            agent.allow_mutations = False
             agent.call(
                 "session/prompt",
                 {"sessionId": sid, "prompt": [{"type": "text", "text": build_decide_prompt(state, round_num, resumed=resumed)}]},
                 timeout=decide_timeout,
             )
+            agent.allow_mutations = True
             prompt_res = agent.call(
                 "session/prompt",
                 {"sessionId": sid, "prompt": [{"type": "text", "text": build_implement_prompt()}]},
