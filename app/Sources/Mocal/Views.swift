@@ -544,11 +544,22 @@ struct ContextIndicator: View {
     @ObservedObject var tab: ProjectTab
     var body: some View {
         let text = contextLabel(tab.context)
-        Label(text, systemImage: tab.context?.compacting == true ? "arrow.triangle.2.circlepath" : "text.alignleft")
-            .foregroundStyle(tab.context?.compacting == true ? Color.orange : Color.secondary)
-            .help("Tokens in this chat's context and the window the agent works within. Older messages are summarized automatically when the window fills. “~” marks a count estimated after summarizing; “unknown” means the agent has not reported yet.")
-            .accessibilityLabel(text)
+        let max = tab.context?.size
+        Menu {
+            Picker("Context window", selection: $tab.contextLimit) {
+                ForEach(tab.contextChoices, id: \.self) { Text(Self.short($0)).tag(UInt64?.some($0)) }
+                Text("Maximum").tag(UInt64?.none)
+            }.pickerStyle(.inline)
+        } label: {
+            Label(text, systemImage: tab.context?.compacting == true ? "arrow.triangle.2.circlepath" : "text.alignleft")
+        }
+        .menuStyle(.borderlessButton)
+        .foregroundStyle(tab.context?.compacting == true ? Color.orange : Color.secondary)
+        .disabled(!tab.ready || tab.busy || tab.contextChoices.isEmpty)
+        .help("Tokens in this chat's context and the window the agent works within. Older messages are summarized when the window fills, so a smaller window summarizes earlier and keeps long chats fast; Maximum uses the engine's limit\(max.map { " (\(Self.short($0)))" } ?? ""). A new choice applies to your next message in this tab. “~” marks a count estimated after summarizing; “unknown” means the agent has not reported yet.")
+        .accessibilityLabel(text)
     }
+    static func short(_ n: UInt64) -> String { n >= 1_048_576 ? "\(n / 1_048_576)M tokens" : "\(n / 1024)K tokens" }
 }
 
 /// First launch and the states before chat is available.
