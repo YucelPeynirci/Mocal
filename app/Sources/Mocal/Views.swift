@@ -371,10 +371,9 @@ struct ActivityView: View {
                 HStack(spacing: 6) {
                     Image(systemName: "chevron.right").rotationEffect(.degrees(open ? 90 : 0)).font(.caption2.bold())
                     if live { ProgressView().controlSize(.small) }
-                    else { Image(systemName: group.failed > 0 ? "exclamationmark.triangle.fill" : "checkmark.circle")
-                            .foregroundStyle(group.failed > 0 ? Color.red : Color.secondary) }
+                    else { Image(systemName: "checkmark.circle").foregroundStyle(Color.secondary) }
                     Text(group.summary(live: live)).lineLimit(1).truncationMode(.middle)
-                        .foregroundStyle(group.failed > 0 ? Color.red : Color.secondary)
+                        .foregroundStyle(Color.secondary)
                     Spacer(minLength: 0)
                 }
                 .font(.callout).contentShape(Rectangle())
