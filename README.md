@@ -1,48 +1,81 @@
-<img src="docs/images/icon.png" width="96" alt="Mocal app icon">
+<p align="center">
+  <img src="docs/images/icon.png" width="96" alt="Mocal app icon">
+</p>
 
-# Mocal
+<h1 align="center">Mocal</h1>
 
-**A local AI agent for your Mac.** Open a folder and ask Mocal to explain code, make a change, or run tests. Mocal runs a 35B model on Apple Silicon and adjusts how much memory it uses as other apps make demands on your Mac.
+<p align="center">
+  <strong>A private, native local AI coding agent for Apple Silicon Macs.</strong><br>
+  Open any folder to explain code, edit files, and run tests—powered by a local 35B MoE model that adapts to your Mac’s live memory.
+</p>
 
-## Install
+<p align="center">
+  <sub>Apple Silicon · macOS 14+ target · Offline after setup · No sudo, Homebrew, or account required · GPL-3.0-only</sub>
+</p>
+
+---
+
+## Install in one command
 
 ```sh
 curl -fsSL --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/YucelPeynirci/Mocal/main/install-latest.sh | /bin/sh
 ```
 
-Open **Mocal** from your home Applications folder, or run `open ~/Applications/Mocal.app`. Close Mocal and rerun the install command to update.
+Launch **Mocal** from `~/Applications/Mocal.app` (or run `open ~/Applications/Mocal.app`). Mocal also checks for updates in-app, or you can close Mocal and rerun the command above to update.
 
-The installer uses macOS tools, verifies the archive checksum and app signature, and installs in your home directory. The app bundles its runtime. You can install with a standard user account, with no sudo, Homebrew, developer tools, or account setup.
+- **Self-contained & non-admin:** Uses only built-in macOS tools, verifies the archive SHA-256 and bundle signature, and installs into your home directory. All runtime dependencies are bundled.
+- **Disk & platform notes:** ~29 GiB free disk space is needed for the default model. Current pre-releases use ad-hoc signing without Apple notarization; runtime testing covers macOS 27.2.1. See [Releases](https://github.com/YucelPeynirci/Mocal/releases) and [Verification Notes](docs/RELEASE.md).
 
-**Apple Silicon · macOS 14+ deployment target · about 29 GiB for the default model.** Current pre-releases use ad-hoc signing without Apple notarization. Runtime testing covers macOS 27.2.1. See the [releases](https://github.com/YucelPeynirci/Mocal/releases) and [verification notes](docs/RELEASE.md) for coverage.
+---
 
-## Open a folder and start chatting
+## Key Features
 
-- **First launch.** Approve the one-time download of [Qwen4-35B-A3B-oQ3e-mtp](https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ3e-mtp). Mocal resumes interrupted downloads, verifies the files, and starts the engine automatically. Inference works offline once the model is ready.
-- **Work in tabs.** Each folder has its own local conversation history. The agent can read files in the folder and asks before writing files or running commands. Shell commands run in a macOS sandbox with network access denied.
-- **See what the agent is doing.** Expand tool activity, choose a reasoning level per tab, and check the current chat’s context usage alongside the shared engine’s latest completed prefill and decode rates.
-- **Explore Settings when you need it.** Open model, conversation, and cache folders in Finder. **Model Source** shows the default download URL and lets you try a compatible public Hugging Face MLX Qwen4 MoE model for the current launch.
+### Built for everyday local coding
+- **Zero-setup default model:** First launch asks consent to download the pinned [Qwen4-35B-A3B-oQ3e-mtp](https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ3e-mtp) checkpoint (~3B active parameters/token with multi-token prediction), resumes interrupted transfers, verifies every file hash, and starts automatically.
+- **Folder-first workspace:** No project database or setup wizard. Drop or open any folder in tabs; each folder keeps its own local conversation history.
+- **Sandboxed actions with explicit approval:** Reads inside your folder are automatic. Every file write or shell command asks for your permission first, and commands run inside a macOS sandbox with network access disabled.
+- **Per-tab reasoning & transparent activity:** Choose a reasoning effort level (`Off`, `Low`, `High`, `Extra high`) per tab, expand collapsible tool calls and thoughts, and track live prefill/decode throughput in the status bar.
 
-## How Mocal keeps local work efficient
+### Multi-model library & per-chat switching
+- **Search Hugging Face in Settings:** Browse public Oxil-compatible MLX `qwen4_moe` checkpoints (or paste any Hugging Face URL / `owner/model` shorthand) directly in **Settings → Models**.
+- **Device memory fit indicators:** Inspect download size and see whether a checkpoint **Fits well**, **Fits with offload**, or is **Too large for this Mac** before downloading.
+- **Background downloads & per-chat models:** Download optional models in the background while you keep working, then pick any downloaded model per chat from the composer. Mocal checks memory readiness and switches the shared engine automatically on send.
 
-- **One engine for all tabs.** A single Oxil process on MLX serves independent ZeroStack sessions. The default 3-bit mixture-of-experts model activates roughly 3B parameters per token and uses multi-token prediction.
-- **Memory adapts during inference.** Oxil uses live macOS memory pressure and available headroom. It keeps frequently used experts in memory, reads other weights from the SSD as needed, and releases caches and expert slots in bounded steps when pressure persists. It restores capacity on demand while keeping the same model and quantization.
-- **Less repeated work in long sessions.** Oxil reuses cached prompt prefixes. ZeroStack detects repeated tool calls and can resume with a note about what it already examined. It summarizes older context when the window or sustained uncached prefill cost calls for it.
+### Adaptive memory, context & SSD cache
+- **Live memory adaptation:** Instead of fixed RAM tiers or silently downgrading quantization, Oxil on MLX responds to live macOS memory pressure and available headroom—keeping hot experts resident, streaming cold weights from SSD, and releasing or restoring capacity in bounded steps as other apps compete for RAM.
+- **Auto context compaction:** Context defaults to **Auto** (with `32K`–`512K` and `Maximum` options). Auto compacts early only when context growth itself slows repeated uncached prefills, without false triggers when other apps use your GPU or memory.
+- **Configurable SSD KV cache:** Reusable prompt prefixes are cached on SSD so long chats stay responsive. Adjust the cache limit (default **20 GiB**), inspect live usage, or clear the cache in **Settings → Cache & Storage**.
 
-On a 32 GiB Mac mini M6 (macOS 27.2.1, AC power, Low Power Mode on), adaptive prefill brought time to first token for one cold 18.3K-token prompt down from **about 65 s to 40 s**, with 64 expert slots pinned, two decode slots configured, and a 12 GiB engine ceiling. No new swapouts were observed in those runs. [Method and concurrent-request trade-off](docs/OXIL.md#patch-0018-large-prefill-steps-unless-a-request-is-waiting)
+---
 
-In one 225K-line repository study, the updated agent completed the investigation in **3 of 3 runs**, after the baseline got stuck in **2 of 2**. The generated fixes still missed three upstream edge cases. [Workload, results, and limits](docs/RELEASE.md#v0011-pre-release-evidence-long-investigation-on-a-large-repository)
+## Quick Start
 
-## Use the backend with another harness
+1. **Install & approve the default model.** Open Mocal and click **Download Model**. Once verified, the local engine starts automatically and works completely offline.
+2. **Open a folder.** Click **Open Folder…** (`⌘O`) or drag any folder onto the window.
+3. **Chat & review changes.** Ask questions or request edits. Approve or decline file writes and terminal commands as they appear.
+4. **Customize when needed.** Open **Settings** (`⌘,`) to download additional MLX Qwen4 models, manage the SSD KV cache limit, check for updates, or reveal data folders in Finder.
 
-Mocal’s native UI, agent, and inference engine communicate through two interfaces. Use the one that matches what your harness already does.
+---
 
-| Your harness needs | Connect to |
+## Efficiency & Measured Results
+
+One shared **Oxil + MLX** process serves independent **ZeroStack** agent sessions across all open tabs, reusing prompt prefixes on SSD and preventing repeated redundant file reads.
+
+- **Adaptive prefill:** On a 32 GiB Mac mini M6 (macOS 27.2.1, AC power, Low Power Mode on; 64 pinned expert slots, 2 decode slots, 12 GiB engine ceiling), time to first token on a cold 18.3K-token prompt dropped from **~65 s to 40 s** with no observed swapouts. ([Method & trade-offs](docs/OXIL.md#patch-0018-large-prefill-steps-unless-a-request-is-waiting))
+- **Long-horizon investigations:** In a 225K-line repository study, the updated agent completed the investigation in **3 of 3 runs**, where the baseline stalled in **2 of 2** (generated fixes still missed three upstream edge cases). ([Workload & limits](docs/RELEASE.md#v0011-pre-release-evidence-long-investigation-on-a-large-repository))
+
+---
+
+## Use Mocal’s Backend with Another Harness
+
+Mocal exposes two clean local interfaces if you want to pair its engine or agent with your own tools:
+
+| If your harness needs | Connect to |
 | --- | --- |
-| A local model provider for its own agent loop and tools | **Oxil + MLX.** Set its OpenAI Chat Completions base URL to `http://127.0.0.1:18080/v1` while Mocal’s engine is ready. Query `GET /v1/models` for the model ID. |
-| An agent with tools, permissions, and session persistence | **ZeroStack over ACP (stdio).** Launch the patched ZeroStack binary as an ACP subprocess and configure its provider to point at Oxil. The ACP client handles permission requests. |
+| A local OpenAI-compatible model endpoint | **Oxil + MLX** at `http://127.0.0.1:18080/v1` while Mocal is running (`GET /v1/models` returns the active model ID). |
+| An agent with tools, sandboxing, permissions & history | **ZeroStack over ACP (stdio)** using the bundled `zerostack` binary pointed at Oxil. |
 
-For an engine independent of the app’s lifecycle, run the bundled server yourself. Use the verified model folder from **Settings**, and keep the app bundle intact so Oxil can load its bundled MLX libraries.
+To run the bundled inference server independently of the app UI (using a verified model directory from **Settings**):
 
 ```sh
 MODEL_DIR="/path/to/downloaded/model"
@@ -53,10 +86,12 @@ mkdir -p "$CACHE_DIR"
   --ssd-cache-dir "$CACHE_DIR" --vision off
 ```
 
-Point the harness at `http://127.0.0.1:18081/v1`. If Mocal is already open, reusing its running engine avoids loading a second copy of the model. When you connect directly to Oxil, your harness owns tool execution, permissions, and conversation history.
+Point your harness at `http://127.0.0.1:18081/v1`. If Mocal is already open, connecting to `18080` avoids loading a second copy of the weights.
 
-[Oxil integration](docs/OXIL.md) · [ZeroStack integration](docs/ZEROSTACK.md) · [Source for shipped binaries](docs/SOURCE.md)
+---
 
-## Development
+## Documentation & Licensing
 
-[Roadmap](TODO.md) · [Packaging and test evidence](docs/RELEASE.md) · [GPL-3.0-only](LICENSE) · [Third-party licenses](docs/THIRD_PARTY.md)
+- **Architecture:** [Oxil integration](docs/OXIL.md) · [ZeroStack integration](docs/ZEROSTACK.md) · [Source for shipped binaries](docs/SOURCE.md)
+- **Project:** [Roadmap](TODO.md) · [Release & verification notes](docs/RELEASE.md)
+- **Licenses:** [GPL-3.0-only](LICENSE) · [Third-party licenses](docs/THIRD_PARTY.md)
