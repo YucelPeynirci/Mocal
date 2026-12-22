@@ -206,7 +206,7 @@ def write_zerostack_config(state: dict[str, Any], work_dir: Path) -> Path:
         "enable-exa-mcp = false\n"
         "enable-context7-mcp = false\n"
         "enable-grepapp-mcp = false\n"
-        "deny_repeated_reads = true\n"
+        "deny_repeated_reads = false\n"
         "compact_enabled = true\n"
         f"compact_on_slowdown = {compact_on_slowdown}\n"
         f"context_window = {context_window}\n"
@@ -228,6 +228,7 @@ DENY_PATTERNS = [
     re.compile(r"\brm\s+-rf\s+(/|~|\.\.|\.(?:\s|$)|\.git\b)", re.IGNORECASE),
     re.compile(r"\bgh\s+release\b", re.IGNORECASE),
     re.compile(r"\bsudo\b", re.IGNORECASE),
+    re.compile(r"\bsed\s+-n\b", re.IGNORECASE),
 ]
 
 
@@ -413,7 +414,8 @@ def build_round_prompt(state: dict[str, Any], round_num: int, resumed: bool) -> 
         "1. Keep this round brisk and focused (do not read the entire repo; inspect only a few relevant files "
         "and/or run `cd app && swift test` or targeted tests you choose) to pick ONE concrete, high-value bug, "
         "missing unit test, or reliability/performance improvement.\n"
-        "2. Implement that ONE focused, minimal fix aligned with AGENTS.md, and add or update unit tests where appropriate.\n"
+        "2. Implement that ONE focused, minimal fix aligned with AGENTS.md, and add or update unit tests where appropriate. "
+        "Never use bash (`sed`, `cat`, `head`, `tail`) to inspect files; use `read`/`grep`/`edit` directly and edit promptly once you spot a concrete issue.\n"
         "3. Run verification tests after your edit and confirm they pass. Do not commit or push; "
         "the supervisor will review your diff and commit if approved.\n"
         "4. End your reply with these exact marker lines:\n"
