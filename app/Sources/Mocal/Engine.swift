@@ -112,6 +112,21 @@ final class Engine: ObservableObject {
             // Wait for the port and the old model's memory before starting another engine.
             try? await Task.sleep(for: .milliseconds(100))
         }
+        // Force-kill if the process didn't respond to SIGTERM within 5 seconds.
+        if old.isRunning {
+            old.interrupt()  // SIGINT as second chance
+            for _ in 0..<10 where old.isRunning {
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+        }
+        if old.isRunning {
+            // Last resort: SIGKILL via kill(), guarded against invalid pid.
+            let pid = old.processIdentifier
+            if pid > 0 { kill(pid, SIGKILL) }
+            for _ in 0..<10 where old.isRunning {
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+        }
         guard !old.isRunning else { return false }
         if process === old { process = nil }
         return true

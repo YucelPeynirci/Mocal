@@ -23,6 +23,38 @@ final class EngineTests: XCTestCase {
             }
         }
     }
+
+    func testStopForModelChangeForceKillsHungProcess() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cacheDir = root.appendingPathComponent("cache")
+        let modelDir = root.appendingPathComponent("model")
+        try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: modelDir, withIntermediateDirectories: true)
+        // Create a script that ignores SIGTERM so the escalation path is exercised.
+        let script = root.appendingPathComponent("stub-engine.sh")
+        try "#!/bin/sh\ntrap '' TERM\nsleep 30\n".write(to: script, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
+        let engine = Engine(port: 18998)
+        // start() will poll /health and eventually fail, but the process is running.
+        // Launch start in a background task, wait briefly, then call stopForModelChange.
+        let startTask = Task {
+            await engine.start(executable: script, modelDir: modelDir, cacheDir: cacheDir, ssdMaxGiB: 0)
+        }
+        // Give the process a moment to launch.
+        try await Task.sleep(for: .milliseconds(500))
+        let result = await engine.stopForModelChange()
+        XCTAssertTrue(result, "stopForModelChange must succeed after force-killing a SIGTERM-ignoring process")
+        XCTAssertEqual(engine.state, .stopped)
+        startTask.cancel()
+    }
+
+    func testStopForModelChangeOnStoppedEngineReturnsTrue() async throws {
+        let engine = Engine(port: 18995)
+        let result = await engine.stopForModelChange()
+        XCTAssertTrue(result, "stopForModelChange on a stopped engine must return true")
+        XCTAssertEqual(engine.state, .stopped)
+    }
 }
 
 /// End-to-end against a real ZeroStack binary and tests/support/stub_openai.py
