@@ -298,24 +298,68 @@ final class Store: ObservableObject {
         }
     }
 
+    private func readinessError(for model: Manifest.Model) -> String? {
+        let memory = Headroom.sample()
+        switch Readiness.inference(model: model, availableBytes: memory.availableBytes,
+                                   physicalBytes: ProcessInfo.processInfo.physicalMemory,
+                                   pressure: memory.pressure) {
+        case .ok:
+            return nil
+        case .criticalPressure:
+            return "Your Mac is under heavy memory pressure. Close some apps, then try again. The model is already downloaded."
+        case .never(let need, let physical):
+            return "The model needs about \(need >> 30) GiB of memory in use and this Mac has \(physical >> 30) GiB. Its files are downloaded, but running it here is not supported."
+        case .notNow(let need, let available):
+            return "Mocal needs about \(need >> 30) GiB of available memory. Your Mac can currently make about \(available >> 30) GiB available. Close some apps, then try again."
+        }
+    }
+
     func selectModel(_ model: Manifest.Model, download: Bool) async -> Bool {
-        guard canSelectModel, !tabs.contains(where: \.busy) else { return false }
+        let outcome = await selectModelWithOutcome(model, download: download)
+        if case .ready = outcome { return true }
+        return false
+    }
+
+    func selectModelWithOutcome(_ model: Manifest.Model, download: Bool) async -> ModelSwitchOutcome {
+        guard canSelectModel else {
+            return .failed("Wait for the current model operation to finish, then try again.")
+        }
+        guard !tabs.contains(where: \.busy) else {
+            return .failed("Finish running chats before switching models.")
+        }
         if selectedModel?.directoryName != model.directoryName {
+            let preserveWorkspace = (setup == .ready && !tabs.isEmpty && !download && ModelDownloader.isInstalled(model, in: models))
+            if preserveWorkspace, let msg = readinessError(for: model) {
+                return .failed(msg)
+            }
             switchingModel = true
-            setup = .checking
-            tabs.forEach { $0.reconnectForModelChange() }
-            guard await engine.stopForModelChange() else {
+            switchingToModelName = model.name
+            defer {
                 switchingModel = false
-                setup = .unavailable("The previous model is still shutting down. Try again shortly.")
-                return false
+                switchingToModelName = nil
+            }
+            if preserveWorkspace {
+                tabs.forEach { $0.markNeedsAgentRefresh() }
+            } else {
+                setup = .checking
+                tabs.forEach { $0.reconnectForModelChange() }
+            }
+            guard await engine.stopForModelChange() else {
+                let msg = "The previous model is still shutting down. Try again shortly."
+                if preserveWorkspace { engineNotice = msg } else { setup = .unavailable(msg) }
+                return .failed(msg)
             }
             selectedModel = model
+            if preserveWorkspace {
+                await startEngine(preserveWorkspaceOverride: true)
+                if engine.state == .ready { return .ready(switched: true) }
+                return .failed(engineNotice ?? "Could not start \(model.name).")
+            }
             await prepare()
-            switchingModel = false
         }
         if download, case .needsConsent = setup { startDownload() }
         if download, case .downloadFailed = setup { startDownload() }
-        return true
+        return .ready(switched: true)
     }
 
     /// Launch with the pinned default, or recheck the explicitly selected model.
@@ -357,6 +401,9 @@ final class Store: ObservableObject {
         }
         guard !switchingModel else {
             return .failed("A model switch is already in progress. Try again in a moment.")
+        }
+        if let msg = readinessError(for: target) {
+            return .failed(msg)
         }
         switchingModel = true
         switchingToModelName = target.name
@@ -443,6 +490,11 @@ final class Store: ObservableObject {
     }
 
     func cancelOptionalDownload() { optionalDownloadTask?.cancel() }
+
+    func dismissOptionalDownload() {
+        guard !optionalDownload.isActive else { return }
+        optionalDownload = .idle
+    }
 
     func removeOptionalModel(_ model: Manifest.Model) -> Bool {
         guard model.experimental == true,

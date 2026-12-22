@@ -3,13 +3,14 @@ import Foundation
 /// Resolve a public Hugging Face model page to a fixed set of model files.
 enum ModelSource {
     enum SourceError: LocalizedError {
-        case invalidURL, unavailable, unsupported, gated
+        case invalidURL, unavailable, unsupported, gated, notFound
         var errorDescription: String? {
             switch self {
             case .invalidURL: return "Enter a public Hugging Face model URL, such as https://huggingface.co/owner/model."
             case .unavailable: return "Couldn’t read the model from Hugging Face. Check the link and try again."
             case .unsupported: return "Choose an MLX Qwen4 MoE checkpoint with SafeTensors weights and a tokenizer."
             case .gated: return "This model requires Hugging Face access approval or sign-in and cannot be downloaded without an account."
+            case .notFound: return "This model was not found on Hugging Face. Check the repository name and try again."
             }
         }
     }
@@ -143,8 +144,11 @@ enum ModelSource {
         guard isHex(rev.sha, count: 40) else { throw SourceError.unavailable }
         let tree = try JSONDecoder().decode([Entry].self, from: await read("\(hub)/api/models/\(repo)/tree/\(rev.sha)", session: session))
         let files = try modelFiles(tree)
-        let config = try JSONDecoder().decode(Config.self, from: await read("\(hub)/\(repo)/resolve/\(rev.sha)/config.json", session: session))
-        guard ["qwen4_moe", "qwen4_moe_text"].contains(config.model_type) else { throw SourceError.unsupported }
+        let configData = try await read("\(hub)/\(repo)/resolve/\(rev.sha)/config.json", session: session)
+        guard let config = try? JSONDecoder().decode(Config.self, from: configData),
+              ["qwen4_moe", "qwen4_moe_text"].contains(config.model_type) else {
+            throw SourceError.unsupported
+        }
         let total = files.reduce(Int64(0)) { $0 + $1.size }
         let minGiB = ModelFit.estimatedMinWorkingSetGiB(totalBytes: total)
         return Manifest.Model(repo: repo, revision: rev.sha, license: nil, min_working_set_gib: minGiB,
@@ -154,12 +158,14 @@ enum ModelSource {
     static func modelFiles(_ entries: [Entry]) throws -> [Manifest.File] {
         let selected = entries.filter {
             $0.type == "file" && isName($0.path) &&
-                ($0.path.hasSuffix(".json") || $0.path.hasSuffix(".safetensors") || $0.path == "tokenizer.model" ||
+                ($0.path.hasSuffix(".json") || $0.path.hasSuffix(".safetensors") ||
+                 $0.path == "tiktoken.model" || $0.path == "tokenizer.model" ||
                  $0.path == "merges.txt" || $0.path == "chat_template.jinja")
         }
         let names = Set(selected.map(\.path))
+        let hasTokenizer = names.contains("tokenizer.json") || names.contains("tiktoken.model")
         guard names.count == selected.count, names.contains("config.json"),
-              names.contains("tokenizer.json"), names.contains(where: { $0.hasSuffix(".safetensors") }) else {
+              hasTokenizer, names.contains(where: { $0.hasSuffix(".safetensors") }) else {
             throw SourceError.unsupported
         }
         return try selected.map { entry in
@@ -179,6 +185,7 @@ enum ModelSource {
         let (bytes, response) = try await session.bytes(for: request)
         guard let response = response as? HTTPURLResponse else { throw SourceError.unavailable }
         if response.statusCode == 401 || response.statusCode == 403 { throw SourceError.gated }
+        if response.statusCode == 404 { throw SourceError.notFound }
         guard response.statusCode == 200,
               (allowPaginationHeader || response.value(forHTTPHeaderField: "Link") == nil) else { throw SourceError.unavailable }
         let limit = 4 << 20

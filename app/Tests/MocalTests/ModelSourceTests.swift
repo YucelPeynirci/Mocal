@@ -29,6 +29,21 @@ final class ModelSourceTests: XCTestCase {
         XCTAssertThrowsError(try ModelSource.modelFiles(Array(entries.dropFirst())))
     }
 
+    func testRepositoryMetadataAcceptsTiktokenModelCheckpoints() throws {
+        let gitOID = String(repeating: "a", count: 40)
+        let lfsOID = String(repeating: "b", count: 64)
+        let entries: [ModelSource.Entry] = [
+            .init(type: "file", path: "config.json", size: 100, oid: gitOID, lfs: nil),
+            .init(type: "file", path: "model-00001-of-00007.safetensors", size: 1_000, oid: gitOID, lfs: .init(oid: lfsOID)),
+            .init(type: "file", path: "tiktoken.model", size: 4_827_458, oid: gitOID, lfs: .init(oid: lfsOID)),
+            .init(type: "file", path: "tokenizer_config.json", size: 7_334, oid: gitOID, lfs: nil),
+        ]
+        let files = try ModelSource.modelFiles(entries)
+        XCTAssertEqual(files.map(\.path), ["config.json", "model-00001-of-00007.safetensors", "tiktoken.model", "tokenizer_config.json"])
+        // Missing both tokenizer.json and tiktoken.model must be rejected.
+        XCTAssertThrowsError(try ModelSource.modelFiles(entries.filter { $0.path != "tiktoken.model" }))
+    }
+
     func testPrefillAndDecodeUseEngineMeasurements() {
         let result = InferencePerformance(.init(recomputed_tokens: 500, prefill_ms: 250,
                                                decode_tok_s: 40, completion_tokens: 9, cancelled: false))

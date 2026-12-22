@@ -342,8 +342,8 @@ struct ModelsSettingsTab: View {
                     if !results.isEmpty {
                         VStack(spacing: 0) {
                             ForEach(Array(results.prefix(12).enumerated()), id: \.element.id) { idx, item in
-                                let isDefault = store.defaultModel?.repo == item.repo
-                                let isInstalled = isDefault || store.installedOptionalModels.contains(where: { $0.repo == item.repo })
+                                let isDefault = store.defaultModel?.repo.caseInsensitiveCompare(item.repo) == .orderedSame
+                                let isInstalled = isDefault || store.installedOptionalModels.contains(where: { $0.repo.caseInsensitiveCompare(item.repo) == .orderedSame })
                                 HStack(spacing: 8) {
                                     VStack(alignment: .leading, spacing: 2) {
                                         HStack(spacing: 6) {
@@ -421,8 +421,12 @@ struct ModelsSettingsTab: View {
                 Label("Download failed for \(model.name)", systemImage: "exclamationmark.triangle")
                     .foregroundStyle(.orange)
                 Text(message).font(.caption).foregroundStyle(.secondary)
-                Button("Resume Download") { store.downloadOptionalModel(model) }
-                    .controlSize(.small)
+                HStack(spacing: 8) {
+                    Button("Resume Download") { store.downloadOptionalModel(model) }
+                        .controlSize(.small)
+                    Button("Dismiss") { store.dismissOptionalDownload() }
+                        .buttonStyle(.link).font(.caption)
+                }
             }
         }
     }
@@ -472,6 +476,12 @@ struct ModelsSettingsTab: View {
                         ProgressView().controlSize(.small)
                         Text("Downloading…").font(.callout).foregroundStyle(.secondary)
                     }
+                } else if model.isDefault {
+                    Button(remaining < model.totalBytes ? "Resume Default Download" : "Download Default Model") {
+                        Task { _ = await store.selectModel(model, download: true) }
+                    }
+                    .buttonStyle(.borderedProminent).controlSize(.small)
+                    .disabled(shortfall > 0 || !store.canSelectModel)
                 } else {
                     Button(remaining < model.totalBytes ? "Resume Download" : "Download Model") {
                         store.downloadOptionalModel(model)
@@ -537,14 +547,19 @@ struct ModelsSettingsTab: View {
         Task {
             defer { inspectingRepo = nil }
             do {
-                if let def = store.defaultModel, def.repo == repo {
+                if let def = store.defaultModel, def.repo.caseInsensitiveCompare(repo) == .orderedSame {
                     candidate = def
                 } else {
                     candidate = try await ModelSource.resolve("https://huggingface.co/\(repo)")
                 }
             } catch {
-                searchError = (error as? ModelSource.SourceError)?.localizedDescription
-                    ?? ModelSource.SourceError.unavailable.localizedDescription
+                if let sourceError = error as? ModelSource.SourceError {
+                    searchError = sourceError.localizedDescription
+                } else if error is URLError {
+                    searchError = "Could not reach Hugging Face. Check your internet connection and try again."
+                } else {
+                    searchError = ModelSource.SourceError.unavailable.localizedDescription
+                }
             }
         }
     }
@@ -554,8 +569,12 @@ struct ModelsSettingsTab: View {
         actionStatus = nil
         Task {
             defer { switching = false }
-            let ok = await store.selectModel(model, download: false)
-            actionStatus = ok ? "Loaded \(model.name)." : "Finish running chats before switching models."
+            switch await store.selectModelWithOutcome(model, download: false) {
+            case .ready:
+                actionStatus = "Loaded \(model.name)."
+            case .failed(let message):
+                actionStatus = message
+            }
         }
     }
 
@@ -630,14 +649,21 @@ struct ModelSourceControls: View {
         Task {
             defer { busy = false }
             do {
-                if let model = store.defaultModel, try ModelSource.repository(url) == model.repo {
+                if let model = store.defaultModel,
+                   let repo = ModelSource.repositoryOrShorthand(url),
+                   repo.caseInsensitiveCompare(model.repo) == .orderedSame {
                     candidate = model
                 } else {
                     candidate = try await ModelSource.resolve(url)
                 }
             } catch {
-                lastError = (error as? ModelSource.SourceError)?.localizedDescription
-                    ?? ModelSource.SourceError.unavailable.localizedDescription
+                if let sourceError = error as? ModelSource.SourceError {
+                    lastError = sourceError.localizedDescription
+                } else if error is URLError {
+                    lastError = "Could not reach Hugging Face. Check your internet connection and try again."
+                } else {
+                    lastError = ModelSource.SourceError.unavailable.localizedDescription
+                }
             }
         }
     }

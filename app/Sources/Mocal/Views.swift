@@ -29,6 +29,11 @@ struct ContentView: View {
                     if store.engine.state == .starting {
                         ProgressView().controlSize(.small)
                     } else {
+                        if let def = store.defaultModel, store.selectedModel?.experimental == true {
+                            Button("Use Default Model") { Task { _ = await store.selectModel(def, download: false) } }
+                                .controlSize(.small)
+                                .disabled(store.hasBusyTabs)
+                        }
                         Button("Restart Model") { Task { _ = await store.restartEngine() } }
                             .buttonStyle(.borderedProminent).controlSize(.small)
                             .disabled(store.hasBusyTabs)
