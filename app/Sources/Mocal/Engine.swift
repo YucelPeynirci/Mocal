@@ -37,7 +37,9 @@ final class Engine: ObservableObject {
             let p = Process()
             p.executableURL = executable
             let args = ["--model-dir", modelDir.path, "--host", "127.0.0.1", "--port", "\(port)",
-                        "--ssd-cache-dir", cacheDir.path, "--vision", "off"]
+                        "--ssd-cache-dir", cacheDir.path, "--vision", "off",
+                        // No fixed idle timer: idle memory is released only under pressure (Oxil 0005).
+                        "--idle-unload-secs", "0"]
             p.arguments = args
             p.standardOutput = FileHandle.nullDevice
             p.standardError = FileHandle.nullDevice

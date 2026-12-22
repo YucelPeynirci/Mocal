@@ -52,7 +52,7 @@ Technique from an existing Apache-2.0 Oxil derivative (itself following oMLX's e
 - **Start:** the engine loads at 32 of 256 slots (about 3.5 GiB resident at start, measured) and the first request sizes experts to live headroom: `target = (held + available - reserve) * 3/4`, clamped to 32..256.
 - **Between turns:** shrink at once; grow only at the start of a request, after a 30 s quiet period and a step of at least 25%. Idle never restores experts.
 - **During generation:** the relief ladder gains an `Experts` step (halve slots, applied by each layer at its next forward, repeated until 32) after the cheap releases and before checkpoints and idle slots. Generation continues on the slower slot path.
-- **Idle unload:** after `--idle-unload-secs` (default 600) without a request the worker drops the whole model (one timer armed only while idle; no polling). The next real request reloads it.
+- **Idle unload:** (Mocal passes `0`, which disables it so idle release is pressure-driven only, see 0005) after `--idle-unload-secs` (default 600) without a request the worker drops the whole model (one timer armed only while idle; no polling). The next real request reloads it.
 
 Measured on a 32 GiB Mac, Qwen4-35B-A3B-oQ3e-mtp, checkpoint read in place (not copied), isolated server, other workload idle:
 - Real generation works: correct text; fully resident experts ran at about 42 tok/s (short outputs); first request 5-6 s including growing 32 to 256 slots from disk.
