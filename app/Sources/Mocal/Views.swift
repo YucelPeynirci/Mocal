@@ -1,10 +1,11 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct ContentView: View {
     @EnvironmentObject var store: Store
     var body: some View {
         VStack(spacing: 0) {
-            UpdateBanner(updater: store.updater) {
+            UpdateBanner(updater: store.updater, canInstall: !store.hasBusyTabs) {
                 store.tabs.forEach { $0.close() }
                 store.engine.stop()
             }
@@ -20,7 +21,24 @@ struct ContentView: View {
 
     private var workspace: some View {
         VStack(spacing: 0) {
-            if let tab = store.tabs.first(where: { $0.id == store.selection }) {
+            if let notice = store.engineNotice {
+                HStack(spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    Text(notice).font(.callout)
+                    Spacer()
+                    if store.engine.state == .starting {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Button("Restart Model") { Task { _ = await store.restartEngine() } }
+                            .buttonStyle(.borderedProminent).controlSize(.small)
+                            .disabled(store.hasBusyTabs)
+                    }
+                }
+                .padding(.horizontal, 12).padding(.vertical, 8)
+                .background(Color.orange.opacity(0.12))
+                Divider()
+            }
+            if let tab = store.selectedTab {
                 TabBar()
                 Divider()
                 ChatView(tab: tab).id(tab.id)
@@ -28,7 +46,7 @@ struct ContentView: View {
                 Welcome()
             }
             Divider()
-            StatusBar(tab: store.tabs.first(where: { $0.id == store.selection }), engine: store.engine)
+            StatusBar(tab: store.selectedTab, engine: store.engine)
         }
     }
 }
@@ -42,6 +60,9 @@ struct Welcome: View {
                 contents.padding(28).frame(maxWidth: .infinity, minHeight: geometry.size.height)
             }
         }
+        .onDrop(of: [.fileURL], isTargeted: nil) { providers in
+            FolderDrop.handle(providers) { url in store.open(path: url.path) }
+        }
     }
 
     private var contents: some View {
@@ -50,31 +71,49 @@ struct Welcome: View {
                 Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 72, height: 72)
                     .accessibilityHidden(true)
                 Text("Choose a folder to get started").font(.title2.weight(.semibold))
-                Text("Ask questions about the files in that folder or get help working on them.")
+                Text("Ask questions about the files in that folder or drop a folder here.")
                     .foregroundStyle(.secondary).multilineTextAlignment(.center)
             }
             Button { store.openFolder() } label: {
                 Label("Open Folder…", systemImage: "folder")
             }.buttonStyle(.borderedProminent).controlSize(.large)
+            if let notice = store.recentNotice {
+                Label(notice, systemImage: "info.circle")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
             if !store.recents.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("Recent Folders").font(.headline).padding(.bottom, 4)
+                    HStack {
+                        Text("Recent Folders").font(.headline)
+                        Spacer()
+                        Button("Clear") { store.clearRecents() }
+                            .buttonStyle(.link).font(.caption)
+                    }.padding(.bottom, 4)
                     ForEach(store.recents, id: \.self) { path in
-                        Button { store.open(path: path) } label: {
-                            HStack(spacing: 10) {
-                                Image(systemName: "folder").foregroundStyle(Color.accentColor)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(URL(fileURLWithPath: path).lastPathComponent).fontWeight(.medium)
-                                    Text((path as NSString).abbreviatingWithTildeInPath)
-                                        .font(.caption).foregroundStyle(.secondary).truncationMode(.head)
-                                }.lineLimit(1)
-                                Spacer()
-                                Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
-                            }.frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.vertical, 5)
-                        }.buttonStyle(.bordered).help(path)
+                        HStack(spacing: 4) {
+                            Button { store.open(path: path) } label: {
+                                HStack(spacing: 10) {
+                                    Image(systemName: "folder").foregroundStyle(Color.accentColor)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(URL(fileURLWithPath: path).lastPathComponent).fontWeight(.medium)
+                                        Text((path as NSString).abbreviatingWithTildeInPath)
+                                            .font(.caption).foregroundStyle(.secondary).truncationMode(.head)
+                                    }.lineLimit(1)
+                                    Spacer()
+                                    Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
+                                }.frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.vertical, 5)
+                            }.buttonStyle(.bordered).help(path)
+                            Button { store.removeRecent(path) } label: {
+                                Image(systemName: "xmark").font(.caption).foregroundStyle(.secondary)
+                                    .frame(width: 22, height: 22)
+                            }
+                            .buttonStyle(.plain)
+                            .help("Remove from Recent Folders")
+                            .accessibilityLabel("Remove \(URL(fileURLWithPath: path).lastPathComponent) from recent folders")
+                        }
                     }
-                }.frame(maxWidth: 380)
+                }.frame(maxWidth: 400)
             }
         }
     }
@@ -83,12 +122,13 @@ struct Welcome: View {
 struct TabBar: View {
     @EnvironmentObject var store: Store
     var body: some View {
+        let names = store.tabDisplayNames
         HStack(spacing: 8) {
             ScrollViewReader { proxy in
                 ScrollView(.horizontal) {
                     HStack(spacing: 4) {
                         ForEach(store.tabs) { tab in
-                            FolderTabButton(tab: tab).id(tab.id)
+                            FolderTabButton(tab: tab, displayName: names[tab.folder] ?? tab.name).id(tab.id)
                         }
                     }
                 }
@@ -103,37 +143,48 @@ struct TabBar: View {
             .frame(height: 28)
             Button { store.openFolder() } label: { Image(systemName: "folder.badge.plus") }
                 .help("Open Folder (⌘O)").accessibilityLabel("Open Folder")
-            if let tab = store.tabs.first(where: { $0.id == store.selection }) {
+            if let tab = store.selectedTab {
                 Button { NSWorkspace.shared.open(tab.folder) } label: { Image(systemName: "folder") }
                     .help("Open in Finder").accessibilityLabel("Open in Finder")
                 ChatControls(tab: tab)
             }
-        }.padding(.horizontal, 12).padding(.vertical, 8)
+        }
+        .padding(.horizontal, 12).padding(.vertical, 8)
+        .onDrop(of: [.fileURL], isTargeted: nil) { providers in
+            FolderDrop.handle(providers) { url in store.open(path: url.path) }
+        }
     }
 }
 
 private struct FolderTabButton: View {
     @EnvironmentObject private var store: Store
     @ObservedObject var tab: ProjectTab
+    let displayName: String
     private var selected: Bool { store.selection == tab.id }
 
     var body: some View {
         HStack(spacing: 2) {
             Button { store.selection = tab.id } label: {
                 HStack(spacing: 5) {
-                    if tab.busy { ProgressView().controlSize(.mini).accessibilityLabel("Working") }
-                    else { Image(systemName: "folder").foregroundStyle(.secondary) }
-                    Text(tab.name).lineLimit(1).fontWeight(selected ? .semibold : .regular)
-                }.frame(maxWidth: 145, alignment: .leading)
+                    if tab.permission != nil {
+                        Image(systemName: "lock.shield.fill").foregroundStyle(.orange)
+                            .accessibilityLabel("Permission required")
+                    } else if tab.busy {
+                        ProgressView().controlSize(.mini).accessibilityLabel("Working")
+                    } else {
+                        Image(systemName: "folder").foregroundStyle(.secondary)
+                    }
+                    Text(displayName).lineLimit(1).fontWeight(selected ? .semibold : .regular)
+                }.frame(maxWidth: 165, alignment: .leading)
                     .padding(.leading, 8).frame(height: 28).contentShape(Rectangle())
             }
-            .help(tab.folder.path)
+            .help(tab.permission != nil ? "Permission required — \(tab.folder.path)" : tab.folder.path)
             .accessibilityAddTraits(selected ? [.isSelected] : [])
-            Button { store.close(tab) } label: {
+            Button { store.requestClose(tab) } label: {
                 Image(systemName: "xmark").font(.caption2.weight(.medium)).foregroundStyle(.secondary)
                     .frame(width: 24, height: 28).contentShape(Rectangle())
             }
-            .help("Close \(tab.name)").accessibilityLabel("Close \(tab.name)")
+            .help("Close \(displayName) (⌘W)").accessibilityLabel("Close \(displayName)")
         }
         .buttonStyle(.plain)
         .background(selected ? Color.accentColor.opacity(0.16) : Color.secondary.opacity(0.08),
@@ -150,13 +201,20 @@ struct ChatControls: View {
             Button { tab.newChat() } label: { Image(systemName: "square.and.pencil") }
                 .help("New Chat (⌘N)").accessibilityLabel("New Chat").keyboardShortcut("n")
             history
-        }.disabled(!tab.ready || tab.busy)
+        }.disabled(!tab.ready || tab.busy || tab.loadingConversation)
     }
 
     private var history: some View {
         Menu {
             ForEach(tab.history) { h in
-                Button(h.title.isEmpty ? "Conversation \(h.updatedAt.prefix(10))" : "\(h.title) · \(h.updatedAt.prefix(10))") { tab.open(h) }
+                let title = h.title.isEmpty ? "Conversation \(h.updatedAt.prefix(10))" : "\(h.title) · \(h.updatedAt.prefix(10))"
+                Button { tab.open(h) } label: {
+                    if h.id == tab.currentSessionID {
+                        Label(title, systemImage: "checkmark")
+                    } else {
+                        Text(title)
+                    }
+                }
             }
         } label: { Image(systemName: "clock.arrow.circlepath") }
         .help("Chat History").accessibilityLabel("Chat History")
@@ -169,6 +227,7 @@ struct ChatView: View {
     @ObservedObject var tab: ProjectTab
     @StateObject private var scroll = ScrollState()
     @State private var unseen = false
+    @FocusState private var composerFocused: Bool
 
     static let columnWidth: CGFloat = 780
     static let horizontalPadding: CGFloat = 20
@@ -181,7 +240,13 @@ struct ChatView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if tab.items.isEmpty && !tab.busy {
+            if tab.loadingConversation {
+                VStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Loading conversation…").foregroundStyle(.secondary)
+                }.multilineTextAlignment(.center).padding(24)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if tab.items.isEmpty && !tab.busy {
                 VStack(spacing: 8) {
                     if tab.ready {
                         Image(systemName: "bubble.left").font(.system(size: 28)).foregroundStyle(Color.accentColor)
@@ -211,11 +276,14 @@ struct ChatView: View {
                     .frame(maxWidth: Self.columnWidth).frame(maxWidth: .infinity)
                     .padding(.horizontal, Self.horizontalPadding)
             }
-            Composer(tab: tab, draft: $tab.draft, submit: submit)
+            Composer(tab: tab, draft: $tab.draft, focused: $composerFocused, submit: submit)
         }
         .task(id: store.setup) {
             await tab.start()
+            if tab.ready { composerFocused = true }
         }
+        .onChange(of: tab.ready) { _, ready in if ready { composerFocused = true } }
+        .onChange(of: tab.conversationCount) { _, _ in if tab.ready { composerFocused = true } }
     }
 
     private var transcript: some View {
@@ -230,11 +298,15 @@ struct ChatView: View {
                         .padding(.bottom, row.id != lastID || waitingForReply ? 11 : 0)
                 }
                 if waitingForReply {
-                    HStack(spacing: 8) {
-                        ProgressView().controlSize(.small).accessibilityHidden(true)
-                        Text("Preparing a reply…")
+                    TimelineView(.periodic(from: tab.turnStartedAt ?? Date(), by: 1)) { context in
+                        let elapsed = Int(max(0, context.date.timeIntervalSince(tab.turnStartedAt ?? context.date)))
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small).accessibilityHidden(true)
+                            Text(elapsed >= 5 ? "Preparing a reply… (\(elapsed)s)" : "Preparing a reply…")
+                                .monospacedDigit()
+                        }
+                        .font(.callout).foregroundStyle(.secondary)
                     }
-                    .font(.callout).foregroundStyle(.secondary)
                 }
             }
             .frame(maxWidth: Self.columnWidth).frame(maxWidth: .infinity)
@@ -265,7 +337,7 @@ struct ChatView: View {
     }
 
     private func submit() {
-        guard tab.ready, !tab.busy, !tab.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        guard tab.ready, !tab.busy, !tab.loadingConversation, !tab.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         tab.send(tab.draft)
         tab.draft = ""
     }
@@ -275,13 +347,15 @@ struct ChatView: View {
 struct Composer: View {
     @ObservedObject var tab: ProjectTab
     @Binding var draft: String
+    var focused: FocusState<Bool>.Binding
     let submit: () -> Void
     var body: some View {
         VStack(spacing: 6) {
             TextField(tab.busy ? "Draft your next message" : "Message \(tab.name)", text: $draft, axis: .vertical)
                 .textFieldStyle(.plain).lineLimit(1...6).font(.body)
+                .focused(focused)
                 .padding(.vertical, 3)
-                .onSubmit(submit).disabled(!tab.ready)
+                .onSubmit(submit).disabled(!tab.ready || tab.loadingConversation)
             HStack {
                 Menu {
                     Picker("Reasoning", selection: $tab.reasoning) {
@@ -291,7 +365,7 @@ struct Composer: View {
                     Label("Reasoning: \(tab.reasoning.label)", systemImage: "brain")
                 }
                 .menuStyle(.borderlessButton).fixedSize()
-                .disabled(!tab.ready || tab.busy)
+                .disabled(!tab.ready || tab.busy || tab.loadingConversation)
                 .help("How long the model thinks before it answers. Higher levels are slower and can help with harder tasks. Applies to your next message in this tab only.")
                 .accessibilityLabel("Reasoning level")
                 .accessibilityValue(tab.reasoning.label)
@@ -303,8 +377,8 @@ struct Composer: View {
                 } else {
                     Button(action: submit) { Label("Send", systemImage: "arrow.up") }
                         .buttonStyle(.borderedProminent)
-                        .disabled(!tab.ready || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                        .help("Send message")
+                        .disabled(!tab.ready || tab.loadingConversation || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .help("Send message (Return; Option+Return for new line)")
                 }
             }
         }
@@ -314,6 +388,12 @@ struct Composer: View {
         .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(.quaternary))
         .frame(maxWidth: ChatView.columnWidth).frame(maxWidth: .infinity)
         .padding(.horizontal, ChatView.horizontalPadding).padding(.vertical, 10)
+        .onDrop(of: [.fileURL], isTargeted: nil) { providers in
+            FolderDrop.handleAnyFile(providers) { url in
+                let prefix = draft.isEmpty || draft.hasSuffix(" ") || draft.hasSuffix("\n") ? "" : " "
+                draft += prefix + url.path
+            }
+        }
     }
 }
 
@@ -325,7 +405,7 @@ struct RowView: View, Equatable {
     static func == (a: RowView, b: RowView) -> Bool { a.row == b.row && a.live == b.live && a.open == b.open }
     var body: some View {
         switch row {
-        case .item(let item): ItemView(item: item).id(item.id)
+        case .item(let item): ItemView(item: item, live: live).id(item.id)
         case .activity(let group): ActivityView(group: group, live: live, open: open, toggle: toggle).id(group.id)
         }
     }
@@ -333,6 +413,7 @@ struct RowView: View, Equatable {
 
 struct ItemView: View {
     let item: ChatItem
+    var live: Bool = false
     var body: some View {
         switch item.kind {
         case .user:
@@ -343,10 +424,34 @@ struct ItemView: View {
                 .frame(maxWidth: .infinity, alignment: .trailing)
                 .accessibilityLabel("You: \(item.text)")
         case .assistant:
+            let codeBlocks = Markdown.blocks(item.text).compactMap { block -> (String, String)? in
+                guard case .code(let lang) = block.kind else { return nil }
+                return (lang, String(block.text.characters))
+            }
             VStack(alignment: .leading, spacing: 6) {
-                HStack {
+                HStack(spacing: 8) {
                     Text("Mocal").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                    CopyButton(text: item.text)
+                    if live { ProgressView().controlSize(.mini).accessibilityLabel("Writing reply") }
+                    else {
+                        CopyButton(text: item.text)
+                        if codeBlocks.count == 1 {
+                            CopyCodeButton(code: codeBlocks[0].1, label: codeBlocks[0].0)
+                        } else if codeBlocks.count > 1 {
+                            Menu {
+                                ForEach(Array(codeBlocks.enumerated()), id: \.offset) { idx, pair in
+                                    Button(pair.0.isEmpty ? "Code block \(idx + 1)" : "Block \(idx + 1) (\(pair.0))") {
+                                        NSPasteboard.general.clearContents()
+                                        NSPasteboard.general.setString(pair.1, forType: .string)
+                                    }
+                                }
+                            } label: {
+                                Label("Copy code", systemImage: "curlybraces").font(.caption)
+                            }
+                            .menuStyle(.borderlessButton).fixedSize()
+                            .foregroundStyle(.secondary)
+                            .help("Copy a code block from this reply")
+                        }
+                    }
                 }
                 SelectableText(text: Markdown.attributed(item.text))
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -446,17 +551,17 @@ struct OutputBox: View {
                 .lineLimit(all || !long ? nil : Self.previewLines)
                 .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(6)
                 .background(.background.secondary, in: RoundedRectangle(cornerRadius: 6))
-            if long {
-                HStack(spacing: 12) {
+            HStack(spacing: 12) {
+                if long {
                     Button(all ? "Show less" : "Show all") { all.toggle() }
-                    if all && big {
-                        Button("Copy all (\(text.count) characters)") {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(text, forType: .string)
-                        }
+                }
+                if !text.isEmpty && text != "No output" {
+                    Button(big ? "Copy all (\(text.count) characters)" : "Copy") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(text, forType: .string)
                     }
-                }.buttonStyle(.link).font(.caption)
-            }
+                }
+            }.buttonStyle(.link).font(.caption)
         }
     }
 }
@@ -478,10 +583,23 @@ struct PermissionBar: View {
         .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.yellow.opacity(0.24)))
     }
 
+    @ViewBuilder
     private var options: some View {
+        let firstAllow = request.options.first(where: { $0.kind.lowercased().contains("allow") })?.id
+        let firstReject = request.options.first(where: { $0.kind.lowercased().contains("reject") || $0.kind.lowercased().contains("deny") })?.id
         ForEach(request.options, id: \.id) { option in
-            Button(option.name) { tab.answer(option) }
-                .buttonStyle(.bordered)
+            if option.id == firstAllow {
+                Button(option.name) { tab.answer(option) }
+                    .buttonStyle(.borderedProminent)
+            } else if option.id == firstReject {
+                Button(option.name) { tab.answer(option) }
+                    .buttonStyle(.bordered)
+                    .tint(.red)
+                    .keyboardShortcut(.cancelAction)
+            } else {
+                Button(option.name) { tab.answer(option) }
+                    .buttonStyle(.bordered)
+            }
         }
     }
 }
@@ -509,28 +627,33 @@ struct StatusBar: View {
 
     private func indicators(showMemoryDetails: Bool) -> some View {
         HStack(spacing: 12) {
-            Label(label, systemImage: "memorychip").foregroundStyle(color)
-                .help("Memory pressure: \(label). Available: \(gib(headroom.availableBytes)) GiB. Swap: \(gib(headroom.swapUsedBytes)) GiB.")
+            Label("Memory: \(label)", systemImage: "memorychip").foregroundStyle(color)
+                .help("Memory pressure: \(label). Available headroom: \(gib(headroom.availableBytes)) GiB. Swap used: \(gib(headroom.swapUsedBytes)) GiB.")
             if showMemoryDetails {
-                Text("headroom \(gib(headroom.availableBytes)) GiB")
-                Text("swap \(gib(headroom.swapUsedBytes)) GiB")
+                Text("\(gib(headroom.availableBytes)) GiB free")
+                    .foregroundStyle(.secondary)
+                    .help("Live reclaimable memory headroom")
             }
             Spacer(minLength: 8)
             if let tab { ContextIndicator(tab: tab).fixedSize(horizontal: true, vertical: false) }
-            if engine.state == .ready {
+            if engine.state == .ready, (performance?.prefill != nil || performance?.decode != nil) {
                 Divider().frame(height: 12)
-                rate("Prefill", performance?.prefill)
-                    .help("Uncached prompt tokens per second in the latest completed model call across all folders.")
-                rate("Decode", performance?.decode)
-                    .help("Generated tokens per second after the first token in the latest completed model call across all folders.")
+                if let prefill = performance?.prefill {
+                    rate("Prefill", prefill)
+                        .help("Uncached prompt tokens per second in the latest completed model call across all folders.")
+                }
+                if let decode = performance?.decode {
+                    rate("Decode", decode)
+                        .help("Generated tokens per second after the first token in the latest completed model call across all folders.")
+                }
             }
         }
     }
 
-    private func rate(_ label: String, _ value: Double?) -> some View {
+    private func rate(_ label: String, _ value: Double) -> some View {
         HStack(spacing: 4) {
             Text(label).foregroundStyle(.secondary)
-            Text(value.map { "\($0.formatted(.number.precision(.fractionLength(1)))) tok/s" } ?? "—")
+            Text("\(value.formatted(.number.precision(.fractionLength(1)))) tok/s")
         }.fixedSize(horizontal: true, vertical: false).accessibilityElement(children: .combine)
     }
 
@@ -543,7 +666,7 @@ struct StatusBar: View {
 struct ContextIndicator: View {
     @ObservedObject var tab: ProjectTab
     var body: some View {
-        let text = contextLabel(tab.context)
+        let text = contextLabel(tab.context, choice: tab.contextChoice)
         let max = tab.context?.size
         Menu {
             Picker("Context window", selection: $tab.contextChoice) {
@@ -556,8 +679,8 @@ struct ContextIndicator: View {
         }
         .menuStyle(.borderlessButton)
         .foregroundStyle(tab.context?.compacting == true ? Color.orange : Color.secondary)
-        .disabled(!tab.ready || tab.busy || tab.contextChoices.isEmpty)
-        .help("Tokens in this chat's context and the window the agent works within. Older messages are summarized when the window fills, so a smaller window summarizes earlier and keeps long chats fast. Auto uses the engine's limit and also summarizes early when it measures that the long context slowed the model down; Maximum uses only the engine's limit\(max.map { " (\(Self.short($0)))" } ?? ""). A new choice applies to your next message in this tab. “~” marks a count estimated after summarizing; “unknown” means the agent has not reported yet.")
+        .disabled(!tab.ready || tab.busy || tab.loadingConversation || tab.contextChoices.isEmpty)
+        .help("Tokens in this chat's context and the window the agent works within. Older messages are summarized when the window fills, so a smaller window summarizes earlier and keeps long chats fast. Auto uses the engine's limit and also summarizes early when it measures that the long context slowed the model down; Maximum uses only the engine's limit\(max.map { " (\(Self.short($0)))" } ?? ""). A new choice applies to your next message in this tab. “~” marks a count estimated after summarizing.")
         .accessibilityLabel(text)
     }
     static func short(_ n: UInt64) -> String { n >= 1_048_576 ? "\(n / 1_048_576)M tokens" : "\(n / 1024)K tokens" }
@@ -607,7 +730,15 @@ struct SetupView: View {
             case .downloading(let received, let total):
                 heading("Downloading the AI model", icon: "arrow.down.to.line")
                 ProgressView(value: Double(received), total: Double(max(total, 1))) {
-                    Text("\(size(received)) of \(size(total))").monospacedDigit()
+                    VStack(spacing: 3) {
+                        Text("\(size(received)) of \(size(total))").monospacedDigit()
+                        if let rate = store.downloadRateBytesPerSec, rate >= 1024 {
+                            let speed = "\(size(Int64(rate)))/s"
+                            let eta = DownloadProgress.etaText(remainingBytes: max(0, total - received), rateBytesPerSec: rate)
+                            Text(eta.map { "\(speed) · \($0)" } ?? speed)
+                                .font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                        }
+                    }
                 }
                 if let note = store.downloadNote { Text(note).font(.callout).foregroundStyle(.orange) }
                 Text("You can keep using your Mac. If you pause, Mocal keeps what’s already downloaded.")
@@ -669,6 +800,7 @@ struct SetupView: View {
 /// Non-blocking launch update bar with one-click download, verify, replace and relaunch.
 struct UpdateBanner: View {
     @ObservedObject var updater: AppUpdater
+    var canInstall: Bool = true
     var beforeReplace: () -> Void
 
     var body: some View {
@@ -684,6 +816,8 @@ struct UpdateBanner: View {
                     Spacer()
                     Button("Update Now") { updater.install(release, beforeReplace: beforeReplace) }
                         .buttonStyle(.borderedProminent).controlSize(.small)
+                        .disabled(!canInstall)
+                        .help(canInstall ? "Download and install v\(release.version.string)" : "Wait for running tasks to finish before updating")
                     Button { updater.dismissed = true } label: { Image(systemName: "xmark") }
                         .buttonStyle(.plain).foregroundStyle(.secondary)
                 }
@@ -706,6 +840,7 @@ struct UpdateBanner: View {
                     Spacer()
                     Button("Retry") { updater.install(release, beforeReplace: beforeReplace) }
                         .buttonStyle(.bordered).controlSize(.small)
+                        .disabled(!canInstall)
                     Button { updater.dismissed = true } label: { Image(systemName: "xmark") }
                         .buttonStyle(.plain).foregroundStyle(.secondary)
                 }
@@ -832,5 +967,54 @@ struct CopyButton: View {
         }
         .buttonStyle(.plain).foregroundStyle(.secondary)
         .help("Copy reply").accessibilityLabel("Copy reply")
+    }
+}
+
+struct CopyCodeButton: View {
+    let code: String
+    let label: String
+    @State private var copied = false
+    var body: some View {
+        Button {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(code, forType: .string)
+            copied = true
+            Task { try? await Task.sleep(for: .seconds(1.5)); copied = false }
+        } label: {
+            Label(copied ? "Copied" : (label.isEmpty ? "Copy code" : "Copy \(label)"),
+                  systemImage: copied ? "checkmark" : "curlybraces")
+                .font(.caption)
+        }
+        .buttonStyle(.plain).foregroundStyle(.secondary)
+        .help("Copy code block")
+    }
+}
+
+enum FolderDrop {
+    static func handle(_ providers: [NSItemProvider], onFolder: @escaping @MainActor (URL) -> Void) -> Bool {
+        var accepted = false
+        for provider in providers where provider.canLoadObject(ofClass: URL.self) {
+            accepted = true
+            _ = provider.loadObject(ofClass: URL.self) { url, _ in
+                guard let url, url.isFileURL else { return }
+                var isDir: ObjCBool = false
+                let target = FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) && isDir.boolValue
+                    ? url : url.deletingLastPathComponent()
+                Task { @MainActor in onFolder(target) }
+            }
+        }
+        return accepted
+    }
+
+    static func handleAnyFile(_ providers: [NSItemProvider], onURL: @escaping @MainActor (URL) -> Void) -> Bool {
+        var accepted = false
+        for provider in providers where provider.canLoadObject(ofClass: URL.self) {
+            accepted = true
+            _ = provider.loadObject(ofClass: URL.self) { url, _ in
+                guard let url, url.isFileURL else { return }
+                Task { @MainActor in onURL(url) }
+            }
+        }
+        return accepted
     }
 }

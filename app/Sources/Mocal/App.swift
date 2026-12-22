@@ -18,6 +18,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             .attributeDescriptor(forKeyword: AEKeyword(kAEQuitReason))?.enumCodeValue
         if let reason, [OSType(kAEShutDown), OSType(kAERestart), OSType(kAEReallyLogOut)].contains(reason) { return .terminateNow }
         let impact = Self.quitImpact()
+        guard impact.working > 0 || impact.downloading else { return .terminateNow }
         let alert = NSAlert()
         alert.messageText = "Quit Mocal?"
         var lines = ["This closes Mocal and stops the AI model. Your chats are saved."]
@@ -33,11 +34,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
-/// Turns the window's close button and ⌘W into "ask, then quit".
+/// Turns the main window's close button into "quit (asking only if work is active)"
+/// and records the main window so ⌘W can distinguish it from Settings.
 struct CloseAsksToQuit: NSViewRepresentable {
+    @MainActor static weak var mainWindow: NSWindow?
     func makeNSView(context: Context) -> NSView {
         let v = NSView()
-        DispatchQueue.main.async { if let w = v.window { context.coordinator.attach(w) } }
+        DispatchQueue.main.async {
+            if let w = v.window {
+                Self.mainWindow = w
+                context.coordinator.attach(w)
+            }
+        }
         return v
     }
     func updateNSView(_ v: NSView, context: Context) {}
@@ -51,7 +59,7 @@ struct CloseAsksToQuit: NSViewRepresentable {
             w.delegate = self
         }
         func windowShouldClose(_ sender: NSWindow) -> Bool {
-            NSApp.terminate(nil)        // asks once; the window stays open if cancelled
+            NSApp.terminate(nil)        // asks if busy/downloading; stays open if cancelled
             return false
         }
         // Everything else still goes to SwiftUI's own window delegate.
@@ -70,8 +78,28 @@ struct MocalApp: App {
                 .background(CloseAsksToQuit())
         }
         .commands {
+            CommandGroup(after: .appInfo) {
+                Button("Check for Updates…") { store.updater.checkManually() }
+            }
             CommandGroup(replacing: .newItem) {
                 Button("Open Folder…") { store.openFolder() }.keyboardShortcut("o")
+                Button("Close Tab") {
+                    if let key = NSApp.keyWindow, key !== CloseAsksToQuit.mainWindow {
+                        key.performClose(nil)
+                    } else if let tab = store.selectedTab {
+                        store.requestClose(tab)
+                    } else {
+                        NSApp.terminate(nil)
+                    }
+                }.keyboardShortcut("w")
+            }
+            CommandGroup(after: .windowArrangement) {
+                Button("Previous Tab") { store.selectAdjacentTab(offset: -1) }
+                    .keyboardShortcut("[", modifiers: [.command, .shift])
+                    .disabled(store.tabs.count < 2)
+                Button("Next Tab") { store.selectAdjacentTab(offset: 1) }
+                    .keyboardShortcut("]", modifiers: [.command, .shift])
+                    .disabled(store.tabs.count < 2)
             }
         }
         Settings { MocalSettings().environmentObject(store) }
@@ -89,18 +117,37 @@ final class Store: ObservableObject {
     @Published var selection: UUID?
     @Published var setup: Setup = .checking
     @Published private(set) var recents: [String] = []
+    @Published private(set) var recentNotice: String?
     @Published private(set) var downloadNote: String?
+    @Published private(set) var downloadRateBytesPerSec: Double?
+    @Published private(set) var engineNotice: String?
+    @Published var ssdCacheLimitGiB: Int {
+        didSet {
+            let clamped = max(0, ssdCacheLimitGiB)
+            if clamped != ssdCacheLimitGiB { ssdCacheLimitGiB = clamped; return }
+            UserDefaults.standard.set(clamped, forKey: cacheLimitKey)
+        }
+    }
     @Published var settings = AgentSettings.resolve()
     let engine = Engine()
     let updater = AppUpdater()
-    private let tabsKey = "openFolders", recentsKey = "recentFolders"
+    private let tabsKey = "openFolders", recentsKey = "recentFolders", cacheLimitKey = "ssdCacheLimitGiB"
     @Published private(set) var defaultModel: Manifest.Model?
     @Published private(set) var selectedModel: Manifest.Model?
     private var switchingModel = false
     private var downloadTask: Task<Void, Never>?
 
+    var hasBusyTabs: Bool { tabs.contains(where: \.busy) }
+    var selectedTab: ProjectTab? { tabs.first(where: { $0.id == selection }) }
+    var tabDisplayNames: [URL: String] { TabLabels.displayNames(for: tabs.map(\.folder)) }
+
     init() {
         LegacyMigration.run()
+        if UserDefaults.standard.object(forKey: cacheLimitKey) != nil {
+            ssdCacheLimitGiB = max(0, UserDefaults.standard.integer(forKey: cacheLimitKey))
+        } else {
+            ssdCacheLimitGiB = Engine.defaultSsdCacheLimitGiB
+        }
         recents = UserDefaults.standard.stringArray(forKey: recentsKey) ?? []
         for path in UserDefaults.standard.stringArray(forKey: tabsKey) ?? [] {
             if let url = Self.canonicalFolder(path) { add(url, save: false) }
@@ -113,7 +160,12 @@ final class Store: ObservableObject {
             return (self.tabs.filter(\.busy).count, downloading)
         }
         engine.onUnexpectedExit = { [weak self] in
-            self?.setup = .unavailable("The model stopped. Try again to restart it and continue your conversation.")
+            guard let self else { return }
+            if self.setup == .ready && !self.tabs.isEmpty {
+                self.engineNotice = "The AI model stopped unexpectedly. Your open chats are preserved—restart the model to continue."
+            } else {
+                self.setup = .unavailable("The model stopped. Try again to restart it and continue your conversation.")
+            }
         }
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.tabs.forEach { $0.close() }; self?.engine.stop() }
@@ -223,15 +275,19 @@ final class Store: ObservableObject {
         let downloader = ModelDownloader()
         let base = m.totalBytes - ModelDownloader.remainingBytes(of: m, in: models)
         let received = Counter()
+        let meter = TransferMeter()
+        downloadRateBytesPerSec = nil
         downloader.onBytes = { n in
             let done = received.add(n)
+            let rate = meter.record(delta: n)
             Task { @MainActor in
                 self.setup = Setup.afterBytes(self.setup, received: base + done, total: m.totalBytes)
+                if let rate { self.downloadRateBytesPerSec = rate }
             }
         }
         setup = .downloading(received: base, total: m.totalBytes)
         downloadTask = Task {
-            defer { downloadTask = nil; downloadNote = nil }
+            defer { downloadTask = nil; downloadNote = nil; downloadRateBytesPerSec = nil }
             // A 28 GiB transfer must not be cut short by idle sleep.
             let activity = ProcessInfo.processInfo.beginActivity(options: .idleSystemSleepDisabled,
                                                                  reason: "Downloading the AI model")
@@ -269,14 +325,44 @@ final class Store: ObservableObject {
     func cancelDownload() { downloadTask?.cancel() }
 
     func retry() async {
+        engineNotice = nil
         guard let m = selectedModel else { await prepare(); return }
         if ModelDownloader.isInstalled(m, in: models) { await startEngine() } else { await prepare() }
+    }
+
+    func restartEngine() async -> Bool {
+        guard !hasBusyTabs else { return false }
+        guard await engine.stopForModelChange() else { return false }
+        engineNotice = nil
+        if setup == .ready { setup = .checking }
+        await startEngine()
+        return engine.state == .ready
+    }
+
+    func clearKVCache() async -> Bool {
+        guard !hasBusyTabs else { return false }
+        let wasRunning = engine.state == .ready || engine.state == .starting
+        if wasRunning {
+            guard await engine.stopForModelChange() else { return false }
+        }
+        do {
+            try DiskUsage.clearKVCache(at: cacheDirectory)
+        } catch {
+            if wasRunning { await startEngine() }
+            return false
+        }
+        if wasRunning {
+            if setup == .ready { setup = .checking }
+            await startEngine()
+        }
+        return true
     }
 
     private func startEngine() async {
         guard let m = selectedModel else { return }
         switch setup {
-        case .starting, .ready: return
+        case .starting: return
+        case .ready where engine.state == .ready: return
         default: break
         }
         let memory = Headroom.sample()
@@ -294,19 +380,29 @@ final class Store: ObservableObject {
             return
         case .ok: break
         }
-        setup = .starting
+        let preserveWorkspace = (setup == .ready && !tabs.isEmpty)
+        if !preserveWorkspace { setup = .starting }
+        engineNotice = nil
         await engine.start(executable: Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/oxil-server"),
                            modelDir: ModelDownloader.directory(of: m, in: models),
-                           cacheDir: cacheDirectory)
+                           cacheDir: cacheDirectory,
+                           ssdMaxGiB: ssdCacheLimitGiB)
         if engine.state == .ready {
             let contextWindow = await engine.contextWindow()
             guard engine.state == .ready else { return }
             settings.endpoint = engine.endpoint
             settings.contextWindow = contextWindow
             setup = .ready
+            engineNotice = nil
         }
-        else if case .failed(let why) = engine.state { setup = .unavailable("The model could not start (\(why)). Please try again.") }
-        else if engine.state == .stopped { setup = .unavailable("The previous model is still shutting down. Try again shortly.") }
+        else if case .failed(let why) = engine.state {
+            if preserveWorkspace { engineNotice = "The model could not restart (\(why)). Try again." }
+            else { setup = .unavailable("The model could not start (\(why)). Please try again.") }
+        }
+        else if engine.state == .stopped {
+            if preserveWorkspace { engineNotice = "The previous model is still shutting down. Try again shortly." }
+            else { setup = .unavailable("The previous model is still shutting down. Try again shortly.") }
+        }
     }
 
     // MARK: Folders. The canonical path is the whole identity; closing a tab deletes nothing.
@@ -326,10 +422,42 @@ final class Store: ObservableObject {
     }
 
     func open(path: String) {
+        recentNotice = nil
         guard let url = Self.canonicalFolder(path) else {
-            recents.removeAll { $0 == path }; UserDefaults.standard.set(recents, forKey: recentsKey); return
+            recents.removeAll { $0 == path }; UserDefaults.standard.set(recents, forKey: recentsKey)
+            recentNotice = "Removed missing folder: \(URL(fileURLWithPath: path).lastPathComponent)"
+            return
         }
         add(url, save: true)
+    }
+
+    func removeRecent(_ path: String) {
+        recents.removeAll { $0 == path }
+        UserDefaults.standard.set(recents, forKey: recentsKey)
+    }
+
+    func clearRecents() {
+        recents = []
+        recentNotice = nil
+        UserDefaults.standard.set(recents, forKey: recentsKey)
+    }
+
+    func selectAdjacentTab(offset: Int) {
+        guard tabs.count > 1, let selection,
+              let idx = tabs.firstIndex(where: { $0.id == selection }) else { return }
+        let next = (idx + offset + tabs.count) % tabs.count
+        self.selection = tabs[next].id
+    }
+
+    func requestClose(_ tab: ProjectTab) {
+        guard tab.busy else { close(tab); return }
+        let alert = NSAlert()
+        alert.messageText = "Stop task and close \(tab.name)?"
+        alert.informativeText = "Mocal is still working in this folder. Closing the tab stops the current task. Your chat history is saved."
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "Stop and Close")
+        alert.addButton(withTitle: "Cancel")
+        if alert.runModal() == .alertFirstButtonReturn { close(tab) }
     }
 
     private func add(_ url: URL, save: Bool) {
@@ -364,5 +492,63 @@ extension URL {
         var u = self
         while !FileManager.default.fileExists(atPath: u.path), u.pathComponents.count > 1 { u.deleteLastPathComponent() }
         return u
+    }
+}
+
+/// Disambiguates open folder tab titles when two tabs share the same leaf folder name.
+enum TabLabels {
+    static func displayNames(for folders: [URL]) -> [URL: String] {
+        var counts: [String: Int] = [:]
+        for url in folders { counts[url.lastPathComponent, default: 0] += 1 }
+        var result: [URL: String] = [:]
+        for url in folders {
+            let leaf = url.lastPathComponent
+            if (counts[leaf] ?? 0) > 1 {
+                let parent = url.deletingLastPathComponent().lastPathComponent
+                result[url] = parent.isEmpty || parent == "/" ? leaf : "\(parent)/\(leaf)"
+            } else {
+                result[url] = leaf
+            }
+        }
+        return result
+    }
+}
+
+/// Thread-safe smoothed download throughput tracker (bytes/sec).
+final class TransferMeter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var lastSample = Date()
+    private var windowBytes: Int64 = 0
+    private var ewma: Double?
+
+    func record(delta: Int64, now: Date = Date()) -> Double? {
+        lock.lock(); defer { lock.unlock() }
+        if delta <= 0 {
+            windowBytes = 0
+            lastSample = now
+            return nil
+        }
+        windowBytes += delta
+        let elapsed = now.timeIntervalSince(lastSample)
+        guard elapsed >= 0.5 else { return nil }
+        let instant = Double(windowBytes) / elapsed
+        ewma = ewma.map { $0 * 0.7 + instant * 0.3 } ?? instant
+        windowBytes = 0
+        lastSample = now
+        return ewma
+    }
+}
+
+enum DownloadProgress {
+    static func etaText(remainingBytes: Int64, rateBytesPerSec: Double?) -> String? {
+        guard remainingBytes > 0, let rate = rateBytesPerSec, rate >= 1024 else { return nil }
+        let seconds = Int((Double(remainingBytes) / rate).rounded())
+        if seconds < 5 { return "a few seconds left" }
+        if seconds < 60 { return "~\(seconds)s left" }
+        let minutes = (seconds + 30) / 60
+        if minutes < 60 { return "~\(minutes) min left" }
+        let hours = minutes / 60
+        let remMin = minutes % 60
+        return remMin == 0 ? "~\(hours)h left" : "~\(hours)h \(remMin)m left"
     }
 }

@@ -6,6 +6,7 @@ import Foundation
 final class Engine: ObservableObject {
     enum State: Equatable { case stopped, starting, ready, failed(String) }
     @Published private(set) var state: State = .stopped
+    @Published private(set) var appliedSsdMaxGiB: Int?
     var onUnexpectedExit: (() -> Void)?
     private var process: Process?
     private var telemetry: URL?
@@ -15,17 +16,22 @@ final class Engine: ObservableObject {
     private(set) var bestPrefillTps: Double?
     let port: Int
 
+    nonisolated static let defaultSsdCacheLimitGiB = 20
+    nonisolated static let ssdCacheLimitOptionsGiB = [5, 10, 20, 40, 80, 0]
+
     init(port: Int = 18080) { self.port = port }
 
     var endpoint: String { "http://127.0.0.1:\(port)/v1" }
 
-    func start(executable: URL, modelDir: URL, cacheDir: URL) async {
+    func start(executable: URL, modelDir: URL, cacheDir: URL, ssdMaxGiB: Int = Engine.defaultSsdCacheLimitGiB) async {
         guard process == nil else { return }
         switch state {
         case .stopped, .failed: break
         case .starting, .ready: return
         }
+        let clampedLimit = max(0, ssdMaxGiB)
         state = .starting
+        appliedSsdMaxGiB = clampedLimit
         Self.stopStale(executable)
         do {
             try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true,
@@ -39,7 +45,9 @@ final class Engine: ObservableObject {
             let p = Process()
             p.executableURL = executable
             let args = ["--model-dir", modelDir.path, "--host", "127.0.0.1", "--port", "\(port)",
-                        "--ssd-cache-dir", cacheDir.path, "--vision", "off",
+                        "--ssd-cache-dir", cacheDir.path,
+                        "--ssd-max-gb", "\(clampedLimit)",
+                        "--vision", "off",
                         // No fixed idle timer: idle memory is released only under pressure (Oxil 0005).
                         "--idle-unload-secs", "0"]
             p.arguments = args
@@ -91,10 +99,12 @@ final class Engine: ObservableObject {
         process?.terminate()
         process = nil
         bestPrefillTps = nil
+        appliedSsdMaxGiB = nil
     }
 
     func stopForModelChange() async -> Bool {
         bestPrefillTps = nil
+        appliedSsdMaxGiB = nil
         guard let old = process else { state = .stopped; return true }
         state = .stopped
         if old.isRunning { old.terminate() }
@@ -180,5 +190,36 @@ struct InferencePerformance: Equatable {
         let rate = uncached * 1_000 / record.prefill_ms
         prefill = uncached > 0 && record.prefill_ms > 0 && rate.isFinite ? rate : nil
         decode = record.completion_tokens > 1 && record.decode_tok_s > 0 ? record.decode_tok_s : nil
+    }
+}
+
+enum DiskUsage {
+    /// Total allocated size (falling back to logical size) of regular files under `url`.
+    static func directoryBytes(at url: URL) -> Int64 {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: url.path) else { return 0 }
+        guard let enumerator = fm.enumerator(
+            at: url,
+            includingPropertiesForKeys: [.isRegularFileKey, .totalFileAllocatedSizeKey, .fileSizeKey],
+            options: [.skipsHiddenFiles]
+        ) else { return 0 }
+        var total: Int64 = 0
+        for case let fileURL as URL in enumerator {
+            guard let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .totalFileAllocatedSizeKey, .fileSizeKey]),
+                  values.isRegularFile == true else { continue }
+            total += Int64(values.totalFileAllocatedSize ?? values.fileSize ?? 0)
+        }
+        return total
+    }
+
+    /// Removes persisted KV cache entries (`chunks`, `boundaries`) while keeping `telemetry.jsonl` intact.
+    static func clearKVCache(at cacheDir: URL) throws {
+        let fm = FileManager.default
+        for name in ["chunks", "boundaries"] {
+            let sub = cacheDir.appendingPathComponent(name, isDirectory: true)
+            if fm.fileExists(atPath: sub.path) {
+                try fm.removeItem(at: sub)
+            }
+        }
     }
 }

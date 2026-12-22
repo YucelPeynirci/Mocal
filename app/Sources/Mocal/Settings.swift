@@ -3,6 +3,10 @@ import SwiftUI
 
 struct MocalSettings: View {
     @EnvironmentObject private var store: Store
+    @State private var cacheBytes: Int64?
+    @State private var measuringCache = false
+    @State private var cacheBusy = false
+    @State private var cacheStatus: String?
 
     var body: some View {
         Form {
@@ -11,9 +15,13 @@ struct MocalSettings: View {
                 ModelSourceControls()
                 switch store.setup {
                 case .downloading(let count, let total), .verifying(let count, let total):
-                    ProgressView(value: Double(count), total: Double(max(total, 1))) {
-                        Text(store.downloadNote ?? (store.setup == .verifying(received: count, total: total)
-                             ? "Verifying files…" : "Downloading model…"))
+                    HStack(spacing: 10) {
+                        ProgressView(value: Double(count), total: Double(max(total, 1))) {
+                            Text(store.downloadNote ?? (store.setup == .verifying(received: count, total: total)
+                                 ? "Verifying files…" : "Downloading model…"))
+                        }
+                        Button("Pause") { store.cancelDownload() }
+                            .controlSize(.small)
                     }
                 case .starting:
                     ProgressView("Starting model…").controlSize(.small)
@@ -21,6 +29,38 @@ struct MocalSettings: View {
                     Text(message).foregroundStyle(.secondary)
                 default:
                     EmptyView()
+                }
+            }
+            Section("Disk KV Cache") {
+                Picker("Cache limit", selection: $store.ssdCacheLimitGiB) {
+                    ForEach(Engine.ssdCacheLimitOptionsGiB, id: \.self) { gib in
+                        Text(Self.limitLabel(gib)).tag(gib)
+                    }
+                }
+                cacheUsageRow
+                if let applied = store.engine.appliedSsdMaxGiB,
+                   store.engine.state == .ready,
+                   applied != store.ssdCacheLimitGiB {
+                    HStack {
+                        Text("Restart the model to apply the new cache limit.")
+                            .font(.caption).foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Restart Model") {
+                            cacheBusy = true
+                            cacheStatus = nil
+                            Task {
+                                defer { cacheBusy = false }
+                                let ok = await store.restartEngine()
+                                cacheStatus = ok ? "Cache limit applied." : "Finish running tasks before restarting."
+                                await refreshCacheSize()
+                            }
+                        }
+                        .controlSize(.small)
+                        .disabled(cacheBusy || store.hasBusyTabs)
+                    }
+                }
+                if let cacheStatus {
+                    Text(cacheStatus).font(.caption).foregroundStyle(.secondary)
                 }
             }
             Section("Storage") {
@@ -35,9 +75,91 @@ struct MocalSettings: View {
                         .appendingPathComponent(bundleID + ".plist"))
                 }
             }
+            Section("About") {
+                LabeledContent("Version", value: "v\(UpdaterLogic.currentVersion().string)")
+                HStack {
+                    if case .checking = store.updater.state {
+                        ProgressView().controlSize(.small)
+                        Text("Checking for updates…").font(.callout).foregroundStyle(.secondary)
+                    } else if let msg = store.updater.lastCheckMessage {
+                        Text(msg).font(.callout).foregroundStyle(.secondary)
+                    } else {
+                        Text("Automatic checks run at launch.").font(.callout).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Check for Updates") { store.updater.checkManually() }
+                        .disabled(store.updater.state == .checking)
+                }
+            }
         }
         .formStyle(.grouped)
-        .frame(minWidth: 520, idealWidth: 560, minHeight: 460, idealHeight: 575)
+        .frame(minWidth: 540, idealWidth: 580, minHeight: 520, idealHeight: 640)
+        .task { await refreshCacheSize() }
+        .onChange(of: store.cacheDirectory) { _, _ in Task { await refreshCacheSize() } }
+    }
+
+    @ViewBuilder
+    private var cacheUsageRow: some View {
+        let limitBytes: Int64 = store.ssdCacheLimitGiB > 0 ? Int64(store.ssdCacheLimitGiB) * 1_073_741_824 : 0
+        let used = cacheBytes ?? 0
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("Disk usage")
+                Spacer()
+                if measuringCache && cacheBytes == nil {
+                    ProgressView().controlSize(.mini)
+                } else {
+                    Text(Self.usageSummary(usedBytes: used, limitGiB: store.ssdCacheLimitGiB))
+                        .font(.callout).monospacedDigit().foregroundStyle(.secondary)
+                }
+                Button { Task { await refreshCacheSize() } } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .buttonStyle(.borderless)
+                .disabled(measuringCache || cacheBusy)
+                .help("Refresh disk cache usage")
+                Button("Clear Cache") {
+                    cacheBusy = true
+                    cacheStatus = nil
+                    Task {
+                        defer { cacheBusy = false }
+                        let ok = await store.clearKVCache()
+                        cacheStatus = ok ? "Disk KV cache cleared." : "Wait for running tasks to finish before clearing cache."
+                        await refreshCacheSize()
+                    }
+                }
+                .controlSize(.small)
+                .disabled(cacheBusy || store.hasBusyTabs || (cacheBytes ?? 0) == 0)
+            }
+            if limitBytes > 0 {
+                ProgressView(value: Double(min(used, limitBytes)), total: Double(limitBytes))
+                    .tint(Double(used) / Double(limitBytes) >= 0.9 ? .orange : .accentColor)
+            }
+            Text("Stores reusable prompt prefixes on SSD so long chats stay fast. Older entries are evicted automatically when the limit is reached.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    private func refreshCacheSize() async {
+        measuringCache = true
+        let dir = store.cacheDirectory
+        let bytes = await Task.detached(priority: .utility) {
+            DiskUsage.directoryBytes(at: dir)
+        }.value
+        cacheBytes = bytes
+        measuringCache = false
+    }
+
+    static func limitLabel(_ gib: Int) -> String {
+        if gib == 0 { return "Unlimited" }
+        if gib == Engine.defaultSsdCacheLimitGiB { return "\(gib) GB (Default)" }
+        return "\(gib) GB"
+    }
+
+    static func usageSummary(usedBytes: Int64, limitGiB: Int) -> String {
+        let usedText = ByteCountFormatter.string(fromByteCount: usedBytes, countStyle: .binary)
+        if limitGiB <= 0 { return "\(usedText) (Unlimited)" }
+        return "\(usedText) / \(limitGiB) GiB"
     }
 
     private func path(_ name: String, _ url: URL) -> some View {
@@ -104,11 +226,15 @@ struct ModelSourceControls: View {
                     select(candidate, download: remaining > 0)
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(busy || !store.canSelectModel)
+                .disabled(busy || !store.canSelectModel || store.hasBusyTabs)
             }
             if let model = store.defaultModel, store.selectedModel?.experimental == true {
                 Button("Use Default Model") { select(model, download: false) }
-                    .disabled(busy || !store.canSelectModel)
+                    .disabled(busy || !store.canSelectModel || store.hasBusyTabs)
+            }
+            if store.hasBusyTabs {
+                Text("Finish running chats before switching models.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             if let lastError {
                 Label(lastError, systemImage: "exclamationmark.circle")

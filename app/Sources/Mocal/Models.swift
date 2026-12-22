@@ -113,6 +113,20 @@ func contextLabel(_ c: ContextUsage?) -> String {
     return "Context: \(c.estimated ? "~" : "")\(f(c.used)) / \(f(c.size)) tokens"
 }
 
+/// User-facing bottom-bar text that reflects the selected context mode before the first usage event.
+func contextLabel(_ c: ContextUsage?, choice: ContextChoice) -> String {
+    let tag: String
+    switch choice {
+    case .auto: tag = "Auto"
+    case .maximum: tag = "Max"
+    case .tokens(let n): tag = n >= 1_048_576 ? "\(n / 1_048_576)M" : "\(n / 1024)K"
+    }
+    guard let c else { return "Context: \(tag)" }
+    if c.compacting { return "Compacting context…" }
+    let f = { (n: UInt64) in n.formatted(.number.grouping(.automatic).locale(Locale(identifier: "en_US"))) }
+    return "Context: \(c.estimated ? "~" : "")\(f(c.used)) / \(f(c.size)) (\(tag))"
+}
+
 /// The context window choice of one tab. `auto` uses the engine's limit and also lets the
 /// agent compact early when it measures that the long context itself slowed the model down.
 enum ContextChoice: Hashable {
@@ -140,7 +154,10 @@ final class ProjectTab: ObservableObject, Identifiable {
     private var activity: NSObjectProtocol?
     @Published var permission: ACPClient.PermissionRequest?
     @Published var ready = false
+    @Published private(set) var loadingConversation = false
+    @Published private(set) var turnStartedAt: Date?
     @Published private(set) var needsReconnect = false
+    var currentSessionID: String? { sessionID }
     /// Context of this tab's conversation, from the agent's native usage events.
     /// `nil` until the agent has reported one; never guessed.
     @Published private(set) var context: ContextUsage?
@@ -350,15 +367,19 @@ final class ProjectTab: ObservableObject, Identifiable {
 
     /// Switches to a stored conversation of this folder (replayed as text; tools are not re-run).
     func open(_ summary: ACPClient.SessionSummary) {
-        guard let client, !busy, summary.id != sessionID else { return }
+        guard let client, !busy, !loadingConversation, summary.id != sessionID else { return }
+        let previousSession = sessionID
+        loadingConversation = true
+        sessionID = nil
+        dropStream()
+        items = []
+        context = nil
+        conversationCount += 1
+        invalidate()
         Task {
+            defer { loadingConversation = false }
             guard self.client === client else { return }
             do {
-                dropStream()
-                items = []
-                context = nil
-                conversationCount += 1
-                invalidate()
                 try await client.loadSession(id: summary.id, cwd: folder.path)
                 guard self.client === client else { return }
                 flushStream()
@@ -366,28 +387,34 @@ final class ProjectTab: ObservableObject, Identifiable {
                 sessionID = summary.id
             } catch {
                 guard self.client === client else { return }
-                items.append(.init(kind: .notice, text: "\(error)"))
+                sessionID = previousSession
+                items.append(.init(kind: .notice, text: Self.friendlyError(error)))
                 invalidate()
             }
         }
     }
 
     func newChat() {
-        guard let client, !busy else { return }
+        guard let client, !busy, !loadingConversation else { return }
+        let previousSession = sessionID
+        loadingConversation = true
+        sessionID = nil
+        dropStream()
+        items = []
+        context = nil
+        conversationCount += 1
+        invalidate()
         Task {
+            defer { loadingConversation = false }
             guard self.client === client else { return }
             do {
-                dropStream()
-                items = []
-                context = nil
-                conversationCount += 1
-                invalidate()
                 let id = try await client.newSession(cwd: folder.path)
                 guard self.client === client else { return }
                 sessionID = id
             } catch {
                 guard self.client === client else { return }
-                items.append(.init(kind: .notice, text: "\(error)"))
+                sessionID = previousSession
+                items.append(.init(kind: .notice, text: Self.friendlyError(error)))
                 invalidate()
             }
         }
@@ -398,11 +425,12 @@ final class ProjectTab: ObservableObject, Identifiable {
     }
 
     func send(_ text: String) {
-        guard client != nil, sessionID != nil, !busy, !text.isEmpty else { return }
+        guard client != nil, sessionID != nil, !busy, !loadingConversation, !text.isEmpty else { return }
         items.append(.init(kind: .user, text: text))
         invalidate()
         sendCount += 1
         stopRequested = false
+        turnStartedAt = Date()
         busy = true
         Task {
             do {
@@ -413,6 +441,7 @@ final class ProjectTab: ObservableObject, Identifiable {
                         invalidate()
                     }
                     busy = false
+                    turnStartedAt = nil
                     return
                 }
                 let stop = try await client.prompt(sessionID: sessionID, text: text)
@@ -424,14 +453,32 @@ final class ProjectTab: ObservableObject, Identifiable {
                 }
             } catch {
                 flushStream()
-                items.append(.init(kind: .notice, text: "\(error)"))
+                items.append(.init(kind: .notice, text: Self.friendlyError(error)))
                 invalidate()
             }
             flushStream()
             busy = false
+            turnStartedAt = nil
             permission = nil
+            Self.notifyIfBackground()
             await refreshHistory()
         }
+    }
+
+    static func friendlyError(_ error: Error) -> String {
+        if let rpc = error as? ACPClient.RPCError {
+            let msg = rpc.description.lowercased()
+            if msg.contains("agent exited") { return "The assistant disconnected unexpectedly. Click Reconnect to continue." }
+            if msg.contains("agent not running") { return "The assistant isn't running yet. Click Reconnect to start it." }
+            if msg.contains("no session id") { return "Could not start a new conversation. Please try again." }
+            return rpc.description
+        }
+        return error.localizedDescription
+    }
+
+    private static func notifyIfBackground() {
+        guard let app = NSApp, !app.isActive else { return }
+        app.requestUserAttention(.informationalRequest)
     }
 
     func stop() {
@@ -448,6 +495,8 @@ final class ProjectTab: ObservableObject, Identifiable {
 
     func close() {
         busy = false
+        loadingConversation = false
+        turnStartedAt = nil
         ready = false
         permission = nil
         client?.terminate()
@@ -488,6 +537,7 @@ final class ProjectTab: ObservableObject, Identifiable {
         case .permission(let request):
             permission = request
             contentVersion &+= 1
+            Self.notifyIfBackground()
         case .usage(let used, let size, let phase):
             context = ContextUsage(used: used, size: size, compacting: phase == "compacting",
                                    estimated: phase == "estimated")

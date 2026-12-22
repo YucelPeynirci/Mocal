@@ -118,16 +118,27 @@ final class AppUpdater: ObservableObject {
     }
 
     @Published private(set) var state: State = .idle
+    @Published private(set) var lastCheckMessage: String?
     @Published var dismissed = false
     private var checkTask: Task<Void, Never>?
     private var installTask: Task<Void, Never>?
 
     func checkOnLaunch() {
-        guard checkTask == nil, installTask == nil else { return }
         guard ProcessInfo.processInfo.environment["MOCAL_SKIP_UPDATE_CHECK"] == nil else { return }
+        check(manual: false)
+    }
+
+    func checkManually() {
+        dismissed = false
+        check(manual: true)
+    }
+
+    private func check(manual: Bool) {
+        guard checkTask == nil, installTask == nil else { return }
         checkTask = Task {
             defer { checkTask = nil }
             state = .checking
+            if manual { lastCheckMessage = nil }
             do {
                 var req = URLRequest(url: UpdaterLogic.releasesAPI)
                 req.timeoutInterval = 10
@@ -135,17 +146,22 @@ final class AppUpdater: ObservableObject {
                 let (data, resp) = try await URLSession.shared.data(for: req)
                 guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
                     state = .idle
+                    if manual { lastCheckMessage = "Could not check for updates right now." }
                     return
                 }
-                if let release = try UpdaterLogic.latestUpdate(from: data, current: UpdaterLogic.currentVersion()) {
+                let current = UpdaterLogic.currentVersion()
+                if let release = try UpdaterLogic.latestUpdate(from: data, current: current) {
                     dismissed = false
+                    lastCheckMessage = "Mocal v\(release.version.string) is available."
                     state = .available(release)
                 } else {
                     state = .idle
+                    if manual { lastCheckMessage = "Mocal v\(current.string) is up to date." }
                 }
             } catch {
-                // Network offline or rate-limited on launch: stay silent.
+                // Network offline or rate-limited on launch: stay silent unless manually requested.
                 state = .idle
+                if manual { lastCheckMessage = "Could not check for updates right now." }
             }
         }
     }
