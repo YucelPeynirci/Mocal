@@ -409,15 +409,25 @@ def build_decide_prompt(state: dict[str, Any], round_num: int, resumed: bool) ->
             f"Round {round_num} of {max_rounds}.\n"
         )
 
+    worktree = Path(state["worktree"])
+    sources = sorted(p.name for p in (worktree / "app/Sources/Mocal").glob("*.swift")) if (worktree / "app/Sources/Mocal").is_dir() else []
+    tests = sorted(p.name for p in (worktree / "app/Tests/MocalTests").glob("*.swift")) if (worktree / "app/Tests/MocalTests").is_dir() else []
+    inventory = (
+        f"Available Swift files:\n"
+        f"- app/Sources/Mocal/: {', '.join(sources)}\n"
+        f"- app/Tests/MocalTests/: {', '.join(tests)}\n\n"
+    ) if sources else ""
+
     return (
         intro
         + prior_summary
         + feedback_block
-        + "Phase 1 (Decide only — do NOT edit files yet):\n"
-        "1. Read AGENTS.md and TODO.md (skip if already in this session), list `app/Sources/Mocal` and `app/Tests/MocalTests`, "
-        "and inspect at most 2-3 source/test files of your choice (never read the whole repo, never use bash sed/cat to read files).\n"
+        + inventory
+        + "Phase 1 (Decide only — do NOT edit files or run bash yet):\n"
+        "1. Read AGENTS.md and TODO.md (skip if already in this session), then pick and read ONLY 2-3 Swift files from the list above "
+        "(stop reading as soon as you find one clear issue; do NOT read all files).\n"
         "2. Based on Mocal's project goals, choose ONE concrete, high-value bug, missing unit test, or reliability/performance improvement.\n"
-        "3. Reply concisely with:\n"
+        "3. Reply concisely (under 15 lines) with:\n"
         "   - Target file(s)\n"
         "   - Exact bug or improvement and why it matters\n"
         "   - Verification test you will run\n"
@@ -598,7 +608,7 @@ def cmd_run_round(args: argparse.Namespace) -> None:
                 timeout=args.timeout,
             )
         else:
-            decide_timeout = max(120, args.timeout // 2)
+            decide_timeout = max(300, args.timeout // 2)
             agent.allow_mutations = False
             agent.call(
                 "session/prompt",
