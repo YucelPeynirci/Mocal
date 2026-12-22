@@ -247,6 +247,7 @@ class ACPAgent:
         data_dir: Path,
         use_sandbox: bool,
         stderr_log: Path,
+        events_log: Path,
     ) -> None:
         args = [zerostack_bin, "--acp", "--guarded", "--no-project-config"]
         if use_sandbox:
@@ -254,7 +255,8 @@ class ACPAgent:
         env = {k: v for k, v in os.environ.items() if not k.startswith("ZS_")}
         env["ZS_CONFIG_DIR"] = str(cfg_dir)
         env["ZS_DATA_DIR"] = str(data_dir)
-        self._stderr = open(stderr_log, "ab")
+        self._stderr = open(stderr_log, "wb")
+        self._events_log = open(events_log, "w", encoding="utf-8")
         self.proc = subprocess.Popen(
             args,
             cwd=str(worktree),
@@ -295,8 +297,19 @@ class ACPAgent:
                 upd = msg.get("params", {}).get("update")
                 if isinstance(upd, dict):
                     self.events.append(upd)
+                    kind = upd.get("sessionUpdate")
+                    if kind in ("tool_call", "tool_call_update", "usage_update"):
+                        self._log_event({"type": kind, "update": upd})
             elif msg.get("method") == "session/request_permission":
                 self._handle_permission(msg)
+
+    def _log_event(self, entry: dict[str, Any]) -> None:
+        try:
+            entry["t"] = round(time.time(), 2)
+            self._events_log.write(json.dumps(entry) + "\n")
+            self._events_log.flush()
+        except Exception:
+            pass
 
     def _handle_permission(self, msg: dict[str, Any]) -> None:
         params = msg.get("params", {})
@@ -315,6 +328,7 @@ class ACPAgent:
                 options[-1] if options else None,
             )
         self.permissions.append({"title": title, "allowed": allow, "reason": reason})
+        self._log_event({"type": "permission", "title": title, "allowed": allow, "reason": reason})
         if pick:
             self._send(
                 {
@@ -358,6 +372,7 @@ class ACPAgent:
                     self.proc.kill()
         finally:
             self._stderr.close()
+            self._events_log.close()
 
 
 def build_round_prompt(state: dict[str, Any], round_num: int, resumed: bool) -> str:
@@ -535,6 +550,7 @@ def cmd_run_round(args: argparse.Namespace) -> None:
     start_engine(state, work_dir)
 
     stderr_log = work_dir / f"round-{round_num}-agent.stderr.log"
+    events_log = work_dir / f"round-{round_num}-events.jsonl"
     agent = ACPAgent(
         zerostack_bin=state["zerostack_bin"],
         worktree=worktree,
@@ -542,6 +558,7 @@ def cmd_run_round(args: argparse.Namespace) -> None:
         data_dir=data_dir,
         use_sandbox=bool(state.get("use_sandbox")),
         stderr_log=stderr_log,
+        events_log=events_log,
     )
 
     session_mode = args.session or state.get("next_session_mode", "fresh")
