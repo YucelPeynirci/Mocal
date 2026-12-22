@@ -274,6 +274,11 @@ class ACPAgent:
         self._responses: queue.Queue[dict[str, Any]] = queue.Queue()
         self._next_id = 0
         self.allow_mutations = True
+        self._active_sid: str | None = None
+        self._tool_budget: int | None = None
+        self._tool_count = 0
+        self._coaching_streak = 0
+        self._cancelled_by_budget = False
         self.events: list[dict[str, Any]] = []
         self.permissions: list[dict[str, Any]] = []
         self._reader = threading.Thread(target=self._read_loop, daemon=True)
@@ -305,6 +310,25 @@ class ACPAgent:
                     kind = upd.get("sessionUpdate")
                     if kind in ("tool_call", "tool_call_update", "usage_update"):
                         self._log_event({"type": kind, "update": upd})
+                    if kind == "tool_call":
+                        self._tool_count += 1
+                        if (
+                            self._tool_budget is not None
+                            and self._tool_count >= self._tool_budget
+                            and not self._cancelled_by_budget
+                            and self._active_sid
+                        ):
+                            self._cancelled_by_budget = True
+                            self.cancel(self._active_sid)
+                    elif kind == "tool_call_update":
+                        txt = str(upd.get("content", ""))
+                        if "Coaching:" in txt:
+                            self._coaching_streak += 1
+                            if self._coaching_streak >= 3 and not self._cancelled_by_budget and self._active_sid:
+                                self._cancelled_by_budget = True
+                                self.cancel(self._active_sid)
+                        else:
+                            self._coaching_streak = 0
             elif msg.get("method") == "session/request_permission":
                 self._handle_permission(msg)
 
@@ -366,6 +390,25 @@ class ACPAgent:
                 if "error" in resp:
                     raise RuntimeError(f"ACP {method} error: {resp['error']}")
                 return resp.get("result") or {}
+
+    def cancel(self, session_id: str) -> None:
+        self._send({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session_id}})
+
+    def prompt(self, session_id: str, text: str, timeout: int, tool_budget: int | None = None) -> dict[str, Any]:
+        self._active_sid = session_id
+        self._tool_budget = tool_budget
+        self._tool_count = 0
+        self._coaching_streak = 0
+        self._cancelled_by_budget = False
+        try:
+            return self.call(
+                "session/prompt",
+                {"sessionId": session_id, "prompt": [{"type": "text", "text": text}]},
+                timeout=timeout,
+            )
+        finally:
+            self._tool_budget = None
+            self._active_sid = None
 
     def close(self) -> None:
         try:
@@ -602,24 +645,30 @@ def cmd_run_round(args: argparse.Namespace) -> None:
         before_events = len(agent.events)
         t0 = time.time()
         if args.prompt:
-            prompt_res = agent.call(
-                "session/prompt",
-                {"sessionId": sid, "prompt": [{"type": "text", "text": args.prompt}]},
-                timeout=args.timeout,
-            )
+            prompt_res = agent.prompt(sid, args.prompt, timeout=args.timeout, tool_budget=40)
         else:
-            decide_timeout = max(300, args.timeout // 2)
+            decide_timeout = max(240, args.timeout // 2)
             agent.allow_mutations = False
-            agent.call(
-                "session/prompt",
-                {"sessionId": sid, "prompt": [{"type": "text", "text": build_decide_prompt(state, round_num, resumed=resumed)}]},
+            agent.prompt(
+                sid,
+                build_decide_prompt(state, round_num, resumed=resumed),
                 timeout=decide_timeout,
+                tool_budget=10,
             )
+            if agent._cancelled_by_budget:
+                agent.prompt(
+                    sid,
+                    "Stop calling tools now. Based on what you already read, reply immediately with your concise Phase 1 plan "
+                    "(target file, exact bug/improvement, verification test).",
+                    timeout=120,
+                    tool_budget=1,
+                )
             agent.allow_mutations = True
-            prompt_res = agent.call(
-                "session/prompt",
-                {"sessionId": sid, "prompt": [{"type": "text", "text": build_implement_prompt()}]},
+            prompt_res = agent.prompt(
+                sid,
+                build_implement_prompt(),
                 timeout=args.timeout,
+                tool_budget=25,
             )
         elapsed = round(time.time() - t0, 1)
         time.sleep(0.2)
