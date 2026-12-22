@@ -133,6 +133,37 @@ enum ContextChoice: Hashable {
     case auto, maximum, tokens(UInt64)
 }
 
+enum ModelSwitchOutcome: Equatable {
+    case ready(switched: Bool)
+    case failed(String)
+}
+
+/// Persists which optional model each stored chat session uses (absent = default model).
+final class SessionModelStore {
+    static let shared = SessionModelStore()
+    private let defaults: UserDefaults
+    private let key = "sessionModels"
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+    }
+
+    func modelID(for sessionID: String) -> String? {
+        let map = defaults.dictionary(forKey: key) as? [String: String]
+        return map?[sessionID]
+    }
+
+    func setModelID(_ modelID: String?, for sessionID: String) {
+        var map = (defaults.dictionary(forKey: key) as? [String: String]) ?? [:]
+        if let modelID, !modelID.isEmpty {
+            map[sessionID] = modelID
+        } else {
+            map.removeValue(forKey: sessionID)
+        }
+        defaults.set(map, forKey: key)
+    }
+}
+
 /// One project tab: one agent process, one ACP session.
 @MainActor
 final class ProjectTab: ObservableObject, Identifiable {
@@ -164,6 +195,8 @@ final class ProjectTab: ObservableObject, Identifiable {
     @Published var draft = ""
     /// Chosen in the composer; takes effect with the next message of this tab only.
     @Published var reasoning: ReasoningLevel = .low
+    /// Per-chat model override (`nil` = pinned default model). Takes effect on next send.
+    @Published var selectedModelID: String? = nil
     /// Bumped when the user sends, so the chat can jump to their message.
     @Published var sendCount = 0
     /// Bumped when another conversation is shown, so the chat starts at its end.
@@ -266,11 +299,20 @@ final class ProjectTab: ObservableObject, Identifiable {
 
     private var client: ACPClient?
     private var sessionID: String?
+    private var needsAgentRefresh = false
     private let settings: () -> AgentSettings
+    private let ensureModel: (String?, UUID) async -> ModelSwitchOutcome
 
-    init(folder: URL, settings: @escaping () -> AgentSettings) {
+    init(folder: URL,
+         settings: @escaping () -> AgentSettings,
+         ensureModel: @escaping (String?, UUID) async -> ModelSwitchOutcome = { _, _ in .ready(switched: false) }) {
         self.folder = folder
         self.settings = settings
+        self.ensureModel = ensureModel
+    }
+
+    func markNeedsAgentRefresh() {
+        needsAgentRefresh = true
     }
 
     func start() async {
@@ -309,6 +351,7 @@ final class ProjectTab: ObservableObject, Identifiable {
             markStoppedTurns()
             history = sessions
             sessionID = id
+            selectedModelID = SessionModelStore.shared.modelID(for: id)
             ready = true
         } catch {
             guard client === connection else {
@@ -386,6 +429,7 @@ final class ProjectTab: ObservableObject, Identifiable {
                 flushStream()
                 markStoppedTurns()
                 sessionID = summary.id
+                selectedModelID = SessionModelStore.shared.modelID(for: summary.id)
             } catch {
                 guard self.client === client else { return }
                 sessionID = previousSession
@@ -412,6 +456,7 @@ final class ProjectTab: ObservableObject, Identifiable {
                 let id = try await client.newSession(cwd: folder.path)
                 guard self.client === client else { return }
                 sessionID = id
+                selectedModelID = nil
             } catch {
                 guard self.client === client else { return }
                 sessionID = previousSession
@@ -427,6 +472,10 @@ final class ProjectTab: ObservableObject, Identifiable {
 
     func send(_ text: String) {
         guard client != nil, sessionID != nil, !busy, !loadingConversation, !text.isEmpty else { return }
+        let targetModel = selectedModelID
+        if let sid = sessionID {
+            SessionModelStore.shared.setModelID(targetModel, for: sid)
+        }
         items.append(.init(kind: .user, text: text))
         invalidate()
         sendCount += 1
@@ -435,7 +484,20 @@ final class ProjectTab: ObservableObject, Identifiable {
         busy = true
         Task {
             do {
-                if reasoning != appliedReasoning || contextChoice != appliedContextChoice { try await applyReasoning() }
+                let switchResult = await ensureModel(targetModel, id)
+                switch switchResult {
+                case .failed(let message):
+                    items.append(.init(kind: .notice, text: message))
+                    invalidate()
+                    busy = false
+                    turnStartedAt = nil
+                    return
+                case .ready(let engineSwitched):
+                    if engineSwitched || needsAgentRefresh || reasoning != appliedReasoning || contextChoice != appliedContextChoice {
+                        needsAgentRefresh = false
+                        try await applyReasoning()
+                    }
+                }
                 guard !stopRequested, let client, let sessionID else {
                     if stopRequested {
                         items.append(.init(kind: .notice, text: "Stopped"))

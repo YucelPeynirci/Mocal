@@ -135,10 +135,44 @@ final class Store: ObservableObject {
     private let tabsKey = "openFolders", recentsKey = "recentFolders", cacheLimitKey = "ssdCacheLimitGiB"
     @Published private(set) var defaultModel: Manifest.Model?
     @Published private(set) var selectedModel: Manifest.Model?
+    @Published private(set) var installedOptionalModels: [Manifest.Model] = []
+    @Published private(set) var optionalDownload: OptionalDownload = .idle
+    @Published private(set) var optionalDownloadRate: Double?
+    @Published private(set) var switchingToModelName: String?
     private var switchingModel = false
     private var downloadTask: Task<Void, Never>?
+    private var optionalDownloadTask: Task<Void, Never>?
     private var busyCancellables: [UUID: AnyCancellable] = [:]
     private var quitObserver: NSObjectProtocol?
+
+    enum OptionalDownload: Equatable {
+        case idle
+        case downloading(model: Manifest.Model, received: Int64, total: Int64)
+        case verifying(model: Manifest.Model, received: Int64, total: Int64)
+        case failed(model: Manifest.Model, message: String)
+
+        var isActive: Bool {
+            switch self {
+            case .downloading, .verifying: return true
+            default: return false
+            }
+        }
+    }
+
+    var availableModels: [Manifest.Model] {
+        var list: [Manifest.Model] = []
+        if let def = defaultModel, ModelDownloader.isInstalled(def, in: models) {
+            list.append(def)
+        }
+        list.append(contentsOf: installedOptionalModels)
+        return list
+    }
+
+    func installedModel(forID id: String?) -> Manifest.Model? {
+        guard let id else { return defaultModel }
+        if let def = defaultModel, def.directoryName == id { return def }
+        return installedOptionalModels.first(where: { $0.directoryName == id })
+    }
 
     deinit {
         if let quitObserver { NotificationCenter.default.removeObserver(quitObserver) }
@@ -162,7 +196,7 @@ final class Store: ObservableObject {
         selection = tabs.first?.id
         AppDelegate.quitImpact = { [weak self] in
             guard let self else { return (0, false) }
-            var downloading = false
+            var downloading = self.optionalDownload.isActive
             switch self.setup { case .downloading, .verifying: downloading = true; default: break }
             return (self.tabs.filter(\.busy).count, downloading)
         }
@@ -261,6 +295,7 @@ final class Store: ObservableObject {
     /// Launch with the pinned default, or recheck the explicitly selected model.
     func prepare() async {
         if defaultModel == nil { defaultModel = (try? Manifest.bundled())?.model }
+        refreshInstalledModels()
         if ProcessInfo.processInfo.environment["MOCAL_ENDPOINT"] != nil { setup = .external; return }
         if selectedModel == nil { selectedModel = defaultModel }
         guard let model = selectedModel else {
@@ -273,6 +308,126 @@ final class Store: ObservableObject {
                                   remaining: ModelDownloader.remainingBytes(of: model, in: models),
                                   freeDisk: ModelDownloader.free(at: models.existsOrParent))
         }
+    }
+
+    func refreshInstalledModels() {
+        installedOptionalModels = ModelLibrary.load(in: models)
+    }
+
+    /// Ensures the single shared engine is running the requested model for a chat turn.
+    /// Returns `.ready(switched: true)` when the engine switched models and the tab's agent should refresh.
+    func ensureModelActive(_ modelID: String?, for tabID: UUID) async -> ModelSwitchOutcome {
+        if setup == .external { return .ready(switched: false) }
+        guard let target = installedModel(forID: modelID),
+              ModelDownloader.isInstalled(target, in: models) else {
+            return .failed("The selected model is no longer installed. Choose another model in the composer.")
+        }
+        if selectedModel?.directoryName == target.directoryName, engine.state == .ready {
+            return .ready(switched: false)
+        }
+        if tabs.contains(where: { $0.id != tabID && $0.busy }) {
+            let current = selectedModel?.name ?? "another model"
+            return .failed("Another chat is currently using \(current). Wait for it to finish before switching to \(target.name).")
+        }
+        guard !switchingModel else {
+            return .failed("A model switch is already in progress. Try again in a moment.")
+        }
+        switchingModel = true
+        switchingToModelName = target.name
+        defer {
+            switchingModel = false
+            switchingToModelName = nil
+        }
+        for tab in tabs where tab.id != tabID { tab.markNeedsAgentRefresh() }
+        guard await engine.stopForModelChange() else {
+            return .failed("The previous model is still shutting down. Try again shortly.")
+        }
+        selectedModel = target
+        await startEngine(preserveWorkspaceOverride: true)
+        if engine.state == .ready {
+            return .ready(switched: true)
+        }
+        return .failed(engineNotice ?? "Could not start \(target.name). Try again or switch back to the default model.")
+    }
+
+    /// Downloads an optional Hugging Face model in the background without disrupting the active workspace.
+    func downloadOptionalModel(_ model: Manifest.Model) {
+        guard model.experimental == true, optionalDownloadTask == nil else { return }
+        if ModelDownloader.isInstalled(model, in: models) {
+            installedOptionalModels = ModelLibrary.add(model, in: models)
+            optionalDownload = .idle
+            return
+        }
+        let downloader = ModelDownloader()
+        let base = model.totalBytes - ModelDownloader.remainingBytes(of: model, in: models)
+        let received = Counter()
+        let meter = TransferMeter()
+        optionalDownloadRate = nil
+        downloader.onBytes = { n in
+            let done = received.add(n)
+            let rate = meter.record(delta: n)
+            Task { @MainActor in
+                switch self.optionalDownload {
+                case .downloading, .verifying:
+                    self.optionalDownload = .downloading(model: model, received: base + done, total: model.totalBytes)
+                default: break
+                }
+                if let rate { self.optionalDownloadRate = rate }
+            }
+        }
+        optionalDownload = .downloading(model: model, received: base, total: model.totalBytes)
+        optionalDownloadTask = Task {
+            defer { optionalDownloadTask = nil; optionalDownloadRate = nil }
+            let activity = ProcessInfo.processInfo.beginActivity(options: .idleSystemSleepDisabled,
+                                                                 reason: "Downloading optional AI model")
+            defer { ProcessInfo.processInfo.endActivity(activity) }
+            var attempt = 0
+            while true {
+                let before = received.add(0)
+                do {
+                    try await downloader.fetch(model, into: models, onVerify: {
+                        Task { @MainActor in
+                            if case .downloading = self.optionalDownload {
+                                self.optionalDownload = .verifying(model: model, received: base + received.add(0), total: model.totalBytes)
+                            }
+                        }
+                    })
+                    installedOptionalModels = ModelLibrary.add(model, in: models)
+                    optionalDownload = .idle
+                } catch is CancellationError {
+                    optionalDownload = .idle
+                } catch let error as URLError where error.code == .cancelled {
+                    optionalDownload = .idle
+                } catch {
+                    if received.add(0) > before { attempt = 0 }
+                    attempt += 1
+                    if DownloadRetry.isTransient(error), attempt <= DownloadRetry.maxAttempts {
+                        if case .verifying = optionalDownload {
+                            optionalDownload = .downloading(model: model, received: base + received.add(0), total: model.totalBytes)
+                        }
+                        if (try? await Task.sleep(for: DownloadRetry.delay(attempt: attempt))) != nil { continue }
+                        optionalDownload = .idle
+                    } else {
+                        optionalDownload = .failed(model: model, message: DownloadRetry.message(for: error))
+                    }
+                }
+                return
+            }
+        }
+    }
+
+    func cancelOptionalDownload() { optionalDownloadTask?.cancel() }
+
+    func removeOptionalModel(_ model: Manifest.Model) -> Bool {
+        guard model.experimental == true,
+              !hasBusyTabs,
+              selectedModel?.directoryName != model.directoryName else { return false }
+        guard let updated = try? ModelLibrary.remove(model, in: models, supportRoot: Self.support) else { return false }
+        installedOptionalModels = updated
+        for tab in tabs where tab.selectedModelID == model.directoryName {
+            tab.selectedModelID = nil
+        }
+        return true
     }
 
     /// Called only from the consent button. Starts at once on any Mac: neither RAM
@@ -306,6 +461,9 @@ final class Store: ObservableObject {
                     try await downloader.fetch(m, into: models, onVerify: { Task { @MainActor in
                         if case .downloading = self.setup { self.setup = .verifying(received: base + received.add(0), total: m.totalBytes) } } })
                     downloadNote = nil
+                    if m.experimental == true {
+                        installedOptionalModels = ModelLibrary.add(m, in: models)
+                    }
                     await startEngine()
                 } catch is CancellationError {
                     await prepare()
@@ -363,14 +521,14 @@ final class Store: ObservableObject {
         return true
     }
 
-    private func startEngine() async {
+    private func startEngine(preserveWorkspaceOverride: Bool = false) async {
         guard let m = selectedModel else { return }
         switch setup {
         case .starting: return
         case .ready where engine.state == .ready: return
         default: break
         }
-        let preserveWorkspace = (setup == .ready && !tabs.isEmpty)
+        let preserveWorkspace = preserveWorkspaceOverride || (setup == .ready && !tabs.isEmpty)
         let memory = Headroom.sample()
         switch Readiness.inference(model: m, availableBytes: memory.availableBytes,
                                    physicalBytes: ProcessInfo.processInfo.physicalMemory,
@@ -474,6 +632,9 @@ final class Store: ObservableObject {
             var s = self?.settings ?? AgentSettings.resolve()
             s.prefillBaselineTps = self?.engine.prefillBaselineTps()
             return s
+        }, ensureModel: { [weak self] modelID, tabID in
+            guard let self else { return .failed("Mocal is closing.") }
+            return await self.ensureModelActive(modelID, for: tabID)
         })
         // Keep UpdateBanner's canInstall and other Store-driven UI live with tab.busy.
         busyCancellables[tab.id] = tab.$busy.sink { [weak self] _ in self?.objectWillChange.send() }

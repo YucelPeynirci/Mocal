@@ -13,6 +13,48 @@ enum ModelSource {
         }
     }
 
+    struct SearchResult: Identifiable, Equatable {
+        let repo: String
+        let downloads: Int
+        let likes: Int
+        let tags: [String]
+        var id: String { repo }
+        var name: String { String(repo.split(separator: "/").last ?? Substring(repo)) }
+        var author: String { String(repo.split(separator: "/").first ?? "") }
+        var url: URL { URL(string: "https://huggingface.co/\(repo)")! }
+    }
+
+    private struct RawSearchItem: Decodable {
+        let id: String
+        let downloads: Int?
+        let likes: Int?
+        let tags: [String]?
+        let isPrivate: Bool?
+        let gated: GatedValue?
+
+        enum CodingKeys: String, CodingKey {
+            case id, downloads, likes, tags, gated
+            case isPrivate = "private"
+        }
+
+        enum GatedValue: Decodable {
+            case bool(Bool)
+            case string(String)
+            var isGated: Bool {
+                switch self {
+                case .bool(let b): return b
+                case .string(let s): return !s.isEmpty && s.lowercased() != "false"
+                }
+            }
+            init(from decoder: Decoder) throws {
+                let c = try decoder.singleValueContainer()
+                if let b = try? c.decode(Bool.self) { self = .bool(b); return }
+                if let s = try? c.decode(String.self) { self = .string(s); return }
+                self = .bool(false)
+            }
+        }
+    }
+
     private struct Revision: Decodable { let sha: String }
     struct Entry: Decodable {
         struct LFS: Decodable { let oid: String }
@@ -38,8 +80,53 @@ enum ModelSource {
         return repo.joined(separator: "/")
     }
 
+    /// Accepts either a full public Hugging Face URL or an `owner/model` shorthand.
+    static func repositoryOrShorthand(_ input: String) -> String? {
+        let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let repo = try? repository(trimmed) { return repo }
+        let parts = trimmed.split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 2, parts.allSatisfy({ isName(String($0)) }) else { return nil }
+        return parts.joined(separator: "/")
+    }
+
+    /// Searches public MLX checkpoints on Hugging Face Hub.
+    static func search(query: String, limit: Int = 20) async throws -> [SearchResult] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let term = trimmed.isEmpty ? "qwen4" : trimmed
+        var comps = URLComponents(string: "https://huggingface.co/api/models")!
+        comps.queryItems = [
+            URLQueryItem(name: "search", value: term),
+            URLQueryItem(name: "filter", value: "mlx"),
+            URLQueryItem(name: "sort", value: "downloads"),
+            URLQueryItem(name: "direction", value: "-1"),
+            URLQueryItem(name: "limit", value: "\(max(1, min(limit, 50)))"),
+        ]
+        guard let url = comps.url else { throw SourceError.unavailable }
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.finishTasksAndInvalidate() }
+        let data = try await read(url.absoluteString, session: session, allowPaginationHeader: true)
+        return try parseSearchResults(data)
+    }
+
+    static func parseSearchResults(_ data: Data) throws -> [SearchResult] {
+        let items = try JSONDecoder().decode([RawSearchItem].self, from: data)
+        return items.compactMap { item in
+            guard item.isPrivate != true, item.gated?.isGated != true else { return nil }
+            guard repositoryOrShorthand(item.id) != nil else { return nil }
+            return SearchResult(repo: item.id, downloads: item.downloads ?? 0,
+                                likes: item.likes ?? 0, tags: item.tags ?? [])
+        }
+    }
+
     static func resolve(_ input: String) async throws -> Manifest.Model {
-        let repo = try repository(input)
+        let repo: String
+        if let direct = try? repository(input) {
+            repo = direct
+        } else if let short = repositoryOrShorthand(input) {
+            repo = short
+        } else {
+            throw SourceError.invalidURL
+        }
         let session = URLSession(configuration: .ephemeral)
         defer { session.finishTasksAndInvalidate() }
         let hub = "https://huggingface.co"
@@ -49,7 +136,9 @@ enum ModelSource {
         let files = try modelFiles(tree)
         let config = try JSONDecoder().decode(Config.self, from: await read("\(hub)/\(repo)/resolve/\(rev.sha)/config.json", session: session))
         guard ["qwen4_moe", "qwen4_moe_text"].contains(config.model_type) else { throw SourceError.unsupported }
-        return Manifest.Model(repo: repo, revision: rev.sha, license: nil, min_working_set_gib: 6,
+        let total = files.reduce(Int64(0)) { $0 + $1.size }
+        let minGiB = ModelFit.estimatedMinWorkingSetGiB(totalBytes: total)
+        return Manifest.Model(repo: repo, revision: rev.sha, license: nil, min_working_set_gib: minGiB,
                               files: files, experimental: true)
     }
 
@@ -76,11 +165,11 @@ enum ModelSource {
         }.sorted { $0.path < $1.path }
     }
 
-    private static func read(_ value: String, session: URLSession) async throws -> Data {
+    private static func read(_ value: String, session: URLSession, allowPaginationHeader: Bool = false) async throws -> Data {
         let request = URLRequest(url: URL(string: value)!, timeoutInterval: 20)
         let (bytes, response) = try await session.bytes(for: request)
         guard let response = response as? HTTPURLResponse, response.statusCode == 200,
-              response.value(forHTTPHeaderField: "Link") == nil else { throw SourceError.unavailable }
+              (allowPaginationHeader || response.value(forHTTPHeaderField: "Link") == nil) else { throw SourceError.unavailable }
         let limit = 4 << 20
         guard response.expectedContentLength <= limit else { throw SourceError.unavailable }
         var data = Data()

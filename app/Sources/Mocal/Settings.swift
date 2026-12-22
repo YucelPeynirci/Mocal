@@ -9,28 +9,24 @@ struct MocalSettings: View {
     @State private var cacheStatus: String?
 
     var body: some View {
+        TabView {
+            ModelsSettingsTab()
+                .environmentObject(store)
+                .tabItem { Label("Models", systemImage: "cpu") }
+
+            storageTab
+                .tabItem { Label("Cache & Storage", systemImage: "internaldrive") }
+
+            aboutTab
+                .tabItem { Label("About", systemImage: "info.circle") }
+        }
+        .frame(minWidth: 580, idealWidth: 640, minHeight: 540, idealHeight: 660)
+        .task { await refreshCacheSize() }
+        .onChange(of: store.cacheDirectory) { _, _ in Task { await refreshCacheSize() } }
+    }
+
+    private var storageTab: some View {
         Form {
-            Section("Model") {
-                LabeledContent("Selected model", value: store.selectedModel?.name ?? "—")
-                ModelSourceControls()
-                switch store.setup {
-                case .downloading(let count, let total), .verifying(let count, let total):
-                    HStack(spacing: 10) {
-                        ProgressView(value: Double(count), total: Double(max(total, 1))) {
-                            Text(store.downloadNote ?? (store.setup == .verifying(received: count, total: total)
-                                 ? "Verifying files…" : "Downloading model…"))
-                        }
-                        Button("Pause") { store.cancelDownload() }
-                            .controlSize(.small)
-                    }
-                case .starting:
-                    ProgressView("Starting model…").controlSize(.small)
-                case .unavailable(let message), .downloadFailed(let message):
-                    Text(message).foregroundStyle(.secondary)
-                default:
-                    EmptyView()
-                }
-            }
             Section("Disk KV Cache") {
                 Picker("Cache limit", selection: $store.ssdCacheLimitGiB) {
                     ForEach(Engine.ssdCacheLimitOptionsGiB, id: \.self) { gib in
@@ -63,8 +59,8 @@ struct MocalSettings: View {
                     Text(cacheStatus).font(.caption).foregroundStyle(.secondary)
                 }
             }
-            Section("Storage") {
-                if let directory = store.modelDirectory { path("Selected model", directory) }
+            Section("Storage Locations") {
+                if let directory = store.modelDirectory { path("Active model", directory) }
                 path("Downloaded models", store.models)
                 path("Conversations", store.settings.dataDir)
                 path("Inference cache", store.cacheDirectory)
@@ -75,8 +71,27 @@ struct MocalSettings: View {
                         .appendingPathComponent(bundleID + ".plist"))
                 }
             }
-            Section("About") {
-                LabeledContent("Version", value: "v\(UpdaterLogic.currentVersion().string)")
+        }
+        .formStyle(.grouped)
+    }
+
+    private var aboutTab: some View {
+        Form {
+            Section {
+                HStack(spacing: 14) {
+                    Image(nsImage: NSApp.applicationIconImage)
+                        .resizable().frame(width: 52, height: 52)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Mocal").font(.title3.weight(.semibold))
+                        Text("Version v\(UpdaterLogic.currentVersion().string)")
+                            .font(.callout).foregroundStyle(.secondary)
+                        Text("Local AI assistant for Apple Silicon · GPL-3.0-only")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.vertical, 4)
+            }
+            Section("Updates") {
                 HStack {
                     if case .checking = store.updater.state {
                         ProgressView().controlSize(.small)
@@ -93,9 +108,6 @@ struct MocalSettings: View {
             }
         }
         .formStyle(.grouped)
-        .frame(minWidth: 540, idealWidth: 580, minHeight: 520, idealHeight: 640)
-        .task { await refreshCacheSize() }
-        .onChange(of: store.cacheDirectory) { _, _ in Task { await refreshCacheSize() } }
     }
 
     @ViewBuilder
@@ -172,7 +184,6 @@ struct MocalSettings: View {
                     .frame(maxWidth: .infinity, alignment: .trailing)
                     .help(url.path)
                 Button {
-                    // Reveal the closest existing parent before the first write.
                     let parent = url.existsOrParent
                     if parent == url && url.hasDirectoryPath { NSWorkspace.shared.open(url) }
                     else { NSWorkspace.shared.activateFileViewerSelecting([parent]) }
@@ -187,6 +198,353 @@ struct MocalSettings: View {
     }
 }
 
+private struct ModelsSettingsTab: View {
+    @EnvironmentObject private var store: Store
+    @State private var query = ""
+    @State private var searching = false
+    @State private var inspectingRepo: String?
+    @State private var results: [ModelSource.SearchResult] = []
+    @State private var candidate: Manifest.Model?
+    @State private var searchError: String?
+    @State private var actionStatus: String?
+    @State private var switching = false
+
+    private var physicalBytes: UInt64 { ProcessInfo.processInfo.physicalMemory }
+
+    var body: some View {
+        Form {
+            Section("Default Model") {
+                if let model = store.defaultModel {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 8) {
+                            Text(model.name).fontWeight(.semibold)
+                            pill("Default", color: .accentColor)
+                            if store.selectedModel?.directoryName == model.directoryName {
+                                pill("Active", color: .green)
+                            }
+                            Spacer()
+                            Text(sizeString(model.totalBytes))
+                                .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                        }
+                        HStack {
+                            Link(model.repo, destination: model.source).font(.caption)
+                            Spacer()
+                            if store.selectedModel?.directoryName != model.directoryName,
+                               ModelDownloader.isInstalled(model, in: store.models) {
+                                Button("Load Now") { loadModel(model) }
+                                    .controlSize(.small)
+                                    .disabled(switching || !store.canSelectModel || store.hasBusyTabs)
+                            }
+                        }
+                        Text("New chats always start with the default model. You can pick any downloaded model per chat from the composer.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                } else {
+                    Text("No bundled model manifest found.").foregroundStyle(.secondary)
+                }
+            }
+
+            Section("Downloaded Optional Models") {
+                if store.installedOptionalModels.isEmpty {
+                    Text("No optional models downloaded yet. Search Hugging Face below to add compatible MLX Qwen4 MoE models.")
+                        .font(.callout).foregroundStyle(.secondary)
+                } else {
+                    ForEach(store.installedOptionalModels) { model in
+                        let isActive = store.selectedModel?.directoryName == model.directoryName
+                        HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text(model.name).fontWeight(.medium)
+                                    if isActive { pill("Active", color: .green) }
+                                }
+                                HStack(spacing: 8) {
+                                    Link(model.repo, destination: model.source).font(.caption)
+                                    Text("·").foregroundStyle(.tertiary)
+                                    Text(sizeString(model.totalBytes))
+                                        .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                                }
+                            }
+                            Spacer()
+                            if !isActive {
+                                Button("Load") { loadModel(model) }
+                                    .controlSize(.small)
+                                    .disabled(switching || !store.canSelectModel || store.hasBusyTabs)
+                            }
+                            Button(role: .destructive) {
+                                if !store.removeOptionalModel(model) {
+                                    actionStatus = "Switch away from this model and finish active chats before deleting it."
+                                } else {
+                                    actionStatus = "Removed \(model.name)."
+                                }
+                            } label: {
+                                Image(systemName: "trash")
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(isActive || store.hasBusyTabs)
+                            .help(isActive ? "Active model cannot be deleted" : "Delete downloaded model")
+                        }
+                    }
+                }
+                if let actionStatus {
+                    Text(actionStatus).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+
+            if store.optionalDownload != .idle {
+                Section("Optional Model Download") {
+                    optionalDownloadBanner
+                }
+            }
+
+            Section("Find Compatible Models on Hugging Face") {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 8) {
+                        TextField("Search MLX models or paste Hugging Face URL",
+                                  text: $query,
+                                  prompt: Text("e.g. qwen4 or https://huggingface.co/owner/model"))
+                            .labelsHidden()
+                            .textFieldStyle(.roundedBorder)
+                            .onSubmit(runSearchOrInspect)
+                        Button("Search", action: runSearchOrInspect)
+                            .disabled(searching || inspectingRepo != nil)
+                        Button("Browse Qwen4") {
+                            query = "qwen4"
+                            runSearchOrInspect()
+                        }
+                        .disabled(searching || inspectingRepo != nil)
+                    }
+
+                    Text("Only public MLX Qwen4 MoE checkpoints are supported by Mocal’s engine. Memory fit is estimated from this Mac’s \(physicalBytes >> 30) GiB unified memory.")
+                        .font(.caption).foregroundStyle(.secondary)
+
+                    if searching {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text("Searching Hugging Face…").font(.callout).foregroundStyle(.secondary)
+                        }
+                    }
+
+                    if let searchError {
+                        Label(searchError, systemImage: "exclamationmark.circle")
+                            .font(.callout).foregroundStyle(.orange)
+                    }
+
+                    if let candidate {
+                        candidateCard(candidate)
+                    }
+
+                    if !results.isEmpty {
+                        VStack(spacing: 0) {
+                            ForEach(Array(results.prefix(12).enumerated()), id: \.element.id) { idx, item in
+                                let isDefault = store.defaultModel?.repo == item.repo
+                                let isInstalled = isDefault || store.installedOptionalModels.contains(where: { $0.repo == item.repo })
+                                HStack(spacing: 8) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        HStack(spacing: 6) {
+                                            Text(item.name).font(.callout.weight(.medium)).lineLimit(1)
+                                            if isDefault { pill("Default", color: .accentColor) }
+                                            else if isInstalled { pill("Downloaded", color: .green) }
+                                        }
+                                        HStack(spacing: 8) {
+                                            Text(item.author).font(.caption).foregroundStyle(.secondary)
+                                            if item.downloads > 0 {
+                                                Text("↓ \(item.downloads.formatted())")
+                                                    .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                                            }
+                                        }
+                                    }
+                                    Spacer()
+                                    if inspectingRepo == item.repo {
+                                        ProgressView().controlSize(.small)
+                                    } else {
+                                        Button("Check") { inspectRepo(item.repo) }
+                                            .controlSize(.small)
+                                            .disabled(inspectingRepo != nil)
+                                    }
+                                }
+                                .padding(.vertical, 6)
+                                if idx < min(results.count, 12) - 1 { Divider() }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    @ViewBuilder
+    private var optionalDownloadBanner: some View {
+        switch store.optionalDownload {
+        case .idle:
+            EmptyView()
+        case .downloading(let model, let received, let total):
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("Downloading \(model.name)").fontWeight(.medium)
+                    Spacer()
+                    Button("Pause") { store.cancelOptionalDownload() }.controlSize(.small)
+                }
+                ProgressView(value: Double(received), total: Double(max(total, 1))) {
+                    HStack {
+                        Text("\(sizeString(received)) of \(sizeString(total))").monospacedDigit()
+                        Spacer()
+                        if let rate = store.optionalDownloadRate, rate >= 1024 {
+                            let speed = "\(sizeString(Int64(rate)))/s"
+                            let eta = DownloadProgress.etaText(remainingBytes: max(0, total - received), rateBytesPerSec: rate)
+                            Text(eta.map { "\(speed) · \($0)" } ?? speed)
+                                .font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                        }
+                    }
+                }
+                Text("Downloading in the background. You can keep chatting while it finishes.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        case .verifying(let model, let received, let total):
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("Verifying \(model.name)…").fontWeight(.medium)
+                    Spacer()
+                    Button("Pause") { store.cancelOptionalDownload() }.controlSize(.small)
+                }
+                ProgressView(value: Double(received), total: Double(max(total, 1)))
+            }
+        case .failed(let model, let message):
+            VStack(alignment: .leading, spacing: 6) {
+                Label("Download failed for \(model.name)", systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.orange)
+                Text(message).font(.caption).foregroundStyle(.secondary)
+                Button("Resume Download") { store.downloadOptionalModel(model) }
+                    .controlSize(.small)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func candidateCard(_ model: Manifest.Model) -> some View {
+        let remaining = ModelDownloader.remainingBytes(of: model, in: store.models)
+        let freeDisk = ModelDownloader.free(at: store.models.existsOrParent)
+        let shortfall = Readiness.diskShortfall(remaining: remaining, free: freeDisk)
+        let fit = ModelFit.assess(model: model, physicalBytes: physicalBytes)
+        let alreadyInstalled = (store.defaultModel?.repo == model.repo && ModelDownloader.isInstalled(model, in: store.models))
+            || ModelDownloader.isInstalled(model, in: store.models)
+
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(model.name).fontWeight(.semibold)
+                    Link(model.repo, destination: model.source).font(.caption)
+                }
+                Spacer()
+                fitBadge(fit)
+            }
+            HStack(spacing: 14) {
+                Text("Size: \(sizeString(model.totalBytes))").font(.caption).monospacedDigit()
+                if remaining > 0 && remaining < model.totalBytes {
+                    Text("Remaining: \(sizeString(remaining))").font(.caption).monospacedDigit()
+                }
+                Text("Free disk: \(sizeString(freeDisk))").font(.caption).monospacedDigit().foregroundStyle(.secondary)
+            }
+            if shortfall > 0 {
+                Label("Free up at least \(sizeString(shortfall)) of disk space to download this model.", systemImage: "exclamationmark.triangle")
+                    .font(.caption).foregroundStyle(.orange)
+            }
+            HStack {
+                if alreadyInstalled {
+                    Label("Already downloaded", systemImage: "checkmark.circle.fill")
+                        .font(.callout).foregroundStyle(.green)
+                } else {
+                    Button(remaining < model.totalBytes ? "Resume Download" : "Download Model") {
+                        store.downloadOptionalModel(model)
+                    }
+                    .buttonStyle(.borderedProminent).controlSize(.small)
+                    .disabled(shortfall > 0 || store.optionalDownload.isActive)
+                }
+                Spacer()
+                Button("Dismiss") { candidate = nil }
+                    .buttonStyle(.link).font(.caption)
+            }
+        }
+        .padding(10)
+        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.quaternary))
+    }
+
+    private func fitBadge(_ fit: ModelFit) -> some View {
+        let color: Color = switch fit {
+        case .fitsWell: .green
+        case .fitsWithOffload: .blue
+        case .tooLarge: .orange
+        }
+        return pill(fit.label, color: color)
+    }
+
+    private func pill(_ text: String, color: Color) -> some View {
+        Text(text)
+            .font(.caption2.weight(.medium))
+            .padding(.horizontal, 7).padding(.vertical, 2)
+            .background(color.opacity(0.15), in: Capsule())
+            .foregroundStyle(color)
+    }
+
+    private func runSearchOrInspect() {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        searchError = nil
+        if let repo = ModelSource.repositoryOrShorthand(trimmed) {
+            inspectRepo(repo)
+            return
+        }
+        searching = true
+        candidate = nil
+        Task {
+            defer { searching = false }
+            do {
+                let found = try await ModelSource.search(query: trimmed)
+                results = found
+                if found.isEmpty {
+                    searchError = "No public MLX models matched “\(trimmed.isEmpty ? "qwen4" : trimmed)”."
+                }
+            } catch {
+                searchError = "Could not reach Hugging Face. Check your internet connection and try again."
+            }
+        }
+    }
+
+    private func inspectRepo(_ repo: String) {
+        inspectingRepo = repo
+        searchError = nil
+        candidate = nil
+        Task {
+            defer { inspectingRepo = nil }
+            do {
+                if let def = store.defaultModel, def.repo == repo {
+                    candidate = def
+                } else {
+                    candidate = try await ModelSource.resolve("https://huggingface.co/\(repo)")
+                }
+            } catch {
+                searchError = (error as? ModelSource.SourceError)?.localizedDescription
+                    ?? ModelSource.SourceError.unavailable.localizedDescription
+            }
+        }
+    }
+
+    private func loadModel(_ model: Manifest.Model) {
+        switching = true
+        actionStatus = nil
+        Task {
+            defer { switching = false }
+            let ok = await store.selectModel(model, download: false)
+            actionStatus = ok ? "Loaded \(model.name)." : "Finish running chats before switching models."
+        }
+    }
+
+    private func sizeString(_ bytes: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
+}
+
+/// Compact model-URL selector retained for the first-launch SetupView disclosure.
 struct ModelSourceControls: View {
     @EnvironmentObject private var store: Store
     @State private var input = ""

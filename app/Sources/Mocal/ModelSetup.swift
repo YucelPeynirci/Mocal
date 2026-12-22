@@ -3,18 +3,20 @@ import CryptoKit
 
 /// A checkpoint pinned to a revision with verified file sizes and digests.
 struct Manifest: Codable {
-    struct File: Codable {
+    struct File: Codable, Equatable, Hashable {
         let path: String
         let size: Int64
         let sha256: String
         var gitBlobOID: String? = nil
     }
-    struct Model: Codable {
+    struct Model: Codable, Equatable, Hashable, Identifiable {
         let repo: String, revision: String
         let license: String?
         let min_working_set_gib: Double
         let files: [File]
         var experimental: Bool? = nil
+        var id: String { directoryName }
+        var isDefault: Bool { experimental != true }
         var name: String { String(repo.split(separator: "/").last ?? "model") }
         var source: URL { URL(string: "https://huggingface.co/\(repo)")! }
         var totalBytes: Int64 { files.reduce(0) { $0 + $1.size } }
@@ -31,6 +33,81 @@ struct Manifest: Codable {
     static func bundled() throws -> Manifest {
         let url = Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/manifest.json")
         return try JSONDecoder().decode(Manifest.self, from: Data(contentsOf: url))
+    }
+}
+
+/// Memory fit estimate for an MLX qwen4_moe checkpoint on this Mac.
+enum ModelFit: Equatable {
+    case fitsWell
+    case fitsWithOffload
+    case tooLarge
+
+    var label: String {
+        switch self {
+        case .fitsWell: return "Fits well"
+        case .fitsWithOffload: return "Fits with offload"
+        case .tooLarge: return "Too large for this Mac"
+        }
+    }
+
+    /// Estimates minimum resident working set for an MLX qwen4_moe model (32/256 experts).
+    static func estimatedMinWorkingSetGiB(totalBytes: Int64) -> Double {
+        guard totalBytes > 0 else { return 6 }
+        let totalGiB = Double(totalBytes) / 1_073_741_824
+        return min(totalGiB, max(4, (totalGiB * 0.25).rounded()))
+    }
+
+    static func assess(model: Manifest.Model, physicalBytes: UInt64, reserveBytes: UInt64 = 1 << 30) -> ModelFit {
+        let total = UInt64(max(0, model.totalBytes))
+        if total > 0, total <= (physicalBytes * 3) / 4 { return .fitsWell }
+        let minNeed = model.minWorkingSetBytes + reserveBytes
+        if minNeed <= physicalBytes { return .fitsWithOffload }
+        return .tooLarge
+    }
+}
+
+/// Persists metadata for user-downloaded optional models alongside their verified files.
+enum ModelLibrary {
+    static let filename = "library.json"
+
+    static func load(in modelsRoot: URL) -> [Manifest.Model] {
+        let url = modelsRoot.appendingPathComponent(filename)
+        guard let data = try? Data(contentsOf: url),
+              let models = try? JSONDecoder().decode([Manifest.Model].self, from: data) else { return [] }
+        return models.filter { $0.experimental == true && ModelDownloader.isInstalled($0, in: modelsRoot) }
+    }
+
+    static func save(_ models: [Manifest.Model], in modelsRoot: URL) throws {
+        try FileManager.default.createDirectory(at: modelsRoot, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        var seen = Set<String>()
+        let unique = models.filter { $0.experimental == true && seen.insert($0.directoryName).inserted }
+        let data = try JSONEncoder().encode(unique)
+        try data.write(to: modelsRoot.appendingPathComponent(filename), options: .atomic)
+    }
+
+    static func add(_ model: Manifest.Model, in modelsRoot: URL) -> [Manifest.Model] {
+        var list = load(in: modelsRoot).filter { $0.directoryName != model.directoryName }
+        if model.experimental == true && ModelDownloader.isInstalled(model, in: modelsRoot) {
+            list.append(model)
+        }
+        try? save(list, in: modelsRoot)
+        return list
+    }
+
+    static func remove(_ model: Manifest.Model, in modelsRoot: URL, supportRoot: URL) throws -> [Manifest.Model] {
+        let dir = ModelDownloader.directory(of: model, in: modelsRoot)
+        if FileManager.default.fileExists(atPath: dir.path) {
+            try FileManager.default.removeItem(at: dir)
+        }
+        let cache = supportRoot.appendingPathComponent("experimental-cache", isDirectory: true)
+            .appendingPathComponent(model.directoryName, isDirectory: true)
+        if FileManager.default.fileExists(atPath: cache.path) {
+            try? FileManager.default.removeItem(at: cache)
+        }
+        let updated = load(in: modelsRoot).filter { $0.directoryName != model.directoryName }
+        try? save(updated, in: modelsRoot)
+        return updated
     }
 }
 

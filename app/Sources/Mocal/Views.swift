@@ -46,7 +46,9 @@ struct ContentView: View {
                 Welcome()
             }
             Divider()
-            StatusBar(tab: store.selectedTab, engine: store.engine)
+            StatusBar(tab: store.selectedTab, engine: store.engine,
+                      activeModelName: store.selectedModel?.name,
+                      switchingModelName: store.switchingToModelName)
         }
     }
 }
@@ -66,55 +68,101 @@ struct Welcome: View {
     }
 
     private var contents: some View {
-        VStack(spacing: 20) {
+        VStack(spacing: 22) {
             VStack(spacing: 8) {
-                Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 72, height: 72)
+                Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 68, height: 68)
                     .accessibilityHidden(true)
                 Text("Choose a folder to get started").font(.title2.weight(.semibold))
-                Text("Ask questions about the files in that folder or drop a folder here.")
+                Text("Ask questions about your files or drop a folder here.")
                     .foregroundStyle(.secondary).multilineTextAlignment(.center)
             }
-            Button { store.openFolder() } label: {
-                Label("Open Folder…", systemImage: "folder")
-            }.buttonStyle(.borderedProminent).controlSize(.large)
+
+            HStack(spacing: 10) {
+                Button { store.openFolder() } label: {
+                    Label("Open Folder…", systemImage: "folder")
+                }
+                .buttonStyle(.borderedProminent).controlSize(.large)
+
+                SettingsLink {
+                    Label("Models & Settings", systemImage: "slider.horizontal.3")
+                }
+                .buttonStyle(.bordered).controlSize(.large)
+            }
+
+            if let model = store.selectedModel ?? store.defaultModel {
+                let extraCount = store.installedOptionalModels.count
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(store.engine.state == .ready ? Color.green : Color.orange)
+                        .frame(width: 7, height: 7)
+                    Text(model.name)
+                        .font(.caption.weight(.medium))
+                        .lineLimit(1)
+                    if extraCount > 0 {
+                        Text("+\(extraCount) more")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.horizontal, 12).padding(.vertical, 5)
+                .background(.background.secondary, in: Capsule())
+                .overlay(Capsule().strokeBorder(.quaternary))
+                .help("Active local model. New chats start with the default model; manage additional Hugging Face models in Settings.")
+            }
+
             if let notice = store.recentNotice {
                 Label(notice, systemImage: "info.circle")
                     .font(.callout).foregroundStyle(.secondary)
             }
+
             if !store.recents.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 8) {
                     HStack {
-                        Text("Recent Folders").font(.headline)
+                        Text("Recent Folders").font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
                         Spacer()
                         Button("Clear") { store.clearRecents() }
                             .buttonStyle(.link).font(.caption)
-                    }.padding(.bottom, 4)
-                    ForEach(store.recents, id: \.self) { path in
-                        HStack(spacing: 4) {
-                            Button { store.open(path: path) } label: {
-                                HStack(spacing: 10) {
-                                    Image(systemName: "folder").foregroundStyle(Color.accentColor)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(URL(fileURLWithPath: path).lastPathComponent).fontWeight(.medium)
-                                        Text((path as NSString).abbreviatingWithTildeInPath)
-                                            .font(.caption).foregroundStyle(.secondary).truncationMode(.head)
-                                    }.lineLimit(1)
-                                    Spacer()
-                                    Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
-                                }.frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(.vertical, 5)
-                            }.buttonStyle(.bordered).help(path)
-                            Button { store.removeRecent(path) } label: {
-                                Image(systemName: "xmark").font(.caption).foregroundStyle(.secondary)
-                                    .frame(width: 22, height: 22)
+                    }
+                    VStack(spacing: 0) {
+                        ForEach(Array(store.recents.enumerated()), id: \.element) { idx, path in
+                            HStack(spacing: 6) {
+                                Button { store.open(path: path) } label: {
+                                    HStack(spacing: 10) {
+                                        Image(systemName: "folder.fill").foregroundStyle(Color.accentColor)
+                                        VStack(alignment: .leading, spacing: 1) {
+                                            Text(URL(fileURLWithPath: path).lastPathComponent).fontWeight(.medium)
+                                            Text((path as NSString).abbreviatingWithTildeInPath)
+                                                .font(.caption).foregroundStyle(.secondary).truncationMode(.head)
+                                        }.lineLimit(1)
+                                        Spacer()
+                                        Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.horizontal, 12).padding(.vertical, 8)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .help(path)
+                                Button { store.removeRecent(path) } label: {
+                                    Image(systemName: "xmark").font(.caption2).foregroundStyle(.secondary)
+                                        .frame(width: 24, height: 24)
+                                }
+                                .buttonStyle(.plain)
+                                .padding(.trailing, 6)
+                                .help("Remove from Recent Folders")
+                                .accessibilityLabel("Remove \(URL(fileURLWithPath: path).lastPathComponent) from recent folders")
                             }
-                            .buttonStyle(.plain)
-                            .help("Remove from Recent Folders")
-                            .accessibilityLabel("Remove \(URL(fileURLWithPath: path).lastPathComponent) from recent folders")
+                            if idx < store.recents.count - 1 { Divider().padding(.leading, 36) }
                         }
                     }
-                }.frame(maxWidth: 400)
+                    .background(.background.secondary, in: RoundedRectangle(cornerRadius: 10))
+                    .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.quaternary))
+                }
+                .frame(maxWidth: 440)
             }
+
+            Text("⌘O Open Folder  ·  ⌘, Settings")
+                .font(.caption2).foregroundStyle(.tertiary)
         }
     }
 }
@@ -352,12 +400,22 @@ struct ChatView: View {
     }
 }
 
-/// Message field with the reasoning choice and Send/Stop inside one rounded box.
+/// Message field with the model & reasoning choices and Send/Stop inside one rounded box.
 struct Composer: View {
+    @EnvironmentObject var store: Store
     @ObservedObject var tab: ProjectTab
     @Binding var draft: String
     var focused: FocusState<Bool>.Binding
     let submit: () -> Void
+
+    private var selectedModelLabel: String {
+        if let id = tab.selectedModelID,
+           let model = store.installedModel(forID: id) {
+            return model.name
+        }
+        return store.defaultModel?.name ?? "Default"
+    }
+
     var body: some View {
         VStack(spacing: 6) {
             TextField(tab.busy ? "Draft your next message" : "Message \(tab.name)", text: $draft, axis: .vertical)
@@ -365,7 +423,7 @@ struct Composer: View {
                 .focused(focused)
                 .padding(.vertical, 3)
                 .onSubmit(submit).disabled(!tab.ready || tab.loadingConversation)
-            HStack {
+            HStack(spacing: 12) {
                 Menu {
                     Picker("Reasoning", selection: $tab.reasoning) {
                         ForEach(ReasoningLevel.allCases) { Text($0.label).tag($0) }
@@ -378,6 +436,48 @@ struct Composer: View {
                 .help("How long the model thinks before it answers. Higher levels are slower and can help with harder tasks. Applies to your next message in this tab only.")
                 .accessibilityLabel("Reasoning level")
                 .accessibilityValue(tab.reasoning.label)
+
+                if store.defaultModel != nil {
+                    Menu {
+                        Button {
+                            tab.selectedModelID = nil
+                        } label: {
+                            let label = "\(store.defaultModel?.name ?? "Default") (Default)"
+                            if tab.selectedModelID == nil {
+                                Label(label, systemImage: "checkmark")
+                            } else {
+                                Text(label)
+                            }
+                        }
+                        if !store.installedOptionalModels.isEmpty {
+                            Divider()
+                            ForEach(store.installedOptionalModels) { model in
+                                Button {
+                                    tab.selectedModelID = model.directoryName
+                                } label: {
+                                    if tab.selectedModelID == model.directoryName {
+                                        Label(model.name, systemImage: "checkmark")
+                                    } else {
+                                        Text(model.name)
+                                    }
+                                }
+                            }
+                        }
+                        Divider()
+                        Text("Download more MLX models in Settings (⌘,)")
+                    } label: {
+                        Label(selectedModelLabel, systemImage: "cpu")
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .frame(maxWidth: 220, alignment: .leading)
+                    .disabled(!tab.ready || tab.busy || tab.loadingConversation)
+                    .help("Model used for this chat. New chats start with the default model; switching models happens automatically when you send your next message.")
+                    .accessibilityLabel("Chat model")
+                    .accessibilityValue(selectedModelLabel)
+                }
+
                 Spacer()
                 if tab.busy {
                     Button { tab.stop() } label: { Label("Stop", systemImage: "stop.fill") }
@@ -617,6 +717,8 @@ struct PermissionBar: View {
 struct StatusBar: View {
     let tab: ProjectTab?
     @ObservedObject var engine: Engine
+    var activeModelName: String? = nil
+    var switchingModelName: String? = nil
     @State private var headroom = Headroom.sample()
     @State private var performance: InferencePerformance?
     var body: some View {
@@ -642,6 +744,19 @@ struct StatusBar: View {
                 Text("\(gib(headroom.availableBytes)) GiB free")
                     .foregroundStyle(.secondary)
                     .help("Live reclaimable memory headroom")
+            }
+            if let switchingModelName {
+                Divider().frame(height: 12)
+                HStack(spacing: 5) {
+                    ProgressView().controlSize(.mini)
+                    Text("Switching to \(switchingModelName)…").foregroundStyle(.orange)
+                }
+            } else if showMemoryDetails, let activeModelName, engine.state == .ready {
+                Divider().frame(height: 12)
+                Label(activeModelName, systemImage: "cpu")
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1).truncationMode(.middle)
+                    .help("Model currently loaded in the inference engine")
             }
             Spacer(minLength: 8)
             if let tab { ContextIndicator(tab: tab).fixedSize(horizontal: true, vertical: false) }
