@@ -84,4 +84,17 @@ final class UXTests: XCTestCase {
         XCTAssertTrue(ProjectTab.friendlyError(ACPClient.RPCError(description: "agent exited")).contains("disconnected"))
         XCTAssertTrue(ProjectTab.friendlyError(ACPClient.RPCError(description: "agent not running")).contains("Reconnect"))
     }
+
+    func testJSONParserRejectsExcessiveNestingDepth() {
+        let deep = String(repeating: "[", count: 200) + String(repeating: "]", count: 200)
+        XCTAssertNil(JSONParser.parse(Data(deep.utf8)))
+        let ok = String(repeating: "[", count: 10) + "1" + String(repeating: "]", count: 10)
+        XCTAssertNotNil(JSONParser.parse(Data(ok.utf8)))
+    }
+
+    func testCacheUsageSummaryUsesConsistentUnits() {
+        XCTAssertEqual(MocalSettings.usageSummary(usedBytes: 0, limitGiB: 20), "Zero KB / 20 GB")
+        XCTAssertTrue(MocalSettings.usageSummary(usedBytes: 1_073_741_824, limitGiB: 20).hasSuffix("/ 20 GB"))
+        XCTAssertTrue(MocalSettings.usageSummary(usedBytes: 1_073_741_824, limitGiB: 0).hasSuffix("(Unlimited)"))
+    }
 }

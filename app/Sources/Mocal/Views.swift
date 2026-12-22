@@ -298,12 +298,20 @@ struct ChatView: View {
                         .padding(.bottom, row.id != lastID || waitingForReply ? 11 : 0)
                 }
                 if waitingForReply {
-                    TimelineView(.periodic(from: tab.turnStartedAt ?? Date(), by: 1)) { context in
-                        let elapsed = Int(max(0, context.date.timeIntervalSince(tab.turnStartedAt ?? context.date)))
+                    if let started = tab.turnStartedAt {
+                        TimelineView(.periodic(from: started, by: 1)) { context in
+                            let elapsed = Int(max(0, context.date.timeIntervalSince(started)))
+                            HStack(spacing: 8) {
+                                ProgressView().controlSize(.small).accessibilityHidden(true)
+                                Text(elapsed >= 5 ? "Preparing a reply… (\(elapsed)s)" : "Preparing a reply…")
+                                    .monospacedDigit()
+                            }
+                            .font(.callout).foregroundStyle(.secondary)
+                        }
+                    } else {
                         HStack(spacing: 8) {
                             ProgressView().controlSize(.small).accessibilityHidden(true)
-                            Text(elapsed >= 5 ? "Preparing a reply… (\(elapsed)s)" : "Preparing a reply…")
-                                .monospacedDigit()
+                            Text("Preparing a reply…")
                         }
                         .font(.callout).foregroundStyle(.secondary)
                     }
@@ -424,7 +432,7 @@ struct ItemView: View {
                 .frame(maxWidth: .infinity, alignment: .trailing)
                 .accessibilityLabel("You: \(item.text)")
         case .assistant:
-            let codeBlocks = Markdown.blocks(item.text).compactMap { block -> (String, String)? in
+            let codeBlocks: [(String, String)] = live ? [] : Markdown.blocks(item.text).compactMap { block -> (String, String)? in
                 guard case .code(let lang) = block.kind else { return nil }
                 return (lang, String(block.text.characters))
             }

@@ -159,7 +159,7 @@ struct MocalSettings: View {
     static func usageSummary(usedBytes: Int64, limitGiB: Int) -> String {
         let usedText = ByteCountFormatter.string(fromByteCount: usedBytes, countStyle: .binary)
         if limitGiB <= 0 { return "\(usedText) (Unlimited)" }
-        return "\(usedText) / \(limitGiB) GiB"
+        return "\(usedText) / \(limitGiB) GB"
     }
 
     private func path(_ name: String, _ url: URL) -> some View {

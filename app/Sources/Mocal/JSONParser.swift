@@ -18,6 +18,8 @@ enum JSONParser {
     struct Parser {
         let bytes: [UInt8]
         var pos = 0
+        var depth = 0
+        private static let maxDepth = 128
 
         init(data: Data) {
             // One contiguous copy keeps the hot loop fast; per-byte Data indexing
@@ -49,6 +51,9 @@ enum JSONParser {
         }
 
         private mutating func object() throws -> [String: Any] {
+            depth += 1
+            guard depth <= Self.maxDepth else { throw failure() }
+            defer { depth -= 1 }
             pos += 1                                  // consume '{'
             var result: [String: Any] = [:]
             skipWhitespace()
@@ -70,6 +75,9 @@ enum JSONParser {
         }
 
         private mutating func array() throws -> [Any] {
+            depth += 1
+            guard depth <= Self.maxDepth else { throw failure() }
+            defer { depth -= 1 }
             pos += 1                                  // consume '['
             var result: [Any] = []
             skipWhitespace()

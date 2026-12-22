@@ -50,6 +50,10 @@ final class ACPClient: @unchecked Sendable {
         process.standardError = FileHandle.nullDevice
         stdout.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
+            if data.isEmpty {
+                handle.readabilityHandler = nil
+                return
+            }
             guard let self else { return }
             self.queue.async { self.consume(data) }
         }

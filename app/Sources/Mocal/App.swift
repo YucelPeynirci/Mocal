@@ -334,7 +334,6 @@ final class Store: ObservableObject {
         guard !hasBusyTabs else { return false }
         guard await engine.stopForModelChange() else { return false }
         engineNotice = nil
-        if setup == .ready { setup = .checking }
         await startEngine()
         return engine.state == .ready
     }
@@ -352,7 +351,6 @@ final class Store: ObservableObject {
             return false
         }
         if wasRunning {
-            if setup == .ready { setup = .checking }
             await startEngine()
         }
         return true
@@ -365,22 +363,25 @@ final class Store: ObservableObject {
         case .ready where engine.state == .ready: return
         default: break
         }
+        let preserveWorkspace = (setup == .ready && !tabs.isEmpty)
         let memory = Headroom.sample()
         switch Readiness.inference(model: m, availableBytes: memory.availableBytes,
                                    physicalBytes: ProcessInfo.processInfo.physicalMemory,
                                    pressure: memory.pressure) {
         case .criticalPressure:
-            setup = .unavailable("Your Mac is under heavy memory pressure. Close some apps, then try again. The model is already downloaded.")
+            let msg = "Your Mac is under heavy memory pressure. Close some apps, then try again. The model is already downloaded."
+            if preserveWorkspace { engineNotice = msg } else { setup = .unavailable(msg) }
             return
         case .never(let need, let physical):
-            setup = .unavailable("The model needs about \(need >> 30) GiB of memory in use and this Mac has \(physical >> 30) GiB. Its files are downloaded, but running it here is not supported.")
+            let msg = "The model needs about \(need >> 30) GiB of memory in use and this Mac has \(physical >> 30) GiB. Its files are downloaded, but running it here is not supported."
+            if preserveWorkspace { engineNotice = msg } else { setup = .unavailable(msg) }
             return
         case .notNow(let need, let available):
-            setup = .unavailable("Mocal needs about \(need >> 30) GiB of available memory. Your Mac can currently make about \(available >> 30) GiB available. Close some apps, then try again.")
+            let msg = "Mocal needs about \(need >> 30) GiB of available memory. Your Mac can currently make about \(available >> 30) GiB available. Close some apps, then try again."
+            if preserveWorkspace { engineNotice = msg } else { setup = .unavailable(msg) }
             return
         case .ok: break
         }
-        let preserveWorkspace = (setup == .ready && !tabs.isEmpty)
         if !preserveWorkspace { setup = .starting }
         engineNotice = nil
         await engine.start(executable: Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/oxil-server"),

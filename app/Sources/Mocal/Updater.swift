@@ -185,25 +185,27 @@ final class AppUpdater: ObservableObject {
 
                 state = .updating("Verifying v\(release.version.string)…")
                 let expected = try await resolveSHA256(for: release)
-                let actual = try UpdaterLogic.sha256Hex(of: zipURL)
-                guard actual == expected else {
-                    throw UpdateError("Update checksum verification failed.")
-                }
-
                 let unpacked = stage.appendingPathComponent("unpacked", isDirectory: true)
-                try fm.createDirectory(at: unpacked, withIntermediateDirectories: true)
-                try runTool("/usr/bin/ditto", ["-x", "-k", zipURL.path, unpacked.path])
-                let newApp = unpacked.appendingPathComponent("Mocal.app", isDirectory: true)
-                guard fm.fileExists(atPath: newApp.path) else {
-                    throw UpdateError("Update archive is missing Mocal.app.")
-                }
-                try runTool("/usr/bin/codesign", ["--verify", "--deep", "--strict", newApp.path])
-                let infoURL = newApp.appendingPathComponent("Contents/Info.plist")
-                let plistData = try Data(contentsOf: infoURL)
-                guard let plist = try PropertyListSerialization.propertyList(from: plistData, format: nil) as? [String: Any],
-                      (plist["CFBundleIdentifier"] as? String) == "org.mocal.app" else {
-                    throw UpdateError("Unexpected application bundle identifier.")
-                }
+                let newApp = try await Task.detached(priority: .userInitiated) {
+                    let actual = try UpdaterLogic.sha256Hex(of: zipURL)
+                    guard actual == expected else {
+                        throw UpdateError("Update checksum verification failed.")
+                    }
+                    try FileManager.default.createDirectory(at: unpacked, withIntermediateDirectories: true)
+                    try Self.runTool("/usr/bin/ditto", ["-x", "-k", zipURL.path, unpacked.path])
+                    let app = unpacked.appendingPathComponent("Mocal.app", isDirectory: true)
+                    guard FileManager.default.fileExists(atPath: app.path) else {
+                        throw UpdateError("Update archive is missing Mocal.app.")
+                    }
+                    try Self.runTool("/usr/bin/codesign", ["--verify", "--deep", "--strict", app.path])
+                    let infoURL = app.appendingPathComponent("Contents/Info.plist")
+                    let plistData = try Data(contentsOf: infoURL)
+                    guard let plist = try PropertyListSerialization.propertyList(from: plistData, format: nil) as? [String: Any],
+                          (plist["CFBundleIdentifier"] as? String) == "org.mocal.app" else {
+                        throw UpdateError("Unexpected application bundle identifier.")
+                    }
+                    return app
+                }.value
 
                 let target = installTargetURL()
                 try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -261,7 +263,7 @@ final class AppUpdater: ObservableObject {
             .appendingPathComponent("Applications/Mocal.app", isDirectory: true)
     }
 
-    private func runTool(_ path: String, _ args: [String]) throws {
+    private nonisolated static func runTool(_ path: String, _ args: [String]) throws {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: path)
         p.arguments = args
