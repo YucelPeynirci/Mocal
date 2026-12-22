@@ -90,14 +90,19 @@ enum Markdown {
         return blocks
     }
 
-    /// No images, no scripts-by-link: model output is untrusted.
+    /// No images, no scripts-by-link: model output is untrusted. Ranges are
+    /// collected first so the mutation never happens while iterating the runs.
     static func sanitize(_ text: inout AttributedString) {
+        var images: [Range<AttributedString.Index>] = []
+        var links: [Range<AttributedString.Index>] = []
         for run in text.runs {
-            if run.imageURL != nil { text[run.range].imageURL = nil }
+            if run.imageURL != nil { images.append(run.range) }
             if let url = run.link, !["http", "https", "mailto"].contains(url.scheme?.lowercased() ?? "") {
-                text[run.range].link = nil
+                links.append(run.range)
             }
         }
+        for range in images { text[range].imageURL = nil }
+        for range in links { text[range].link = nil }
     }
 }
 
@@ -157,18 +162,21 @@ extension Markdown {
             case .table:
                 let columns = block.rows.map(\.count).max() ?? 0
                 var widths = [CGFloat](repeating: 0, count: columns)
-                for (r, row) in block.rows.enumerated() {
+                let cells: [[NSAttributedString]] = block.rows.enumerated().map { r, row in
+                    row.map { inline($0, font: r == 0 ? .boldSystemFont(ofSize: bodySize) : body) }
+                }
+                for row in cells {
                     for (c, cell) in row.enumerated() {
-                        widths[c] = max(widths[c], inline(cell, font: r == 0 ? .boldSystemFont(ofSize: bodySize) : body).size().width)
+                        widths[c] = max(widths[c], cell.size().width)
                     }
                 }
                 var location: CGFloat = 0
                 style.tabStops = widths.dropLast().map { width in location += width + 24; return NSTextTab(textAlignment: .left, location: location) }
                 style.paragraphSpacing = 2
-                for (r, row) in block.rows.enumerated() {
+                for (r, row) in cells.enumerated() {
                     for (c, cell) in row.enumerated() {
                         if c > 0 { piece.append(NSAttributedString(string: "\t", attributes: [.font: body])) }
-                        piece.append(inline(cell, font: r == 0 ? .boldSystemFont(ofSize: bodySize) : body))
+                        piece.append(cell)
                     }
                     if r < block.rows.count - 1 { piece.append(NSAttributedString(string: "\n", attributes: [.font: body])) }
                 }
@@ -209,6 +217,10 @@ struct SelectableText: NSViewRepresentable {
         view.drawsBackground = false
         view.textContainerInset = .zero
         view.textContainer?.lineFragmentPadding = 0
+        // The container is sized explicitly (sizeThatFits/height(for:)); tracking the
+        // text view would clip content while LazyVStack recycles rows mid-stream.
+        view.textContainer?.widthTracksTextView = false
+        view.textContainer?.heightTracksTextView = false
         view.isVerticallyResizable = false
         view.isHorizontallyResizable = false
         view.setContentHuggingPriority(.defaultLow, for: .horizontal)

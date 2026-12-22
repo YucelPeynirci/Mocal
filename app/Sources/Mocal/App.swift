@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import Combine
 
 /// Mocal is one window: closing it quits the app (after asking), so the model
 /// engine and agents never keep running unseen in the background.
@@ -136,6 +137,12 @@ final class Store: ObservableObject {
     @Published private(set) var selectedModel: Manifest.Model?
     private var switchingModel = false
     private var downloadTask: Task<Void, Never>?
+    private var busyCancellables: [UUID: AnyCancellable] = [:]
+    private var quitObserver: NSObjectProtocol?
+
+    deinit {
+        if let quitObserver { NotificationCenter.default.removeObserver(quitObserver) }
+    }
 
     var hasBusyTabs: Bool { tabs.contains(where: \.busy) }
     var selectedTab: ProjectTab? { tabs.first(where: { $0.id == selection }) }
@@ -159,6 +166,9 @@ final class Store: ObservableObject {
             switch self.setup { case .downloading, .verifying: downloading = true; default: break }
             return (self.tabs.filter(\.busy).count, downloading)
         }
+        quitObserver = NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.tabs.forEach { $0.close() }; self?.engine.stop() }
+        }
         engine.onUnexpectedExit = { [weak self] in
             guard let self else { return }
             if self.setup == .ready && !self.tabs.isEmpty {
@@ -166,9 +176,6 @@ final class Store: ObservableObject {
             } else {
                 self.setup = .unavailable("The model stopped. Try again to restart it and continue your conversation.")
             }
-        }
-        NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.tabs.forEach { $0.close() }; self?.engine.stop() }
         }
         // Terminal-style quits (kill, logout) skip willTerminate; stop children first.
         signal(SIGPIPE, SIG_IGN)
@@ -463,11 +470,13 @@ final class Store: ObservableObject {
 
     private func add(_ url: URL, save: Bool) {
         if let existing = tabs.first(where: { $0.folder == url }) { selection = existing.id; return }
-        let tab = ProjectTab(folder: url, settings: { [unowned self] in
-            var s = self.settings
-            s.prefillBaselineTps = self.engine.prefillBaselineTps()
+        let tab = ProjectTab(folder: url, settings: { [weak self] in
+            var s = self?.settings ?? AgentSettings.resolve()
+            s.prefillBaselineTps = self?.engine.prefillBaselineTps()
             return s
         })
+        // Keep UpdateBanner's canInstall and other Store-driven UI live with tab.busy.
+        busyCancellables[tab.id] = tab.$busy.sink { [weak self] _ in self?.objectWillChange.send() }
         tabs.append(tab)
         selection = tab.id
         if save {
@@ -479,6 +488,7 @@ final class Store: ObservableObject {
 
     func close(_ tab: ProjectTab) {
         tab.close()
+        busyCancellables.removeValue(forKey: tab.id)
         tabs.removeAll { $0.id == tab.id }
         if selection == tab.id { selection = tabs.last?.id }
         persistTabs()

@@ -236,7 +236,7 @@ final class ProjectTab: ObservableObject, Identifiable {
                 result.append(.init(kind: .notice, text: "Stopped"))
             } else { result.append(item) }
         }
-        if result != items { items = result }
+        if result != items { items = result; invalidate() }
     }
 
     func flushStream() {
@@ -318,6 +318,7 @@ final class ProjectTab: ObservableObject, Identifiable {
             connection.terminate()
             client = nil
             sessionID = preferredSession
+            dropStream()
             items = previousItems
             invalidate()
             needsReconnect = true

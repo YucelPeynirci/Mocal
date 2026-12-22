@@ -334,7 +334,8 @@ struct ChatView: View {
         .onChange(of: tab.contentVersion) { _, _ in if !scroll.pinned { unseen = true } }
         .onChange(of: scroll.pinned) { _, pinned in if pinned { unseen = false } }
         .onChange(of: tab.sendCount) { _, _ in scroll.pin() }
-        .onChange(of: tab.conversationCount) { _, _ in scroll.pin() }
+        .onChange(of: tab.conversationCount) { _, _ in scroll.pin() }   // fresh conversation: pinned at the end
+        .onAppear { scroll.pin() }        // initial load: pinned at the bottom
     }
 
     private func toggle(_ id: UUID) {
@@ -687,7 +688,7 @@ struct ContextIndicator: View {
         }
         .menuStyle(.borderlessButton)
         .foregroundStyle(tab.context?.compacting == true ? Color.orange : Color.secondary)
-        .disabled(!tab.ready || tab.busy || tab.loadingConversation || tab.contextChoices.isEmpty)
+        .disabled(!tab.ready || tab.busy || tab.loadingConversation)
         .help("Tokens in this chat's context and the window the agent works within. Older messages are summarized when the window fills, so a smaller window summarizes earlier and keeps long chats fast. Auto uses the engine's limit and also summarizes early when it measures that the long context slowed the model down; Maximum uses only the engine's limit\(max.map { " (\(Self.short($0)))" } ?? ""). A new choice applies to your next message in this tab. “~” marks a count estimated after summarizing.")
         .accessibilityLabel(text)
     }
@@ -867,7 +868,9 @@ struct UpdateBanner: View {
 final class ScrollState: ObservableObject {
     @Published private(set) var pinned = true
     private weak var scrollView: NSScrollView?
+    private weak var observedDocument: NSView?
     private var observers: [NSObjectProtocol] = []
+    private var documentObserver: NSObjectProtocol?
     private var dragging = false
     private var programmatic = false
     private static let slack: CGFloat = 24
@@ -879,7 +882,6 @@ final class ScrollState: ObservableObject {
         let clip = view.contentView
         clip.postsBoundsChangedNotifications = true
         clip.postsFrameChangedNotifications = true
-        view.documentView?.postsFrameChangedNotifications = true
         let center = NotificationCenter.default
         func observe(_ name: Notification.Name, _ object: Any?, _ action: @escaping @MainActor (ScrollState) -> Void) {
             observers.append(center.addObserver(forName: name, object: object, queue: .main) { [weak self] _ in
@@ -888,18 +890,37 @@ final class ScrollState: ObservableObject {
         }
         observe(NSView.boundsDidChangeNotification, clip) { $0.boundsChanged() }
         observe(NSView.frameDidChangeNotification, clip) { $0.contentChanged() }
-        if let document = view.documentView { observe(NSView.frameDidChangeNotification, document) { $0.contentChanged() } }
         observe(NSScrollView.willStartLiveScrollNotification, view) { $0.dragging = true }
         observe(NSScrollView.didEndLiveScrollNotification, view) { $0.dragging = false; $0.boundsChanged() }
+        observeDocument()
         if pinned { scrollToEnd() }
+    }
+
+    /// SwiftUI replaces the documentView when content changes; re-register only
+    /// when it actually changed, so frame notifications keep driving `contentChanged`.
+    private func observeDocument() {
+        guard let document = scrollView?.documentView, document !== observedDocument else { return }
+        if let documentObserver { NotificationCenter.default.removeObserver(documentObserver) }
+        documentObserver = nil
+        observedDocument = document
+        document.postsFrameChangedNotifications = true
+        documentObserver = NotificationCenter.default.addObserver(forName: NSView.frameDidChangeNotification, object: document, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.contentChanged() }
+        }
     }
 
     private func detach() {
         observers.forEach(NotificationCenter.default.removeObserver)
         observers = []
+        if let documentObserver { NotificationCenter.default.removeObserver(documentObserver) }
+        documentObserver = nil
+        observedDocument = nil
     }
 
-    deinit { observers.forEach(NotificationCenter.default.removeObserver) }
+    deinit {
+        observers.forEach(NotificationCenter.default.removeObserver)
+        if let documentObserver { NotificationCenter.default.removeObserver(documentObserver) }
+    }
 
     /// Jump to the end and follow new content from now on.
     func pin() {
@@ -925,6 +946,7 @@ final class ScrollState: ObservableObject {
 
     /// Content or window size changed: stay at the end if that is where the reader was.
     private func contentChanged() {
+        observeDocument()
         if pinned && !dragging { scrollToEnd() }
     }
 
