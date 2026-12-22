@@ -113,6 +113,12 @@ func contextLabel(_ c: ContextUsage?) -> String {
     return "Context: \(c.estimated ? "~" : "")\(f(c.used)) / \(f(c.size)) tokens"
 }
 
+/// The context window choice of one tab. `auto` uses the engine's limit and also lets the
+/// agent compact early when it measures that the long context itself slowed the model down.
+enum ContextChoice: Hashable {
+    case auto, maximum, tokens(UInt64)
+}
+
 /// One project tab: one agent process, one ACP session.
 @MainActor
 final class ProjectTab: ObservableObject, Identifiable {
@@ -148,10 +154,10 @@ final class ProjectTab: ObservableObject, Identifiable {
     /// Groups the user opened (they stay open while the chat changes).
     @Published var expanded: Set<UUID> = []
     private var appliedReasoning: ReasoningLevel = .low
-    /// Context window chosen in the status bar; `nil` = the engine's maximum.
+    /// Context window chosen in the status bar (default: Auto).
     /// Takes effect with the next message of this tab (new agent process, same conversation).
-    @Published var contextLimit: UInt64?
-    private var appliedContextLimit: UInt64?
+    @Published var contextChoice: ContextChoice = .auto
+    private var appliedContextChoice: ContextChoice = .auto
     /// Window choices offered for this engine: sensible steps below its real limit, then the maximum.
     var contextChoices: [UInt64] {
         guard let max = settings().contextWindow else { return [] }
@@ -254,7 +260,7 @@ final class ProjectTab: ObservableObject, Identifiable {
         guard client == nil else { return }
         let connection: ACPClient
         do {
-            connection = try settings().launch(folder: folder, reasoning: reasoning, contextLimit: contextLimit)
+            connection = try settings().launch(folder: folder, reasoning: reasoning, contextChoice: contextChoice)
         } catch {
             needsReconnect = true
             return
@@ -264,7 +270,7 @@ final class ProjectTab: ObservableObject, Identifiable {
         if needsReconnect { dropStream(); items = []; context = nil; conversationCount += 1; invalidate() }
         needsReconnect = false
         appliedReasoning = reasoning
-        appliedContextLimit = contextLimit
+        appliedContextChoice = contextChoice
         client = connection
         attach(connection)
         do {
@@ -318,8 +324,8 @@ final class ProjectTab: ObservableObject, Identifiable {
     private func applyReasoning() async throws {
         guard let old = client, let current = sessionID else { return }
         let level = reasoning
-        let limit = contextLimit
-        let fresh = try settings().launch(folder: folder, reasoning: level, contextLimit: limit)
+        let choice = contextChoice
+        let fresh = try settings().launch(folder: folder, reasoning: level, contextChoice: choice)
         do {
             try await fresh.initialize()
             var id = current
@@ -330,14 +336,14 @@ final class ProjectTab: ObservableObject, Identifiable {
             client = fresh
             sessionID = id
             appliedReasoning = level
-            appliedContextLimit = limit
+            appliedContextChoice = choice
             context = nil
             attach(fresh)
             old.terminate()
         } catch {
             fresh.terminate()
             reasoning = appliedReasoning
-            contextLimit = appliedContextLimit
+            contextChoice = appliedContextChoice
             throw error
         }
     }
@@ -400,7 +406,7 @@ final class ProjectTab: ObservableObject, Identifiable {
         busy = true
         Task {
             do {
-                if reasoning != appliedReasoning || contextLimit != appliedContextLimit { try await applyReasoning() }
+                if reasoning != appliedReasoning || contextChoice != appliedContextChoice { try await applyReasoning() }
                 guard !stopRequested, let client, let sessionID else {
                     if stopRequested {
                         items.append(.init(kind: .notice, text: "Stopped"))
@@ -525,11 +531,19 @@ struct AgentSettings {
     /// Writes a minimal config (local endpoint, nothing else) and starts the
     /// agent in `--guarded` mode: reads inside the project are free, anything
     /// else asks.
-    func launch(folder: URL, reasoning: ReasoningLevel = .low, contextLimit: UInt64? = nil) throws -> ACPClient {
+    func launch(folder: URL, reasoning: ReasoningLevel = .low, contextChoice: ContextChoice = .auto) throws -> ACPClient {
         // One read-only config per level and window, so tabs with different choices never share a file.
         // Conversations stay in the shared data directory.
-        let effective = contextWindow.map { max(min(contextLimit ?? $0, $0), 1) }
-        let suffix = effective.map { $0 == contextWindow ? "" : "-\($0)" } ?? ""
+        var limit = contextWindow
+        var adaptive = false
+        var suffix = ""
+        switch contextChoice {
+        case .auto: adaptive = true; suffix = "-auto"
+        case .maximum: break
+        case .tokens(let n): limit = contextWindow.map { max(min(n, $0), 1) }; suffix = "-\(n)"
+        }
+        let effective = limit
+        if effective == nil { suffix = "" }   // no known engine limit: nothing to size or adapt
         let configDir = dataDir.appendingPathComponent("config-\(reasoning.rawValue)\(suffix)", isDirectory: true)
         try FileManager.default.createDirectory(at: configDir, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
@@ -542,7 +556,7 @@ struct AgentSettings {
         Ask before changing system settings or adding dependencies. To look at another folder, open it with the read, grep or list_dir tools using its full path; the shell cannot reach it. If a shell command is blocked, use project tools or installed tools. When something must run outside the sandbox, explain what the user can run.
         """
         try policy.write(to: configDir.appendingPathComponent("mocal.md"), atomically: true, encoding: .utf8)
-        let window = effective.map { "compact_enabled = true\ncontext_window = \($0)\n" } ?? ""
+        let window = effective.map { "compact_enabled = true\ncompact_on_slowdown = \(adaptive)\ncontext_window = \($0)\n" } ?? ""
         let config = """
         provider = "local"
         model = "\(model)"

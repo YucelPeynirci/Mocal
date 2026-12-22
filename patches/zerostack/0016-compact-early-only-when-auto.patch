@@ -1,0 +1,51 @@
+diff --git a/src/config/load.rs b/src/config/load.rs
+index 807c5f5..457d990 100644
+--- a/src/config/load.rs
++++ b/src/config/load.rs
+@@ -167,6 +167,7 @@ fn rich_default_config() -> Config {
+         model: Some(CompactString::new("deepseek-v4-pro")),
+         max_tokens: Some(16384),
+         compact_enabled: Some(false),
++        compact_on_slowdown: None,
+         max_text_file_size: Some(1_048_576),
+         edit_system: Some(EditSystem::Similarity),
+         default_permission_mode: Some("standard".to_string()),
+diff --git a/src/config/mod.rs b/src/config/mod.rs
+index 3e749d1..b34ac90 100644
+--- a/src/config/mod.rs
++++ b/src/config/mod.rs
+@@ -84,6 +84,10 @@ pub struct Config {
+     // --- End subagent limits ---
+     #[serde(skip_serializing_if = "Option::is_none")]
+     pub compact_enabled: Option<bool>,
++    /// ACP only: also compact early when repeated slow prefills show the
++    /// context itself slowed the model down. Needs `compact_enabled`; default off.
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub compact_on_slowdown: Option<bool>,
+     /// Opt-in mid-turn compaction threshold, as a fraction of the context
+     /// window (0.0–1.0) of real provider prompt pressure. `None` (default)
+     /// disables mid-turn compaction entirely; the agent only compacts between
+@@ -397,6 +401,10 @@ impl Config {
+         self.extra_body.clone()
+     }
+ 
++    pub fn resolve_compact_on_slowdown(&self) -> bool {
++        self.resolve_compact_enabled() && self.compact_on_slowdown.unwrap_or(false)
++    }
++
+     pub fn resolve_compact_enabled(&self) -> bool {
+         self.compact_enabled.unwrap_or(false)
+     }
+diff --git a/src/extras/acp/mod.rs b/src/extras/acp/mod.rs
+index f0bbb28..25cc66c 100644
+--- a/src/extras/acp/mod.rs
++++ b/src/extras/acp/mod.rs
+@@ -1779,7 +1779,7 @@ async fn maybe_compact_acp(
+             return;
+         }
+         let near_limit = effective > trigger;
+-        if !near_limit && sess.slow_prefills < EARLY_SLOW_CALLS {
++        if !near_limit && (!state.cfg.resolve_compact_on_slowdown() || sess.slow_prefills < EARLY_SLOW_CALLS) {
+             return;
+         }
+         let cut_idx = select_acp_compaction_cut(&sess.messages, keep_recent);

@@ -11,11 +11,11 @@ stub = subprocess.Popen([sys.executable, "-I", os.path.join(here, "support", "st
                         stderr=open(os.environ.get("STUBLOG", os.devnull), "w"))
 time.sleep(1)
 
-def run(window, keep=200):
+def run(window, keep=200, adaptive=True):
     root = tempfile.mkdtemp()
     cfg = os.path.join(root, "cfg"); data = os.path.join(root, "data"); proj = os.path.join(root, "proj")
     for d in (cfg, data, proj): os.makedirs(d)
-    extra = f"compact_enabled = true\ncontext_window = {window}\nreserve_tokens = 100\nkeep_recent_tokens = {keep}\n" if window else ""
+    extra = f"compact_enabled = true\ncompact_on_slowdown = {str(adaptive).lower()}\ncontext_window = {window}\nreserve_tokens = 100\nkeep_recent_tokens = {keep}\n" if window else ""
     open(os.path.join(cfg, "config.toml"), "w").write(f'''provider = "local"
 model = "stub"
 reasoning = "off"
@@ -105,6 +105,12 @@ try:
     # C: large prompt and cold first token on consecutive turns: compacts once, then cools down.
     ph = phases_of("", 4)
     check("measured slow large context compacts early, once", ph.count("compacting") == 1 and "estimated" in ph, ph)
+    # D: same slow large context, but without the Auto flag: only the real limit compacts.
+    p, say = run(1_048_576, 2000, adaptive=False)
+    ph = []
+    for i in range(4): ph += [x[2] for x in usage(say("count? " + big))]
+    p.kill()
+    check("without Auto a slow large context is not compacted early", "compacting" not in ph, ph)
 finally:
     stub.kill()
 sys.exit(0 if ok else 1)

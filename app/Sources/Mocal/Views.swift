@@ -546,9 +546,10 @@ struct ContextIndicator: View {
         let text = contextLabel(tab.context)
         let max = tab.context?.size
         Menu {
-            Picker("Context window", selection: $tab.contextLimit) {
-                ForEach(tab.contextChoices, id: \.self) { Text(Self.short($0)).tag(UInt64?.some($0)) }
-                Text("Maximum").tag(UInt64?.none)
+            Picker("Context window", selection: $tab.contextChoice) {
+                Text("Auto").tag(ContextChoice.auto)
+                ForEach(tab.contextChoices, id: \.self) { Text(Self.short($0)).tag(ContextChoice.tokens($0)) }
+                Text("Maximum").tag(ContextChoice.maximum)
             }.pickerStyle(.inline)
         } label: {
             Label(text, systemImage: tab.context?.compacting == true ? "arrow.triangle.2.circlepath" : "text.alignleft")
@@ -556,7 +557,7 @@ struct ContextIndicator: View {
         .menuStyle(.borderlessButton)
         .foregroundStyle(tab.context?.compacting == true ? Color.orange : Color.secondary)
         .disabled(!tab.ready || tab.busy || tab.contextChoices.isEmpty)
-        .help("Tokens in this chat's context and the window the agent works within. Older messages are summarized when the window fills, so a smaller window summarizes earlier and keeps long chats fast; Maximum uses the engine's limit\(max.map { " (\(Self.short($0)))" } ?? ""). A new choice applies to your next message in this tab. “~” marks a count estimated after summarizing; “unknown” means the agent has not reported yet.")
+        .help("Tokens in this chat's context and the window the agent works within. Older messages are summarized when the window fills, so a smaller window summarizes earlier and keeps long chats fast. Auto uses the engine's limit and also summarizes early when it measures that the long context slowed the model down; Maximum uses only the engine's limit\(max.map { " (\(Self.short($0)))" } ?? ""). A new choice applies to your next message in this tab. “~” marks a count estimated after summarizing; “unknown” means the agent has not reported yet.")
         .accessibilityLabel(text)
     }
     static func short(_ n: UInt64) -> String { n >= 1_048_576 ? "\(n / 1_048_576)M tokens" : "\(n / 1024)K tokens" }

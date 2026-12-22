@@ -182,10 +182,18 @@ final class ContextUsageTests: XCTestCase {
         XCTAssertFalse(plain.contains("compact_enabled"))
         settings.contextWindow = 262_144
         _ = try? settings.launch(folder: root)
-        let sized = try String(contentsOf: file, encoding: .utf8)
+        let sized = try String(contentsOf: root.appendingPathComponent("config-low-auto/config.toml"), encoding: .utf8)
         XCTAssertTrue(sized.contains("context_window = 262144"))
         XCTAssertTrue(sized.contains("compact_enabled = true"))
         XCTAssertFalse(sized.contains("reserve_tokens"), "native thresholds stay at the agent's defaults")
+        XCTAssertTrue(sized.contains("compact_on_slowdown = true"), "Auto adapts to measured slowdowns")
+        _ = try? settings.launch(folder: root, contextChoice: .maximum)
+        let max = try String(contentsOf: file, encoding: .utf8)
+        XCTAssertTrue(max.contains("compact_on_slowdown = false"))
+        XCTAssertTrue(max.contains("context_window = 262144"))
+        _ = try? settings.launch(folder: root, contextChoice: .tokens(65_536))
+        let fixed = try String(contentsOf: root.appendingPathComponent("config-low-65536/config.toml"), encoding: .utf8)
+        XCTAssertTrue(fixed.contains("context_window = 65536") && fixed.contains("compact_on_slowdown = false"))
     }
 }
 
