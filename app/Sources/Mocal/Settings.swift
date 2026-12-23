@@ -85,7 +85,7 @@ struct MocalSettings: View {
                         Text("Mocal").font(.title3.weight(.semibold))
                         Text("Version v\(UpdaterLogic.currentVersion().string)")
                             .font(.callout).foregroundStyle(.secondary)
-                        Text("Local AI assistant for Apple Silicon · GPL-3.0-only")
+                        Text("Local AI for your Mac. · GPL-3.0-only")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }

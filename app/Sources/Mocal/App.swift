@@ -75,7 +75,7 @@ struct MocalApp: App {
     @StateObject private var store = Store()
     var body: some Scene {
         WindowGroup("Mocal") {
-            ContentView().environmentObject(store).frame(minWidth: 640, minHeight: 440)
+            ContentView().environmentObject(store).tint(Color(red: 0.322, green: 0.549, blue: 0.922)).frame(minWidth: 640, minHeight: 440)
                 .background(CloseAsksToQuit())
         }
         .commands {

@@ -5,7 +5,8 @@
 <h1 align="center">Mocal</h1>
 
 <p align="center">
-  <strong>A private, native local AI coding agent for Apple Silicon Macs.</strong><br>
+  <strong>Local AI for your Mac.</strong><br>
+  A private, native local AI coding agent for Apple Silicon.<br>
   Open any folder to explain code, edit files, and run tests—powered by a local 35B MoE model that adapts to your Mac’s live memory.
 </p>
 
