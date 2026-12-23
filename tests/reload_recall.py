@@ -29,7 +29,7 @@ engine = None
 def start_engine():
     global engine
     engine = subprocess.Popen([oxil, "--model-dir", model, "--host", "127.0.0.1", "--port", port, "--ssd-cache-dir", cache,
-                               "--vision", "off", "--idle-unload-secs", "0"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                               "--vision", "off"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     for _ in range(120):
         try: urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2); return
         except Exception: time.sleep(2)

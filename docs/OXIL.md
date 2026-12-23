@@ -1,10 +1,32 @@
 # Oxil integration
 
-**Benchmark conditions.** The project owner confirmed that the historical in-house benchmarks reported here ran with macOS Low Power Mode enabled.
+**Benchmark conditions.** The project owner confirmed that the historical in-house benchmarks reported below ran with macOS Low Power Mode enabled.
 
-Pinned to upstream commit `d34a8c4ea5591e667163952da41b6056cf6f939f` (v0.1.7, Apache-2.0); `scripts/build-oxil.sh` applies `patches/oxil/`.
+Pinned to upstream commit `b922bbdbd940e6fa19aac2b70430e2900ade09ac` (v0.2.6, Apache-2.0); `scripts/build-oxil.sh` applies `patches/oxil/`.
 
-## What upstream already has (reused, not rewritten)
+## v0.2.6 upgrade (clean reset from legacy v0.1.7 patches)
+
+Upgraded from v0.1.7 (`d34a8c4ea`) to v0.2.6 (`b922bbdbd`), dropping all 18 legacy v0.1.7 bugfix/workaround patches and keeping only two minimal patches to satisfy Mocal's criteria:
+
+- **What upstream v0.2.6 now provides natively:** Direct Metal 3/4 + NAX decode and prefill, continuous batching (`B=1..32`), `WaitingPrefix` coalescing, live `host_statistics64` headroom sampling (`free_ram_headroom_bytes`), macOS kernel VM pressure sampling, lazy `VisionTower` eviction, mid-prefill pressure checks, SSE drop-cancellation, and `MTLResidencySet` cleanup.
+- **Patch `0001-live-headroom-and-swap-policy.patch`:** Keeps `MLX_METAL_FAST_SYNCH` off by default so our macOS 14.0-targeted `libmlx` (which omits Metal 3.2 `fence_wait`) works out of the box; applies uniform live-headroom thresholds (`4 GiB` Soft / `2 GiB` Hard) across all Mac RAM sizes; escalates macOS kernel `Warn` (`>= 2`) to at least `Soft` and `Critical` (`>= 4`) to `Hard` regardless of Oxil's own footprint ratio; adds the secondary swap-growth policy (`swap > 1 GiB` and `>= 64 MiB` growth latched for 2 s -> at least `Soft`).
+- **Patch `0002-in-generation-idle-relief-and-telemetry-flush.patch`:** Adds a throttled (250 ms) bounded in-generation relief ladder (`ReliefLadder`: CacheFlush -> RamChunks -> MediaCache -> VisionTower -> IdleSlots -> Checkpoints, never touching active KV/GDN, aborting with retryable HTTP 503 only after 3 consecutive `Hard` readings once non-active tiers are exhausted); checks idle pressure every 5 s with bounded non-active release and no idle reloads; flushes `telemetry.jsonl` per completed turn so Mocal's status bar and Auto-context `bestPrefillTps` stay live.
+
+### v0.2.6 verification
+
+- **Build & unit tests:** Clean apply on `b922bbdbd`; `oxil-server` builds with `MACOSX_DEPLOYMENT_TARGET=14.0` against bundled MLX 0.32.5 (`minos 14.0`, `status=ok runtime=0.32.5 compiled=0.32.5`). `cargo test --release --locked -p oxil-engine -p oxil-server --lib` passes 48 + 32 = 80 tests.
+- **Real-model check** (`Mac18,5`, Apple M6 12-core GPU, 32 GiB RAM, macOS 27.2.1 `26B131`, AC Power, Low Power Mode on; `Qwen4-35B-A3B-oQ3e-mtp`, TQ4 KV, mmap PLE, lazy vision, MTP enabled, Direct Metal 4 NAX, all 256 experts resident, ~16.17 GiB physical footprint, no competing active load):
+  - Startup ready in ~5.3–6.0 s (`decode_backend=direct-metal4-nax`, `max_context_tokens=1048576`).
+  - Single-turn completion: `359.6 ms` TTFT, `38.39 tok/s` decode, immediate `telemetry.jsonl` flush verified.
+  - 2-way concurrent batching: `25.18 tok/s` and `29.72 tok/s` simultaneously (~`54.9 tok/s` aggregate).
+  - 6 s idle timer wakeup and post-idle completion passed cleanly.
+- **Open:** Sustained real Warn/Hard contention and MoE expert-slot offloading (not present in upstream v0.2.6 Direct Metal 4) remain unverified on v0.2.6.
+
+---
+
+## Historical v0.1.7 notes (archived for reference)
+
+### What upstream already has (reused, not rewritten)
 
 `reclaim_memory` releases resources in ascending order of disruption and stops at the first step that restores the target: Metal cache and SSD handles, RAM cache chunks, vision caches, vision tower, rewind checkpoints, idle LRU sessions, and as a last resort the active slot. Admission is rejected only at Hard. Restoration is lazy and on demand (sessions, vision tower reload when used), so nothing is proactively reloaded and eviction/reload oscillation cannot be driven by the controller.
 

@@ -47,9 +47,7 @@ final class Engine: ObservableObject {
             let args = ["--model-dir", modelDir.path, "--host", "127.0.0.1", "--port", "\(port)",
                         "--ssd-cache-dir", cacheDir.path,
                         "--ssd-max-gb", "\(clampedLimit)",
-                        "--vision", "lazy",
-                        // No fixed idle timer: idle memory is released only under pressure (Oxil 0005).
-                        "--idle-unload-secs", "0"]
+                        "--vision", "lazy"]
             p.arguments = args
             p.standardOutput = FileHandle.nullDevice
             p.standardError = FileHandle.nullDevice

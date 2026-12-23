@@ -10,11 +10,11 @@ Checked 2026-12-17 against upstream default branches. Sources were built and run
 - **Gap:** ACP sessions are held in memory only. They are not written to the sessions directory, and a restart loses them. The "session resume" and "recover from backend failure without losing sessions" TODO items therefore need either an upstream change or the TUI persistence path.
 - **Open:** in the default permission mode a `bash` tool call ran without any `session/request_permission` request. Permission behaviour, cancellation and project isolation are not yet verified and need a dedicated test.
 
-## Oxil (v0.1.7, Apache-2.0)
+## Oxil (v0.2.6, Apache-2.0; originally checked at v0.1.7)
 
-- Targets `Qwen4-35B-A3B` only (MoE, 256 experts), served over an OpenAI-compatible HTTP API with a 4-slot hot session pool. This is a single-architecture engine.
-- **Gap (resource policy):** the memory guard compares the process's own footprint against a static ceiling derived from installed memory. It does not read macOS memory pressure, reclaimable memory or swap growth, and it does not release experts under pressure. The PLE mmap offload is chosen at startup, not adapted at run time. The live-headroom and expert-offload TODO items need backend work.
-- **Gap (installation):** the build links `libmlx` found via Homebrew or `MLX_DIR`, and the README install path uses Homebrew. A bundled `libmlx` is required for the unprivileged-install requirement.
+- Upgraded from v0.1.7 to v0.2.6 (`b922bbdbd940e6fa19aac2b70430e2900ade09ac`). Upstream now includes Direct Metal 3/4 + NAX decode/prefill, continuous batching (`B=1..32`), live `host_statistics64` headroom and kernel VM pressure checks, lazy vision eviction, and SSE drop-cancellation.
+- **Remaining Mocal patches (`patches/oxil/0001..0002`):** Uniform headroom thresholds independent of installed RAM tiers, unconditional kernel Warn/Critical escalation, secondary swap-growth (> 1 GiB) policy, macOS 14.0 MLX compatibility (`MLX_METAL_FAST_SYNCH` left default-off), bounded in-generation & idle relief ladder, and per-turn `telemetry.jsonl` flush.
+- **Gap (installation):** Upstream builds against Homebrew `libmlx` or `MLX_DIR`; Mocal bundles its own macOS 14.0-targeted `libmlx` via `scripts/build-mlx.sh` and `scripts/package-app.sh`.
 
 ## Model licenses
 
