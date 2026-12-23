@@ -681,18 +681,25 @@ struct OutputBox: View {
 struct PermissionBar: View {
     @ObservedObject var tab: ProjectTab
     let request: ACPClient.PermissionRequest
+    /// A command that leaves the shell sandbox: shown in red, asked every time.
+    private var outsideSandbox: Bool { request.title.hasPrefix("outside the sandbox:") }
+    private var tone: Color { outsideSandbox ? .red : .yellow }
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Label("Permission required", systemImage: "lock.shield").font(.headline)
-            Text(request.title).textSelection(.enabled).accessibilityLabel(request.title)
+            Label(outsideSandbox ? "Leave the sandbox?" : "Permission required",
+                  systemImage: outsideSandbox ? "exclamationmark.shield" : "lock.shield").font(.headline)
+            // The whole command is shown, never cut with "…".
+            Text(request.title).textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityLabel(request.title)
             ViewThatFits(in: .horizontal) {
                 HStack { options }
                 VStack(alignment: .leading) { options }
             }
         }
         .padding(12).frame(maxWidth: .infinity, alignment: .leading)
-        .background(.yellow.opacity(0.13), in: RoundedRectangle(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.yellow.opacity(0.24)))
+        .background(tone.opacity(outsideSandbox ? 0.2 : 0.13), in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(tone.opacity(outsideSandbox ? 0.5 : 0.24)))
     }
 
     @ViewBuilder
