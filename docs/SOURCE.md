@@ -9,6 +9,8 @@ Mocal's own code is MIT; the bundled ZeroStack helper and its patches are GPL-3.
 | `Contents/Helpers/oxil-server` (Apache-2.0) | The release asset `mocal-oxil-source.tar.gz`: Oxil at the commit pinned in `scripts/build-oxil.sh` with `patches/oxil/` applied, and its `Cargo.lock`. |
 | `Contents/Resources/mlx/*` (MIT) | MLX v0.32.5, https://github.com/ml-explore/mlx/tree/v0.32.5, built from the pinned source archives by `scripts/build-mlx.sh` with macOS deployment target 14.0 (no JACCL) after applying `patches/mlx/0001-separate-nax-metallib.patch`, which only moves the upstream Neural Accelerator kernels into `mlx_nax.metallib`. |
 
+Mocal (MIT) starts ZeroStack and Oxil as separate processes and does not link them. The GPL applies to ZeroStack and its patches, not to Mocal's own code.
+
 The packaging script `scripts/package-app.sh` and the installer `install.sh` are in the repository. Installation information for the GPL-licensed ZeroStack helper: the app is installed to a user-owned folder and can be replaced by a self-built bundle from these sources; no signing key is needed to run it.
 
 The model weights are not included; the app downloads them from Hugging Face at the revision pinned in `release/model-manifest.json`.

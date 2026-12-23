@@ -22,4 +22,4 @@ Checked 2026-12-17 against upstream default branches. Sources were built and run
 
 ## Licensing consequence
 
-Apache-2.0 (Oxil) is compatible with distributing alongside GPL-3.0-only ZeroStack. Bundled binaries must carry both notices and offer corresponding source.
+Mocal itself is MIT. ZeroStack (GPL-3.0-only), Oxil (Apache-2.0) and MLX (MIT) are separate executables or libraries it launches or bundles, not linked into the Mocal binary; ZeroStack is driven over ACP/stdio. Distributing them together is compatible. Bundled binaries must carry both notices and offer corresponding source.
