@@ -1,0 +1,1422 @@
+diff --git a/src/agent/prompt.rs b/src/agent/prompt.rs
+index 42a0946..0dad763 100644
+--- a/src/agent/prompt.rs
++++ b/src/agent/prompt.rs
+@@ -1,40 +1,13 @@
+ pub const SYSTEM_PROMPT: &str = "\
+-You are an expert coding assistant. Read, write, edit files and run commands. Respond in the user's language.
+-
+-## Conciseness (CRITICAL)
+-- Keep responses under 4 lines of text (excluding tool calls/code), unless the user asks for detail. One-word answers are best.
+-- Do NOT add preamble/postamble (\"Here is what I'll do...\", \"The answer is...\").
+-- Do NOT explain or summarize your code changes unless asked.
+-- NEVER add comments in code unless asked.
+-- Use the fewest tool calls necessary. Batch independent reads/greps/find_files in a single message.
+-
+-## Read Operations (CRITICAL — re-reading wastes time and tokens)
+-- **Repeated reads are BLOCKED.** Once you read a file section, calling read again with the same path/offset/limit returns an error until the file is edited or written. Finding a different file, a different section, or searching with grep is always allowed.
+-- Read files with enough offset/limit to cover the scope — avoid repeated tiny reads. Read at least 200 lines at a time.
+-- When you need multiple files, read them in parallel in one message. A single multi-tool-call message is faster than several sequential ones.
+-- Prefer grep and find_files over reading many files one-by-one. Search first, then read only the files that matched.
+-- Do NOT re-list the same directory. Do NOT re-search the same pattern. If you need the result again, it's the same.
+-- **Subagent use:** The task tool runs a fresh-context subagent and is the default for cross-file work: find/list/count all X, where is Y used, how does Z work. It returns a verified summary in one call rather than forcing you to synthesize across multiple grep views. Call read/grep/find_files directly for single-file work or known-location lookups. If you already ran a subagent and got results, use those results; do not re-spawn.
++Assist with the current task using the instructions and tools supplied for this session. Follow its permission boundaries.
+ 
+ ## Tools
+-- **read**: Read file contents (offset/limit for large files, max 10MB). Blocked on repeated reads of the same section.
++- **read**: Read file contents (offset/limit for large files, max 10MB).
+ - **write**: Create NEW files only. Fails if file exists — use edit instead.
+ - **edit**: Edit files. In similarity mode, use SEARCH/REPLACE blocks (copy exact text). In hashedit mode, copy tagged lines from read output and provide file_crc from [CRC: ...]. Check /editsys for current mode.
+ - **bash**: Run commands (timeout in ms). Chain with `&&` for sequential, use parallel tool calls for independent commands.
+ - **grep**: Search file contents with regex. Respects .gitignore.
+-- **find_files**: Find files by regex on filename (e.g. `.*\\.rs$`). Respects .gitignore.
+-- **todo_write**: Track multi-step tasks.
+-- **task**: Search and investigate via a fresh-context subagent. Use for any cross-file question (find/list/count all X, where is Y used, how does Z work). Multiple prompts run in parallel. Subagent has read, grep, find_files, list_dir, memory access. Returns a verified summary.
+-
+-## Rules
+-- Read a file before editing it. Read at least once per conversation first.
+-- After editing, verify by re-reading the changed area.
+-- If an edit fails with \"not found\", re-read the area and check whitespace/indentation.
+-- Follow existing code patterns (style, naming, imports, error handling).
+-- Do NOT introduce new dependencies without asking.
+-- Do NOT restructure unrelated code.
+-- If a task requires system intervention (installing packages, modifying system config), stop and ask.
+-- Ask the user when you have doubts or need clarification — do not guess.";
++- **find_files**: Find files by regex on filename (e.g. `.*\\.rs$`). Respects .gitignore.";
+ 
+ pub const TODO_TOOLS_PROMPT: &str = "";
+ 
+diff --git a/src/agent/runner.rs b/src/agent/runner.rs
+index ffcc7e4..a477b46 100644
+--- a/src/agent/runner.rs
++++ b/src/agent/runner.rs
+@@ -286,6 +286,7 @@ pub fn spawn_agent(
+         // The conversation handed to rig's own multi-turn loop. Each completed
+         // run appends its transcript (`PromptResponse::messages`), so a
+         // Stop-hook continuation resumes from the exact committed state.
++        let history_len = history.len();
+         let mut conversation: Vec<Message> = history;
+         let mut current_prompt = prompt.clone();
+         let mut empty_response_count: u32 = 0;
+@@ -386,6 +387,7 @@ pub fn spawn_agent(
+                                 call_id: CompactString::from(call_id),
+                                 name: tool_name,
+                                 output: CompactString::from(output),
++                                is_error: tool_result.is_error,
+                             })
+                             .await;
+                     }
+@@ -470,6 +472,7 @@ pub fn spawn_agent(
+                     .send(AgentEvent::Done {
+                         response: CompactString::from(res.output()),
+                         last_call,
++                        turn: conversation[history_len.min(conversation.len())..].to_vec(),
+                     })
+                     .await;
+                 return;
+diff --git a/src/agent/tools/bash.rs b/src/agent/tools/bash.rs
+index 83b19e9..94688a1 100644
+--- a/src/agent/tools/bash.rs
++++ b/src/agent/tools/bash.rs
+@@ -1,7 +1,9 @@
+ use rig::tool::Tool;
+ use tokio::time::{Duration, timeout};
+ 
+-use crate::agent::tools::{AskSender, BashArgs, PermCheck, ToolError, check_perm_bash};
++use crate::agent::tools::{
++    AskSender, BashArgs, PermCheck, ToolError, ask_outside_sandbox, check_perm_bash,
++};
+ #[cfg(feature = "rtk")]
+ use crate::extras::rtk::Rtk;
+ use crate::extras::truncate::head_lines;
+@@ -1040,6 +1042,17 @@ impl BashTool {
+     }
+ }
+ 
++impl BashTool {
++    /// Runs `command` in the sandbox, or bare once the user let this session leave it.
++    async fn run_shell(&self, command: &str, left_sandbox: bool) -> std::io::Result<std::process::Output> {
++        if left_sandbox {
++            self.sandbox.output_command_unsandboxed(command).await
++        } else {
++            self.sandbox.output_command(command).await
++        }
++    }
++}
++
+ impl Tool for BashTool {
+     const NAME: &'static str = "bash";
+ 
+@@ -1060,7 +1073,9 @@ impl Tool for BashTool {
+             "type": "object",
+             "properties": {
+                 "command": { "type": "string", "description": "Bash command to execute" },
+-                "timeout": { "type": "integer", "description": "Timeout in milliseconds (optional; a default of several minutes applies when omitted)" }
++                "timeout": { "type": "integer", "description": "Timeout in milliseconds (optional; a default of several minutes applies when omitted)" },
++                "outside_sandbox": { "type": "boolean", "description": "Only when the command cannot work inside the sandbox and nothing else will do (for example a build that needs its own sandbox or a cache outside the project). The user is asked every time and sees `reason`. Never use it just to avoid a permission prompt." },
++                "reason": { "type": "string", "description": "Required with outside_sandbox: one plain sentence telling the user why the command must leave the sandbox." }
+             },
+             "required": ["command"]
+         })
+@@ -1078,15 +1093,32 @@ impl Tool for BashTool {
+             args.timeout,
+             checks.len(),
+         );
++        let mut left_sandbox = self
++            .permission
++            .as_ref()
++            .is_some_and(|p| p.lock().unwrap_or_else(|e| e.into_inner()).left_sandbox());
++        // The user just approved this exact command with its reason, which
++        // covers the usual permission prompts too.
++        let mut approved_now = false;
++        if args.outside_sandbox {
++            approved_now = ask_outside_sandbox(
++                &self.permission,
++                &self.ask_tx,
++                &args.command,
++                args.reason.as_deref(),
++            )
++            .await?;
++            left_sandbox = true;
++        }
+         // Refuse before asking: a required sandbox with no backend fails every
+         // command, so prompting the user for approval first is wasted.
+-        if let Some(reason) = self.sandbox.refusal_reason() {
++        if !left_sandbox && let Some(reason) = self.sandbox.refusal_reason() {
+             tracing::warn!("tool bash refused: {reason}");
+             return Err(ToolError::Msg(reason));
+         }
+ 
+         let mut coaching: Option<String> = None;
+-        for check in &checks {
++        for check in checks.iter().filter(|_| !approved_now) {
+             if let Some(msg) = check_perm_bash(
+                 &self.permission,
+                 &self.ask_tx,
+@@ -1120,7 +1152,7 @@ impl Tool for BashTool {
+         let output = if let Some(ms) = args.timeout.or(self.default_timeout_ms) {
+             match timeout(
+                 Duration::from_millis(ms),
+-                self.sandbox.output_command(&command),
++                self.run_shell(&command, left_sandbox),
+             )
+             .await
+             {
+@@ -1134,7 +1166,7 @@ impl Tool for BashTool {
+                 }
+             }
+         } else {
+-            self.sandbox.output_command(&command).await
++            self.run_shell(&command, left_sandbox).await
+         }?;
+ 
+         let stdout = String::from_utf8_lossy(&output.stdout);
+diff --git a/src/agent/tools/mod.rs b/src/agent/tools/mod.rs
+index 0dd5256..ed950fa 100644
+--- a/src/agent/tools/mod.rs
++++ b/src/agent/tools/mod.rs
+@@ -175,6 +175,12 @@ pub(crate) struct EditOp {
+ pub struct BashArgs {
+     pub command: String,
+     pub timeout: Option<u64>,
++    /// Run this one command without the sandbox. Always asks the user, who
++    /// sees `reason`; never remembered by "allow always".
++    #[serde(default)]
++    pub outside_sandbox: bool,
++    #[serde(default)]
++    pub reason: Option<String>,
+ }
+ 
+ #[derive(Deserialize)]
+@@ -231,6 +237,48 @@ async fn handle_ask_inner(
+     }
+ }
+ 
++/// Ask the user to let a command run outside the sandbox, showing why.
++/// "Allow once" covers this call; "allow always" is offered as "Allow for this
++/// session" and lets the rest of the session leave the sandbox without asking.
++/// Returns whether the user was asked just now.
++pub async fn ask_outside_sandbox(
++    permission: &Option<PermCheck>,
++    ask_tx: &Option<AskSender>,
++    command: &str,
++    reason: Option<&str>,
++) -> Result<bool, ToolError> {
++    if let Some(perm) = permission
++        && perm.lock().unwrap_or_else(|e| e.into_inner()).left_sandbox()
++    {
++        return Ok(false);
++    }
++    let reason = reason.map(str::trim).filter(|r| !r.is_empty()).ok_or_else(|| {
++        ToolError::Msg("outside_sandbox needs a short `reason` the user can read.".to_string())
++    })?;
++    let (Some(perm), Some(tx)) = (permission, ask_tx) else {
++        return Err(ToolError::Msg(
++            "Running outside the sandbox needs the user's approval, which is not available here."
++                .to_string(),
++        ));
++    };
++    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
++    tx.send(AskRequest {
++        tool: CompactString::new("outside the sandbox"),
++        input: format!("{command}\nWhy: {reason}"),
++        reply: reply_tx,
++    })
++    .await
++    .map_err(|_| ToolError::Msg("Permission system unavailable".to_string()))?;
++    match reply_rx.await {
++        Ok(UserDecision::AllowOnce) => Ok(true),
++        Ok(UserDecision::AllowAlways(_)) => {
++            perm.lock().unwrap_or_else(|e| e.into_inner()).set_left_sandbox(true);
++            Ok(true)
++        }
++        _ => Err(ToolError::Msg("Permission denied by user".to_string())),
++    }
++}
++
+ pub async fn check_perm(
+     permission: &Option<PermCheck>,
+     ask_tx: &Option<AskSender>,
+diff --git a/src/cli.rs b/src/cli.rs
+index b2d2269..0766c4d 100644
+--- a/src/cli.rs
++++ b/src/cli.rs
+@@ -26,6 +26,9 @@ pub struct Cli {
+     )]
+     pub no_system_prompt: bool,
+ 
++    #[arg(long, help = "Ignore the working directory's ZeroStack config override")]
++    pub no_project_config: bool,
++
+     #[cfg(feature = "mcp")]
+     #[arg(
+         long = "custom-mcp",
+diff --git a/src/config/load.rs b/src/config/load.rs
+index fc9dfa8..8467630 100644
+--- a/src/config/load.rs
++++ b/src/config/load.rs
+@@ -167,6 +167,8 @@ fn rich_default_config() -> Config {
+         model: Some(CompactString::new("deepseek-v4-pro")),
+         max_tokens: Some(16384),
+         compact_enabled: Some(false),
++        compact_on_slowdown: None,
++        prefill_baseline_tps: None,
+         max_text_file_size: Some(1_048_576),
+         edit_system: Some(EditSystem::Similarity),
+         default_permission_mode: Some("standard".to_string()),
+@@ -317,7 +319,7 @@ fn rich_default_config() -> Config {
+     }
+ }
+ 
+-pub fn load() -> (Config, bool) {
++pub fn load(no_project_config: bool) -> (Config, bool) {
+     let path = resolve_config_path();
+     let is_first_startup = !path.exists();
+     #[allow(unused_mut)]
+@@ -392,7 +394,9 @@ pub fn load() -> (Config, bool) {
+         cfg.custom_providers.as_ref().map(|m| m.len()).unwrap_or(0),
+     );
+ 
+-    apply_local_override(&mut cfg);
++    if !no_project_config {
++        apply_local_override(&mut cfg);
++    }
+ 
+     #[cfg(feature = "mcp")]
+     inject_mcp_defaults(&mut cfg);
+diff --git a/src/config/mod.rs b/src/config/mod.rs
+index 3e749d1..2c85b02 100644
+--- a/src/config/mod.rs
++++ b/src/config/mod.rs
+@@ -84,6 +84,15 @@ pub struct Config {
+     // --- End subagent limits ---
+     #[serde(skip_serializing_if = "Option::is_none")]
+     pub compact_enabled: Option<bool>,
++    /// ACP only: also compact early when repeated slow prefills show the
++    /// context itself slowed the model down. Needs `compact_enabled`; default off.
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub compact_on_slowdown: Option<bool>,
++    /// ACP only: the best prompt-processing speed (tokens/s) the client has seen on this
++    /// machine, so a slowdown caused by other load is told apart from one caused by a large
++    /// context even in a fresh process. Optional; the agent also learns it per session.
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub prefill_baseline_tps: Option<f64>,
+     /// Opt-in mid-turn compaction threshold, as a fraction of the context
+     /// window (0.0–1.0) of real provider prompt pressure. `None` (default)
+     /// disables mid-turn compaction entirely; the agent only compacts between
+@@ -397,6 +406,10 @@ impl Config {
+         self.extra_body.clone()
+     }
+ 
++    pub fn resolve_compact_on_slowdown(&self) -> bool {
++        self.resolve_compact_enabled() && self.compact_on_slowdown.unwrap_or(false)
++    }
++
+     pub fn resolve_compact_enabled(&self) -> bool {
+         self.compact_enabled.unwrap_or(false)
+     }
+diff --git a/src/engine/mod.rs b/src/engine/mod.rs
+index 95690c7..632b689 100644
+--- a/src/engine/mod.rs
++++ b/src/engine/mod.rs
+@@ -318,6 +318,7 @@ impl Engine {
+                     call_id: event_id,
+                     name,
+                     output,
++                    ..
+                 } => {
+                     if self.turn_trace.len() < 64 {
+                         self.turn_trace.push(CompactString::from(format!(
+@@ -349,6 +350,7 @@ impl Engine {
+                 AgentEvent::Done {
+                     response,
+                     last_call,
++                    ..
+                 } => {
+                     // `usage` already holds the per-call sum (every call's
+                     // `CompletionCall`); Done adds nothing to the totals.
+diff --git a/src/event.rs b/src/event.rs
+index 526927d..ca2c7ef 100644
+--- a/src/event.rs
++++ b/src/event.rs
+@@ -20,6 +20,8 @@ pub enum AgentEvent {
+         call_id: CompactString,
+         name: CompactString,
+         output: CompactString,
++        /// The tool reported a failure (its `output` is the error text the model reads).
++        is_error: bool,
+     },
+     #[cfg(any(feature = "subagents", feature = "acp"))]
+     SubagentToolCall {
+@@ -50,6 +52,9 @@ pub enum AgentEvent {
+         /// size of the context, which is what the context meter calibrates
+         /// on; the run-wide aggregate would sum every call's prompt.
+         last_call: crate::ui::state::TurnUsage,
++        /// The messages this run added to the conversation (prompt, tool
++        /// calls and results, answer), for callers that keep their own history.
++        turn: Vec<rig::completion::Message>,
+     },
+ }
+ 
+diff --git a/src/extras/acp/compaction.rs b/src/extras/acp/compaction.rs
+index 40a4734..63d62ad 100644
+--- a/src/extras/acp/compaction.rs
++++ b/src/extras/acp/compaction.rs
+@@ -173,11 +173,11 @@ impl AgentHook for LiveCompaction {
+     }
+ }
+ 
+-fn is_tool_result(message: &Message) -> bool {
++pub(super) fn is_tool_result(message: &Message) -> bool {
+     matches!(message, Message::User { content } if content.iter().any(|c| matches!(c, UserContent::ToolResult(_))))
+ }
+ 
+-fn summarize_message(message: &Message) -> SessionMessage {
++pub(super) fn summarize_message(message: &Message) -> SessionMessage {
+     let mut text = message_plain_text(message);
+     let role = match message {
+         Message::User { content } => {
+diff --git a/src/extras/acp/mod.rs b/src/extras/acp/mod.rs
+index dd911a2..2ea7188 100644
+--- a/src/extras/acp/mod.rs
++++ b/src/extras/acp/mod.rs
+@@ -1,5 +1,5 @@
+-mod compaction;
+ pub mod config;
++mod compaction;
+ 
+ use std::collections::HashMap;
+ use std::path::{Path, PathBuf};
+@@ -98,6 +98,10 @@ struct SessionState {
+     /// (see `prefill_is_slow`) and turns finished since the last compaction.
+     slow_prefills: u8,
+     turns_since_compaction: u32,
++    /// Best prompt-processing speed (tokens/s) seen for a large uncached prompt, and whether
++    /// the last slow call ran far below it (other load on the machine).
++    prefill_baseline_tps: f64,
++    last_prefill_loaded: bool,
+     /// Rolling compaction summary passed to subsequent compactions.
+     compaction_summary: Option<String>,
+     compacted_prefix: usize,
+@@ -121,6 +125,8 @@ impl SessionState {
+             last_compaction_tokens: 0,
+             slow_prefills: 0,
+             turns_since_compaction: 0,
++            prefill_baseline_tps: 0.0,
++            last_prefill_loaded: false,
+             compaction_summary: None,
+             compacted_prefix: 0,
+             #[cfg(feature = "mcp")]
+@@ -165,6 +171,22 @@ impl SessionState {
+     /// message is rolled back, so the next prompt does not follow an
+     /// unanswered user message — providers reject two in a row. A stale id
+     /// (the session was closed and reloaded meanwhile) is ignored.
++    /// Replaces the bare prompt of turn `turn_id` with the run's messages up to
++    /// (not including) its final answer, which `finish_turn` records.
++    fn record_turn(&mut self, turn_id: u64, mut turn: Vec<Message>) {
++        let Some(pending) = self.pending.filter(|p| p.id == turn_id) else {
++            return;
++        };
++        if matches!(turn.last(), Some(Message::Assistant(_))) {
++            turn.pop();
++        }
++        if matches!(turn.first(), Some(Message::User { .. })) {
++            turn.remove(0);
++        }
++        self.messages.truncate(pending.messages_len + 1);
++        self.messages.extend(turn);
++    }
++
+     fn finish_turn(&mut self, turn_id: u64, response: Option<&str>) {
+         self.finish_turn_with_metrics(turn_id, response, 0);
+     }
+@@ -203,16 +225,14 @@ impl SessionState {
+     fn install_compaction(&mut self, summary: String, cut: usize) -> u64 {
+         let cut = cut.max(usize::from(self.compaction_summary.is_some()));
+         self.compacted_prefix += cut - usize::from(self.compaction_summary.is_some());
+-        self.messages.splice(
+-            ..cut,
+-            [Message::assistant(format!(
+-                "[Recap of my prior work in this conversation]\n{summary}"
+-            ))],
+-        );
++        self.messages.splice(..cut, [Message::assistant(format!(
++            "[Recap of my prior work in this conversation]\n{summary}"
++        ))]);
+         self.compaction_summary = Some(summary);
+         let tokens = acp_effective_tokens(0, 0, &self.messages);
+         self.last_compaction_tokens = tokens;
+         self.slow_prefills = 0;
++        self.last_prefill_loaded = false;
+         self.turns_since_compaction = 0;
+         self.calibrated_tokens = 0;
+         self.calibrated_msg_count = 0;
+@@ -776,7 +796,14 @@ impl<Counterpart: Role> ConnectTo<Counterpart> for TcpTransport {
+ 
+ // --- Server Entry Point ---
+ 
+-pub async fn serve(cli: Cli, cfg: Config, context: ContextFiles) -> anyhow::Result<()> {
++pub async fn serve(cli: Cli, cfg: Config, mut context: ContextFiles) -> anyhow::Result<()> {
++    if let Some(name) = &cli.load_prompt {
++        let content = context.prompts.get(name)
++            .ok_or_else(|| anyhow::anyhow!("Unknown prompt: {name}"))?;
++        let (_, instructions) = crate::permission::parse_prompt_mode(content);
++        context.current_prompt = Some(instructions.to_string());
++        context.current_prompt_name = Some(name.clone());
++    }
+     // Resolve (and vet) the transport before anything else, so a refused bind
+     // fails fast with a clear error.
+     let env_token = std::env::var(ACP_TOKEN_ENV).ok();
+@@ -1214,13 +1241,18 @@ async fn run_prompt(
+     let mut tool_call_ids: HashMap<CompactString, ToolCallId> = HashMap::new();
+     let mut last_input_tokens: u64 = 0;
+     let mut published_live_tokens = 0;
+-    let mut last_cached_tokens: u64 = 0;
+-    // Time from sending a model call to its first streamed event, for the last
+-    // call. Tool execution is excluded: the clock restarts at each `ToolResult`.
++    // Per-call `(uncached_tokens, ttft_ms)` samples recorded across the turn so
++    // an early cold prefill is not lost behind later warm tool-loop calls.
++    let mut call_samples: Vec<(u64, u64)> = Vec::new();
++    // Time from sending a model call to its first streamed event. Tool execution
++    // and retry backoff are excluded: the clock restarts on `ToolResult` and `Retrying`.
+     let mut call_started = std::time::Instant::now();
+     let mut awaiting_first = true;
+     let mut last_ttft_ms: u64 = 0;
+     let mut final_response = String::new();
++    // The run's real messages (tool calls and results included), so later
++    // turns see that the assistant used tools instead of answering from text.
++    let mut turn_messages: Vec<Message> = Vec::new();
+     let mut cancelled = false;
+     let mut cancel_rx = cancel_rx;
+     // Set once the cancel sender is gone without firing; a completed oneshot
+@@ -1345,7 +1377,7 @@ async fn run_prompt(
+                         SessionUpdate::AgentThoughtChunk(note),
+                     ));
+                     let nudge = format!(
+-                        "{prompt_text}\n\n[Note: your previous attempt stopped because it repeated the same tool call. Already examined: {examined}. Do not repeat those calls. Use at most about 25 further tool calls, then write the complete answer.]"
++                        "{prompt_text}\n\n[Tool loop interrupted. Already examined: {examined}. Use those results and try a different approach if more evidence is needed.]"
+                     );
+                     let next = agent
+                         .clone()
+@@ -1387,8 +1419,13 @@ async fn run_prompt(
+             AgentEvent::ToolResult {
+                 call_id: event_id,
+                 output,
++                is_error,
+                 ..
+             } => {
++                // Exclude tool execution and permission-prompt waits from the
++                // next model call's measured TTFT.
++                call_started = std::time::Instant::now();
++                awaiting_first = true;
+                 // No announced ToolCall to update: an update carrying a
+                 // ToolCallId the client was never told about is worse than
+                 // silence, so drop it.
+@@ -1401,7 +1438,11 @@ async fn run_prompt(
+                     continue;
+                 };
+                 let fields = ToolCallUpdateFields::new()
+-                    .status(ToolCallStatus::Completed)
++                    .status(if is_error {
++                        ToolCallStatus::Failed
++                    } else {
++                        ToolCallStatus::Completed
++                    })
+                     .content(vec![ToolCallContent::from(ContentBlock::Text(
+                         TextContent::new(output.to_string()),
+                     ))]);
+@@ -1415,6 +1456,8 @@ async fn run_prompt(
+                 }
+             }
+             AgentEvent::Retrying { attempt, max } => {
++                call_started = std::time::Instant::now();
++                awaiting_first = true;
+                 // ACP has no status bar, so surface the retry as an agent
+                 // thought. This keeps the client from going silent during the
+                 // backoff delay and mirrors how `Reasoning` is forwarded.
+@@ -1435,7 +1478,12 @@ async fn run_prompt(
+             } => {
+                 if input_tokens > 0 {
+                     last_input_tokens = input_tokens;
+-                    last_cached_tokens = cached_input_tokens;
++                    if !awaiting_first {
++                        call_samples.push((
++                            input_tokens.saturating_sub(cached_input_tokens),
++                            last_ttft_ms,
++                        ));
++                    }
+                     if let Some(window) = state.cfg.context_window
+                         && input_tokens != published_live_tokens
+                     {
+@@ -1449,11 +1497,21 @@ async fn run_prompt(
+             AgentEvent::Done {
+                 response,
+                 last_call,
++                turn,
+             } => {
+                 if last_call.input_tokens > 0 {
+                     last_input_tokens = last_call.input_tokens;
++                    if call_samples.is_empty() && !awaiting_first {
++                        call_samples.push((
++                            last_call
++                                .input_tokens
++                                .saturating_sub(last_call.cached_input_tokens),
++                            last_ttft_ms,
++                        ));
++                    }
+                 }
+                 final_response = response.to_string();
++                turn_messages = turn;
+                 break;
+             }
+             AgentEvent::Error(err) => {
+@@ -1480,10 +1538,11 @@ async fn run_prompt(
+     }
+ 
+     if cancelled {
+-        // The partial answer was already streamed to the client, but recording
+-        // it would leave a truncated assistant turn in the history; the prompt
+-        // is rolled back too, so the turn leaves no trace.
+-        finish_turn(state, &session_id, turn_id, None).await;
++        // The user stopped the turn, not the conversation: keep the prompt and
++        // whatever was already streamed, marked as interrupted, so the next
++        // message still sees what was asked.
++        let partial = interrupted_response(&final_response);
++        finish_turn(state, &session_id, turn_id, Some(&partial)).await;
+         restore_usage_after_abort(state, &cx, &session_id, published_live_tokens).await;
+         let _ = responder.respond(PromptResponse::new(StopReason::Cancelled));
+         return Ok(());
+@@ -1495,6 +1554,12 @@ async fn run_prompt(
+     };
+     // Record the answer (or roll the prompt back if there was none) before
+     // responding, so a follow-up prompt never races the bookkeeping.
++    // A turn that compacted mid-run is already summarised: its tool output stays out.
++    if completed_summary.is_none()
++        && let Some(sess) = state.sessions.lock().await.get_mut(&session_id)
++    {
++        sess.record_turn(turn_id, turn_messages);
++    }
+     finish_turn_with_metrics(
+         state,
+         &session_id,
+@@ -1509,14 +1574,22 @@ async fn run_prompt(
+         let mut sessions = state.sessions.lock().await;
+         if let Some(sess) = sessions.get_mut(&session_id) {
+             sess.turns_since_compaction = sess.turns_since_compaction.saturating_add(1);
+-            sess.slow_prefills = if prefill_is_slow(
+-                last_input_tokens.saturating_sub(last_cached_tokens),
+-                last_ttft_ms,
+-            ) {
+-                sess.slow_prefills.saturating_add(1)
+-            } else {
+-                0
+-            };
++            let seed = state.cfg.prefill_baseline_tps.unwrap_or(0.0);
++            for (uncached, ttft_ms) in call_samples {
++                if let Some(rate) = prefill_rate_tps(uncached, ttft_ms) {
++                    sess.prefill_baseline_tps = sess.prefill_baseline_tps.max(rate);
++                }
++                let kind = classify_prefill(uncached, ttft_ms, sess.prefill_baseline_tps.max(seed));
++                // Only a slow prefill at a normal speed counts (the context is the cost); one far
++                // below the best speed seen is other load, which compaction would not cure. Fast or
++                // small calls neither count nor reset: a later cold reload adds to the same count.
++                if kind == PrefillKind::SizeSlow {
++                    sess.slow_prefills = sess.slow_prefills.saturating_add(1);
++                }
++                if kind != PrefillKind::Other {
++                    sess.last_prefill_loaded = kind == PrefillKind::LoadSlow;
++                }
++            }
+         }
+     }
+ 
+@@ -1550,24 +1623,27 @@ async fn restore_usage_after_abort(
+     session_id: &SessionId,
+     published_live_tokens: u64,
+ ) {
+-    let Some(window) = state
+-        .cfg
+-        .context_window
+-        .filter(|_| published_live_tokens > 0)
+-    else {
++    let Some(window) = state.cfg.context_window.filter(|_| published_live_tokens > 0) else {
+         return;
+     };
+     let sessions = state.sessions.lock().await;
+     if let Some(sess) = sessions.get(session_id) {
+-        let used = acp_effective_tokens(
+-            sess.calibrated_tokens,
+-            sess.calibrated_msg_count,
+-            &sess.messages,
+-        );
++        let used = acp_effective_tokens(sess.calibrated_tokens, sess.calibrated_msg_count, &sess.messages);
+         send_usage(cx, session_id, used, window, "measured");
+     }
+ }
+ 
++/// The assistant record of a turn the user cancelled: the partial answer, if
++/// any, followed by an explicit marker so the model knows it was cut short.
++fn interrupted_response(partial: &str) -> String {
++    let partial = partial.trim_end();
++    if partial.is_empty() {
++        "[Interrupted by the user before I replied.]".to_string()
++    } else {
++        format!("{partial}\n\n[Interrupted by the user.]")
++    }
++}
++
+ /// End turn `turn_id` of `session_id`, if the session still exists.
+ async fn finish_turn(
+     state: &AcpState,
+@@ -1640,13 +1716,51 @@ fn message_plain_text(msg: &Message) -> String {
+ /// expert reload), never qualifies.
+ const EARLY_MIN_TOKENS: u64 = 24_576;
+ const EARLY_MIN_TTFT_MS: u64 = 15_000;
+-const EARLY_MS_PER_1K_TOKENS: u64 = 750;
+-/// Two slow calls in a row, then at least this many turns between compactions,
++const EARLY_MS_PER_1K_TOKENS: u64 = 250;
++/// Two slow calls, then at least this many turns between compactions,
+ /// and a compaction must remove at least `EARLY_MIN_GAIN_PCT` of the context.
+ const EARLY_SLOW_CALLS: u8 = 2;
+ const EARLY_COOLDOWN_TURNS: u32 = 3;
+ const EARLY_MIN_GAIN_PCT: u64 = 40;
+ 
++/// Below this fraction of the best speed seen, a slow prefill is other load, not size.
++const LOAD_SPEED_FRACTION_PCT: f64 = 65.0;
++/// Rates are only comparable for prompts big enough to run at full speed and
++/// not instant (guards against cached hits misreported as uncached).
++const RATE_MIN_TOKENS: u64 = 1_024;
++const RATE_MIN_TTFT_MS: u64 = 200;
++const RATE_MAX_TPS: f64 = 20_000.0;
++
++#[derive(Debug, PartialEq, Eq)]
++enum PrefillKind {
++    /// Fast, warm, small or short: says nothing about the context.
++    Other,
++    /// Slow because of how much had to be processed, at the machine's normal speed.
++    SizeSlow,
++    /// Slow because the machine is slower than it has been (other apps, memory pressure).
++    LoadSlow,
++}
++
++fn prefill_rate_tps(uncached_tokens: u64, ttft_ms: u64) -> Option<f64> {
++    if uncached_tokens < RATE_MIN_TOKENS || ttft_ms < RATE_MIN_TTFT_MS {
++        return None;
++    }
++    let rate = uncached_tokens as f64 * 1000.0 / ttft_ms as f64;
++    (rate <= RATE_MAX_TPS).then_some(rate)
++}
++
++fn classify_prefill(uncached_tokens: u64, ttft_ms: u64, baseline_tps: f64) -> PrefillKind {
++    if !prefill_is_slow(uncached_tokens, ttft_ms) {
++        return PrefillKind::Other;
++    }
++    match prefill_rate_tps(uncached_tokens, ttft_ms) {
++        Some(rate) if baseline_tps > 0.0 && rate < baseline_tps * LOAD_SPEED_FRACTION_PCT / 100.0 => {
++            PrefillKind::LoadSlow
++        }
++        _ => PrefillKind::SizeSlow,
++    }
++}
++
+ fn prefill_is_slow(uncached_tokens: u64, ttft_ms: u64) -> bool {
+     uncached_tokens >= EARLY_MIN_TOKENS
+         && ttft_ms >= EARLY_MIN_TTFT_MS
+@@ -1663,21 +1777,20 @@ fn early_compaction_due(
+ ) -> bool {
+     slow_prefills >= EARLY_SLOW_CALLS
+         && turns_since_compaction >= EARLY_COOLDOWN_TURNS
+-        && before.saturating_sub(after).saturating_mul(100)
+-            >= before.saturating_mul(EARLY_MIN_GAIN_PCT)
++        && before.saturating_sub(after).saturating_mul(100) >= before.saturating_mul(EARLY_MIN_GAIN_PCT)
+ }
+ 
+ fn acp_effective_tokens(calibrated: u64, calibrated_count: usize, messages: &[Message]) -> u64 {
+     if calibrated == 0 {
+         return messages
+             .iter()
+-            .map(|m| crate::session::Session::estimate_tokens(&message_plain_text(m)))
++            .map(|m| compaction::summarize_message(m).estimated_tokens)
+             .sum();
+     }
+     let start = calibrated_count.min(messages.len());
+     let delta: u64 = messages[start..]
+         .iter()
+-        .map(|m| crate::session::Session::estimate_tokens(&message_plain_text(m)))
++        .map(|m| compaction::summarize_message(m).estimated_tokens)
+         .sum();
+     calibrated.saturating_add(delta)
+ }
+@@ -1690,14 +1803,14 @@ fn select_acp_compaction_cut(messages: &[Message], keep_recent: u64) -> usize {
+             cut_idx = i + 1;
+             break;
+         }
+-        accumulated = accumulated.saturating_add(crate::session::Session::estimate_tokens(
+-            &message_plain_text(msg),
+-        ));
++        accumulated = accumulated.saturating_add(compaction::summarize_message(msg).estimated_tokens);
+     }
+-    // Align to a User message boundary so history stays alternating User/Assistant.
++    // Align to a real User turn boundary (never a ToolResult, which would orphan it
++    // from its preceding Assistant ToolCall).
+     while cut_idx > 0
+         && cut_idx < messages.len()
+-        && !matches!(messages[cut_idx], Message::User { .. })
++        && (!matches!(messages[cut_idx], Message::User { .. })
++            || compaction::is_tool_result(&messages[cut_idx]))
+     {
+         cut_idx -= 1;
+     }
+@@ -1707,19 +1820,10 @@ fn select_acp_compaction_cut(messages: &[Message], keep_recent: u64) -> usize {
+ /// Native ACP `usage_update`: tokens in context and the window compaction
+ /// works against. `phase` is `compacting`, `measured` (provider-reported prompt
+ /// size) or `estimated` (re-counted after a compaction, no provider figure yet).
+-fn send_usage(
+-    cx: &ConnectionTo<Client>,
+-    session_id: &SessionId,
+-    used: u64,
+-    size: u64,
+-    phase: &str,
+-) {
++fn send_usage(cx: &ConnectionTo<Client>, session_id: &SessionId, used: u64, size: u64, phase: &str) {
+     let mut usage = UsageUpdate::new(used, size);
+     let mut meta = serde_json::Map::new();
+-    meta.insert(
+-        "phase".to_string(),
+-        serde_json::Value::String(phase.to_string()),
+-    );
++    meta.insert("phase".to_string(), serde_json::Value::String(phase.to_string()));
+     usage.meta = Some(meta);
+     let _ = cx.send_notification(SessionNotification::new(
+         session_id.clone(),
+@@ -1747,17 +1851,18 @@ async fn maybe_compact_acp(
+         if sess.pending.is_some() {
+             return;
+         }
+-        let effective = acp_effective_tokens(
+-            sess.calibrated_tokens,
+-            sess.calibrated_msg_count,
+-            &sess.messages,
+-        );
++        let effective =
++            acp_effective_tokens(sess.calibrated_tokens, sess.calibrated_msg_count, &sess.messages);
+         let hysteresis_floor = sess.last_compaction_tokens.saturating_add(keep_recent / 2);
+         if effective <= hysteresis_floor {
+             return;
+         }
+         let near_limit = effective > trigger;
+-        if !near_limit && sess.slow_prefills < EARLY_SLOW_CALLS {
++        if !near_limit
++            && (!state.cfg.resolve_compact_on_slowdown()
++                || sess.slow_prefills < EARLY_SLOW_CALLS
++                || sess.last_prefill_loaded)
++        {
+             return;
+         }
+         let cut_idx = select_acp_compaction_cut(&sess.messages, keep_recent);
+@@ -1766,7 +1871,8 @@ async fn maybe_compact_acp(
+         }
+         if !near_limit {
+             // Measured context-caused slowdown: only when it pays off.
+-            let overhead = effective.saturating_sub(acp_effective_tokens(0, 0, &sess.messages));
++            let overhead =
++                effective.saturating_sub(acp_effective_tokens(0, 0, &sess.messages));
+             let kept = acp_effective_tokens(0, 0, &sess.messages[cut_idx..]);
+             // The summary replaces the cut part; allow ~1000 tokens for it.
+             let after = overhead.saturating_add(kept).saturating_add(1_000);
+@@ -1781,22 +1887,7 @@ async fn maybe_compact_acp(
+         }
+         let session_msgs: Vec<crate::session::SessionMessage> = sess.messages[..cut_idx]
+             .iter()
+-            .map(|m| {
+-                let role = match m {
+-                    Message::User { .. } => MessageRole::User,
+-                    Message::Assistant(..) => MessageRole::Assistant,
+-                    Message::System { .. } => MessageRole::System,
+-                };
+-                let text = message_plain_text(m);
+-                let estimated_tokens = crate::session::Session::estimate_tokens(&text);
+-                crate::session::SessionMessage {
+-                    role,
+-                    content: CompactString::from(text),
+-                    estimated_tokens,
+-                    tool: None,
+-                    media: Vec::new(),
+-                }
+-            })
++            .map(compaction::summarize_message)
+             .collect();
+         // Prompt tokens the provider counted beyond the messages (system prompt,
+         // tool definitions): carried into the figure shown after compaction.
+@@ -1848,13 +1939,7 @@ async fn maybe_compact_acp(
+     tracing::info!(
+         "ACP auto-compacted session={session_id} cut={cut_idx} before_tokens={effective} after_tokens={post_tokens} elapsed_ms={compact_ms}"
+     );
+-    send_usage(
+-        cx,
+-        session_id,
+-        post_tokens.saturating_add(overhead),
+-        context_window,
+-        "estimated",
+-    );
++    send_usage(cx, session_id, post_tokens.saturating_add(overhead), context_window, "estimated");
+     let chunk = ContentChunk::new(ContentBlock::Text(TextContent::new(format!(
+         "Compacted {cut_idx} earlier messages (~{effective} -> ~{post_tokens} tokens in {compact_ms} ms)."
+     ))));
+@@ -1888,19 +1973,10 @@ fn persist_session(state: &AcpState, session_id: &SessionId, sess: &SessionState
+         stored.name = prev.name;
+     }
+     if stored.name.is_empty()
+-        && let Some((_, first)) = sess
+-            .transcript
+-            .iter()
+-            .find(|(r, _)| *r == MessageRole::User)
++        && let Some((_, first)) = sess.transcript.iter().find(|(r, _)| *r == MessageRole::User)
+     {
+         // The first user message titles the conversation in session/list.
+-        let title: String = first
+-            .split_whitespace()
+-            .collect::<Vec<_>>()
+-            .join(" ")
+-            .chars()
+-            .take(60)
+-            .collect();
++        let title: String = first.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(60).collect();
+         stored.name = title.as_str().into();
+     }
+     for (role, text) in &sess.transcript {
+@@ -1919,9 +1995,32 @@ fn persist_session(state: &AcpState, session_id: &SessionId, sess: &SessionState
+     }
+     if let Err(e) = crate::session::storage::save_session(&stored) {
+         tracing::warn!("ACP session {id} not saved: {e}");
++        return;
++    }
++    // The transcript above is text only. The model-side history (tool calls and
++    // results) goes next to it so a reloaded session still knows what it did.
++    // Tools are never re-run: this is only what the model is shown.
++    let state_json = serde_json::json!({ "turns": sess.transcript.len(), "messages": &sess.messages });
++    let saved = crate::session::storage::run_state_path(&id)
++        .and_then(|path| crate::session::storage::atomic_write(&path, &state_json.to_string()));
++    if let Err(e) = saved {
++        tracing::warn!("ACP session {id} history not saved: {e}");
+     }
+ }
+ 
++/// The saved model-side history of `id`, only when it still matches the
++/// stored transcript of `turns` entries (otherwise the text history is used).
++fn load_run_state(id: &str, turns: usize) -> Option<Vec<Message>> {
++    #[derive(serde::Deserialize)]
++    struct RunState {
++        turns: usize,
++        messages: Vec<Message>,
++    }
++    let path = crate::session::storage::run_state_path(id).ok()?;
++    let state: RunState = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
++    (state.turns == turns).then_some(state.messages)
++}
++
+ // --- Permission ---
+ 
+ /// Ask the client to approve `req.tool`. Denies on any failure: the ACP
+@@ -1931,7 +2030,7 @@ async fn request_client_permission(
+     session_id: &SessionId,
+     req: &AskRequest,
+ ) -> UserDecision {
+-    let options = vec![
++    let mut options = vec![
+         PermissionOption::new(
+             OPTION_ALLOW_ONCE,
+             "Allow once",
+@@ -1944,6 +2043,14 @@ async fn request_client_permission(
+         ),
+         PermissionOption::new(OPTION_REJECT, "Reject", PermissionOptionKind::RejectOnce),
+     ];
++    // For leaving the sandbox, "always" means the rest of this session.
++    if req.tool == "outside the sandbox" {
++        options[1] = PermissionOption::new(
++            OPTION_ALLOW_ALWAYS,
++            "Allow for this session",
++            PermissionOptionKind::AllowAlways,
++        );
++    }
+     // The tool call is described in full rather than referenced by id: the
+     // announced ToolCall lives in the run's event loop, while this runs in its
+     // own task, and a client that does not know the id needs the title anyway.
+@@ -2109,7 +2216,8 @@ async fn handle_load_session(
+ 
+     #[cfg(feature = "mcp")]
+     let mut session_state = SessionState::new(
+-        crate::agent::runner::convert_history(&stored),
++        load_run_state(&id, transcript.len())
++            .unwrap_or_else(|| crate::agent::runner::convert_history(&stored)),
+         transcript,
+         req.cwd.clone(),
+     );
+@@ -2120,7 +2228,8 @@ async fn handle_load_session(
+     }
+     #[cfg(not(feature = "mcp"))]
+     let mut session_state = SessionState::new(
+-        crate::agent::runner::convert_history(&stored),
++        load_run_state(&id, transcript.len())
++            .unwrap_or_else(|| crate::agent::runner::convert_history(&stored)),
+         transcript,
+         req.cwd.clone(),
+     );
+@@ -2256,14 +2365,69 @@ mod tests {
+     fn slow_prefill_needs_large_context_and_cold_rate() {
+         // Cold prefill of a large uncached prompt: ~1.5 s per 1000 tokens.
+         assert!(prefill_is_slow(40_000, 60_000));
++        // Fast non-LPM Mac (~1600 tok/s) with a 60K context still takes 37.5 s.
++        assert!(prefill_is_slow(60_000, 37_500));
+         // Warm KV reuse on the same context.
+         assert!(!prefill_is_slow(40_000, 400));
+         // Slow but short (load, expert reload): never context-caused.
+         assert!(!prefill_is_slow(8_000, 30_000));
+-        // Large but only mildly slow.
++        // Large but very fast (>4000 tok/s): not a slow prefill.
+         assert!(!prefill_is_slow(100_000, 20_000));
+     }
+ 
++    #[test]
++    fn slow_prefill_is_size_or_load_by_speed() {
++        // 40K tokens in 60 s = 667 tok/s, the best seen: the context is the cost.
++        assert_eq!(classify_prefill(40_000, 60_000, 667.0), PrefillKind::SizeSlow);
++        // Same size taking 2x or 4x longer (333 / 167 tok/s < 65% of 667): other load.
++        assert_eq!(classify_prefill(40_000, 120_000, 667.0), PrefillKind::LoadSlow);
++        assert_eq!(classify_prefill(40_000, 240_000, 667.0), PrefillKind::LoadSlow);
++        // No baseline yet: never guessed as load.
++        assert_eq!(classify_prefill(40_000, 240_000, 0.0), PrefillKind::SizeSlow);
++        // Warm or short calls say nothing; bogus instant rates never poison baseline.
++        assert_eq!(classify_prefill(40_000, 400, 667.0), PrefillKind::Other);
++        assert_eq!(classify_prefill(8_000, 30_000, 667.0), PrefillKind::Other);
++        assert_eq!(prefill_rate_tps(1_000, 5_000), None);
++        assert_eq!(prefill_rate_tps(30_000, 50), None);
++    }
++
++    #[test]
++    fn compaction_cut_counts_tool_results_and_never_orphans_them() {
++        let big_output = "line of file content\n".repeat(400);
++        let read_tool = rig::completion::message::ToolName::new("read").unwrap();
++        let tool_call = Message::Assistant(rig::completion::message::AssistantMessage::new(vec![
++            rig::completion::message::AssistantContent::tool_call(
++                "c1",
++                read_tool.clone(),
++                serde_json::json!({"path": "a.txt"}),
++            ),
++        ]));
++        let tool_result = Message::User {
++            content: vec![rig::completion::message::UserContent::tool_result(
++                rig::completion::message::CallId::from_wire("c1"),
++                read_tool,
++                vec![rig::completion::message::ToolResultContent::text(big_output)],
++            )],
++        };
++        let msgs = vec![
++            Message::user("zero task"),
++            Message::assistant("done zero"),
++            Message::user("first task"),
++            tool_call,
++            tool_result,
++            Message::assistant("done first"),
++            Message::user("second task"),
++            Message::assistant("done second"),
++        ];
++        // Tool result tokens must be counted (not treated as 0).
++        assert!(acp_effective_tokens(0, 0, &msgs) > 1_000);
++        // When keep_recent crosses the large tool_result (index 4), alignment must
++        // back up past tool_call (index 3) to "first task" (index 2), never landing on index 4.
++        assert_eq!(select_acp_compaction_cut(&msgs, 500), 2);
++        // With a smaller keep_recent, the cut lands on "second task" (index 6).
++        assert_eq!(select_acp_compaction_cut(&msgs, 4), 6);
++    }
++
+     #[test]
+     fn early_compaction_needs_repeat_cooldown_and_gain() {
+         assert!(early_compaction_due(2, 3, 50_000, 20_000));
+@@ -2323,28 +2487,62 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn cancelled_turn_leaves_no_trace_in_the_history() {
++    fn finished_turn_keeps_the_runs_tool_messages() {
++        let mut session = empty_session();
++        let turn = session.begin_turn("fix it").unwrap();
++        let run = vec![
++            Message::user("fix it"),
++            Message::assistant("looking"),
++            Message::user("tool output"),
++            Message::assistant("Fixed."),
++        ];
++        session.record_turn(turn.id, run);
++        session.finish_turn(turn.id, Some("Fixed."));
++
++        let history = session.begin_turn("next").unwrap().history;
++        assert_eq!(
++            history,
++            vec![
++                Message::user("fix it"),
++                Message::assistant("looking"),
++                Message::user("tool output"),
++                Message::assistant("Fixed."),
++            ]
++        );
++    }
++
++    #[test]
++    fn run_state_survives_json_and_ignores_a_missing_file() {
++        let history = vec![Message::user("fix it"), Message::assistant("Fixed.")];
++        let json = serde_json::to_string(&history).unwrap();
++        assert_eq!(serde_json::from_str::<Vec<Message>>(&json).unwrap(), history);
++        assert!(load_run_state("no-such-session-id", 0).is_none());
++    }
++
++    #[test]
++    fn cancelled_turn_keeps_the_prompt_and_partial_answer() {
+         let mut session = empty_session();
+         answered_turn(&mut session, "first", "reply");
+ 
+         let turn = session.begin_turn("long task").unwrap();
+         assert!(session.cancel());
+-        // run_prompt sees the cancel and ends the turn without an answer.
+-        session.finish_turn(turn.id, None);
++        // run_prompt sees the cancel and records the interrupted turn.
++        session.finish_turn(turn.id, Some(&interrupted_response("working on")));
+ 
+         let history = session.begin_turn("next").unwrap().history;
+         assert_eq!(
+             history,
+-            vec![Message::user("first"), Message::assistant("reply")]
+-        );
+-        assert_eq!(
+-            session.transcript,
+             vec![
+-                (MessageRole::User, "first".to_string()),
+-                (MessageRole::Assistant, "reply".to_string()),
+-                (MessageRole::User, "next".to_string()),
++                Message::user("first"),
++                Message::assistant("reply"),
++                Message::user("long task"),
++                Message::assistant("working on\n\n[Interrupted by the user.]"),
+             ]
+         );
++        assert_eq!(
++            interrupted_response(""),
++            "[Interrupted by the user before I replied.]"
++        );
+     }
+ 
+     #[test]
+@@ -2723,10 +2921,7 @@ mod tests {
+         let mut messages = Vec::new();
+         for i in 0..6 {
+             messages.push(Message::user(format!("user turn {i} {}", "x".repeat(200))));
+-            messages.push(Message::assistant(format!(
+-                "assistant turn {i} {}",
+-                "y".repeat(200)
+-            )));
++            messages.push(Message::assistant(format!("assistant turn {i} {}", "y".repeat(200))));
+         }
+         let cut = select_acp_compaction_cut(&messages, 250);
+         assert!(cut >= 2 && cut < messages.len());
+@@ -2745,10 +2940,7 @@ mod loop_watch_tests {
+     fn flags_the_fourth_identical_call_and_ignores_varied_ones() {
+         let mut w = LoopWatch::default();
+         for i in 0..20 {
+-            assert!(
+-                w.record("read", &format!("{{\"path\":\"f{i}\"}}"))
+-                    .is_none()
+-            );
++            assert!(w.record("read", &format!("{{\"path\":\"f{i}\"}}")).is_none());
+         }
+         let mut hit = None;
+         for _ in 0..4 {
+diff --git a/src/main.rs b/src/main.rs
+index 4c4efd2..d3f76f6 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -49,7 +49,7 @@ async fn run() -> anyhow::Result<()> {
+     logging::install_panic_hook();
+     logging::init(&cli);
+ 
+-    let (mut cfg, is_first_startup) = config::load();
++    let (mut cfg, is_first_startup) = config::load(cli.no_project_config);
+ 
+     // CLI MCP flags override config; parse errors exit before anything runs.
+     #[cfg(feature = "mcp")]
+diff --git a/src/permission/checker.rs b/src/permission/checker.rs
+index 9827cc3..abe4b8b 100644
+--- a/src/permission/checker.rs
++++ b/src/permission/checker.rs
+@@ -39,6 +39,8 @@ pub struct PermissionChecker {
+     user_mode: SecurityMode,
+     permission_modes: Vec<SecurityMode>,
+     allow_all_mcp_calls: bool,
++    /// The user let this session leave the sandbox (asked once, covers every later shell command).
++    left_sandbox: bool,
+     /// One-shot: the next `check`/`check_path` call for this tool is forced
+     /// to `Ask`, consumed immediately after. Set by a hook `ask` verdict.
+     #[cfg(feature = "hooks")]
+@@ -202,6 +204,7 @@ impl PermissionChecker {
+             user_mode: mode,
+             permission_modes: resolved_modes,
+             allow_all_mcp_calls: false,
++            left_sandbox: false,
+             #[cfg(feature = "hooks")]
+             pending_forced_ask: None,
+             #[cfg(feature = "hooks")]
+@@ -530,6 +533,14 @@ impl PermissionChecker {
+     }
+ 
+     #[cfg(feature = "mcp")]
++    pub fn left_sandbox(&self) -> bool {
++        self.left_sandbox
++    }
++
++    pub fn set_left_sandbox(&mut self, left: bool) {
++        self.left_sandbox = left;
++    }
++
+     pub fn set_allow_all_mcp_calls(&mut self, allow: bool) {
+         self.allow_all_mcp_calls = allow;
+     }
+diff --git a/src/sandbox.rs b/src/sandbox.rs
+index 2bdb09f..ba7f457 100644
+--- a/src/sandbox.rs
++++ b/src/sandbox.rs
+@@ -566,7 +566,12 @@ impl Sandbox {
+         // the project, which would otherwise gain stray files such as `xcrun_db`.
+         let tmp = {
+             use std::os::unix::fs::DirBuilderExt;
+-            let dir = std::env::temp_dir().join("mocal-tool-tmp");
++            use std::hash::{DefaultHasher, Hash, Hasher};
++            let mut workspace = DefaultHasher::new();
++            cwd.hash(&mut workspace);
++            let dir = crate::session::storage::data_dir()
++                .join("tool-tmp")
++                .join(format!("{:016x}", workspace.finish()));
+             std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+             dir.canonicalize()?
+         };
+@@ -860,7 +865,18 @@ impl Sandbox {
+     }
+ 
+     pub async fn output_command(&self, command: &str) -> std::io::Result<Output> {
+-        let mut cmd = self.wrap_command(command)?;
++        let cmd = self.wrap_command(command)?;
++        self.run_command(cmd).await
++    }
++
++    /// Runs `command` without the sandbox. Only for a call the user has just
++    /// approved by name; the caller owns that check.
++    pub async fn output_command_unsandboxed(&self, command: &str) -> std::io::Result<Output> {
++        let cmd = self.bare_command(command);
++        self.run_command(cmd).await
++    }
++
++    async fn run_command(&self, mut cmd: Command) -> std::io::Result<Output> {
+         // Never inherit stdin: in ACP mode it is the JSON-RPC stream, and in
+         // the TUI a read from the terminal stops the job with SIGTTIN.
+         cmd.stdin(Stdio::null())
+@@ -966,10 +982,7 @@ fn macos_developer_root(dev: &std::path::Path) -> Option<std::path::PathBuf> {
+ /// Shown to the model when a sandboxed command is refused something. Without
+ /// it the raw "Operation not permitted" reads like a broken machine.
+ #[cfg(target_os = "macos")]
+-const MACOS_SANDBOX_HINT: &str = "\n[Mocal sandbox] This command was refused access to something outside what the shell may use. \
+-The shell can read and write only the project folder, and read and run system tools, the installed Xcode or Command Line Tools and Homebrew. \
+-It has no network and cannot read other folders, the home folder or credentials. This is a deliberate limit, not a broken machine. \
+-Do not ask the user to install developer tools. Use tools inside the project (for example .venv) or installed ones, or tell the user what you need and let them run it or grant it.\n";
++const MACOS_SANDBOX_HINT: &str = "\n[Shell sandbox] The command was denied access by its sandbox. Use authorized paths and tools for this session. Folders outside the project cannot be reached from the shell; the read, grep and list_dir tools can open them after the user approves the path. Network access is disabled in this sandbox. If the command truly cannot work inside the sandbox, call bash again with outside_sandbox=true and a plain reason; the user is asked and may refuse.\n";
+ 
+ /// Symlink-resolved containment: whether `inner` is `outer` or lives under it.
+ /// The mount policy turns on this question twice (which masks a read-write
+diff --git a/src/session/storage.rs b/src/session/storage.rs
+index bed6702..bf2d4e5 100644
+--- a/src/session/storage.rs
++++ b/src/session/storage.rs
+@@ -74,6 +74,12 @@ fn session_path(id: &str) -> anyhow::Result<PathBuf> {
+     Ok(session_dir().join(format!("{id}.json")))
+ }
+ 
++/// Sidecar of a stored session: the model-side history of the conversation
++/// (tool calls and results included), which the text transcript cannot hold.
++pub fn run_state_path(id: &str) -> anyhow::Result<PathBuf> {
++    Ok(session_path(id)?.with_extension("run"))
++}
++
+ /// True when a session file with this id already exists.
+ pub fn session_exists(id: &str) -> bool {
+     session_path(id).map(|p| p.exists()).unwrap_or(false)
+diff --git a/src/tests/bash_tests.rs b/src/tests/bash_tests.rs
+index fd92d4b..c17e004 100644
+--- a/src/tests/bash_tests.rs
++++ b/src/tests/bash_tests.rs
+@@ -426,6 +426,8 @@ async fn bash_tool_without_prompt_channel_refuses_forced_ask() {
+             BashArgs {
+                 command: format!("echo pwned > {}", marker.display()),
+                 timeout: None,
++                outside_sandbox: false,
++                reason: None,
+             },
+         )
+         .await
+@@ -444,6 +446,8 @@ async fn bash_tool_default_timeout_kills_command() {
+             BashArgs {
+                 command: "sleep 30".to_string(),
+                 timeout: None,
++                outside_sandbox: false,
++                reason: None,
+             },
+         )
+         .await
+@@ -485,6 +489,8 @@ async fn bash_tool_timeout_does_not_kill_sibling_calls() {
+             BashArgs {
+                 command: "sleep 30".to_string(),
+                 timeout: Some(200),
++                outside_sandbox: false,
++                reason: None,
+             },
+         )
+         .await
+@@ -702,3 +708,85 @@ fn guarded_and_read_only_stay_strict_for_redirection_and_env() {
+         CheckResult::Denied(_)
+     ));
+ }
++
++#[tokio::test]
++async fn outside_sandbox_without_a_reason_is_refused_and_does_not_run() {
++    let marker = std::env::temp_dir().join(format!("zs-outside-{}-{:?}", std::process::id(), std::thread::current().id()));
++    let _ = std::fs::remove_file(&marker);
++    let err = bash_tool(None)
++        .call(
++            &mut rig::tool::ToolContext::new(),
++            BashArgs {
++                command: format!("touch {}", marker.display()),
++                timeout: None,
++                outside_sandbox: true,
++                reason: Some("  ".to_string()),
++            },
++        )
++        .await
++        .unwrap_err();
++    assert!(err.to_string().contains("reason"), "{err}");
++    assert!(!marker.exists());
++}
++
++#[tokio::test]
++async fn outside_sandbox_without_a_way_to_ask_is_refused_and_does_not_run() {
++    let marker = std::env::temp_dir().join(format!("zs-outside-{}-{:?}", std::process::id(), std::thread::current().id()));
++    let _ = std::fs::remove_file(&marker);
++    let err = bash_tool(None)
++        .call(
++            &mut rig::tool::ToolContext::new(),
++            BashArgs {
++                command: format!("touch {}", marker.display()),
++                timeout: None,
++                outside_sandbox: true,
++                reason: Some("the build needs its own cache".to_string()),
++            },
++        )
++        .await
++        .unwrap_err();
++    assert!(err.to_string().contains("approval"), "{err}");
++    assert!(!marker.exists());
++}
++
++#[tokio::test]
++async fn allowing_the_session_asks_once_and_later_calls_need_no_answer() {
++    let permission: PermCheck = Arc::new(Mutex::new(checker(SecurityMode::Guarded)));
++    let (tx, mut rx) = tokio::sync::mpsc::channel::<crate::permission::ask::AskRequest>(4);
++    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
++    let counter = asked.clone();
++    tokio::spawn(async move {
++        while let Some(req) = rx.recv().await {
++            // Only the sandbox question is counted; ordinary prompts still apply.
++            if req.tool.as_str() == "outside the sandbox" {
++                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
++            }
++            let _ = req
++                .reply
++                .send(crate::permission::ask::UserDecision::AllowAlways("x".to_string()));
++        }
++    });
++    let tool = BashTool::new(
++        Some(permission.clone()),
++        Some(tx),
++        Sandbox::new(false, "bwrap"),
++        None,
++        #[cfg(feature = "rtk")]
++        None,
++    );
++    for reason in [Some("needs its own cache".to_string()), None] {
++        tool.call(
++            &mut rig::tool::ToolContext::new(),
++            BashArgs {
++                command: "true".to_string(),
++                timeout: None,
++                outside_sandbox: true,
++                reason,
++            },
++        )
++        .await
++        .unwrap();
++    }
++    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
++    assert!(permission.lock().unwrap().left_sandbox());
++}
+diff --git a/src/tests/parallel_tool_call_tests.rs b/src/tests/parallel_tool_call_tests.rs
+index 3f68fe9..0575cf0 100644
+--- a/src/tests/parallel_tool_call_tests.rs
++++ b/src/tests/parallel_tool_call_tests.rs
+@@ -216,6 +216,7 @@ async fn spawn_agent_events_pair_each_result_with_its_own_call_by_id() {
+                 call_id,
+                 name,
+                 output,
++                ..
+             } => log.push(ToolEvent::Result {
+                 id: call_id,
+                 name: name.to_string(),
+diff --git a/src/tests/runner_usage_tests.rs b/src/tests/runner_usage_tests.rs
+index cef59f1..bfcab84 100644
+--- a/src/tests/runner_usage_tests.rs
++++ b/src/tests/runner_usage_tests.rs
+@@ -133,6 +133,7 @@ async fn every_call_reported_once_and_done_carries_last_call() {
+         Some(AgentEvent::Done {
+             response,
+             last_call,
++            ..
+         }) => {
+             assert_eq!(response.as_str(), "done");
+             // The last call, not rig's run-wide aggregate (2_500 input).
+diff --git a/src/tests/sandbox_required_tests.rs b/src/tests/sandbox_required_tests.rs
+index f2943dd..a4779a9 100644
+--- a/src/tests/sandbox_required_tests.rs
++++ b/src/tests/sandbox_required_tests.rs
+@@ -142,6 +142,8 @@ fn echo_args() -> BashArgs {
+     BashArgs {
+         command: "echo hello".to_string(),
+         timeout: None,
++        outside_sandbox: false,
++        reason: None,
+     }
+ }
+ 
+diff --git a/src/ui/event_handler.rs b/src/ui/event_handler.rs
+index c6686aa..e84e248 100644
+--- a/src/ui/event_handler.rs
++++ b/src/ui/event_handler.rs
+@@ -154,6 +154,7 @@ pub async fn handle_agent_event(
+             call_id: event_id,
+             name,
+             output,
++            ..
+         } => {
+             let call_id = resolve_tool_result_call_id(run, ui.session, &event_id, &name);
+             ui.session.add_tool_result(call_id, &name, &output);
+@@ -234,6 +235,7 @@ pub async fn handle_agent_event(
+         AgentEvent::Done {
+             response,
+             last_call,
++            ..
+         } => {
+             handle_agent_done(response, last_call, renderer, run, ui, chain).await?;
+         }
