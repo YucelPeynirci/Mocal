@@ -12,5 +12,5 @@ git -C "$WORK/src" checkout --quiet "$PIN"
 for p in "$ROOT"/patches/zerostack/*.patch; do git -C "$WORK/src" apply "$p"; done
 # Keep the build machine's paths out of the binary (panic locations).
 export RUSTFLAGS="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$WORK=/build --remap-path-prefix=$HOME=/home"
-(cd "$WORK/src" && cargo build --release --locked --no-default-features --features acp,mcp)
+(cd "$WORK/src" && cargo build --release --locked --no-default-features --features acp,mcp,multimodal)
 echo "$WORK/src/target/release/zerostack"

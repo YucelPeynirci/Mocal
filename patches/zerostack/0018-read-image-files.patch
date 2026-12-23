@@ -1,0 +1,199 @@
+diff --git a/src/agent/tools/read.rs b/src/agent/tools/read.rs
+index d900ad1..7ef7689 100644
+--- a/src/agent/tools/read.rs
++++ b/src/agent/tools/read.rs
+@@ -1,10 +1,21 @@
+-use rig::tool::Tool;
++use rig::tool::{Tool, ToolOutput};
++
++#[cfg(feature = "multimodal")]
++use base64::Engine as _;
++#[cfg(feature = "multimodal")]
++use base64::engine::general_purpose::STANDARD as BASE64;
++#[cfg(feature = "multimodal")]
++use rig::completion::message::{ImageMediaType, MimeType, ToolResultContent};
+ 
+ use crate::agent::tools::crc::{crc32, crc32_hex};
+ use crate::agent::tools::{
+     AskSender, PermCheck, ReadArgs, ToolError, check_perm_path, edit_system,
+ };
+ use crate::config::types::EditSystem;
++#[cfg(feature = "multimodal")]
++use crate::extras::multimodal::{MAX_MEDIA_BYTES, detect_media, sniff_mime};
++#[cfg(feature = "multimodal")]
++use crate::media::MediaKind;
+ 
+ const DEFAULT_MAX_TEXT_SIZE: u64 = 1024 * 1024;
+ 
+@@ -36,16 +47,16 @@ impl Tool for ReadTool {
+ 
+     type Error = ToolError;
+     type Args = ReadArgs;
+-    type Output = String;
++    type Output = ToolOutput;
+ 
+     fn description(&self) -> String {
+         match edit_system() {
+             EditSystem::Similarity => format!(
+-                "Read the contents of a file. Supports text files. Defaults to first {} lines. Use offset/limit for large files.",
++                "Read the contents of a file. Supports text files and images (JPEG, PNG, GIF, WebP). Defaults to first {} lines. Use offset/limit for large files.",
+                 self.max_lines
+             ),
+             EditSystem::Hashedit => format!(
+-                "Read file contents with CRC-32 tagged lines for tag-based editing. Each line is prefixed with 'N|TAG' where TAG is an 8-char hex CRC-32 of the line content. Use these tags with the edit tool for CAS-guarded edits. Defaults to first {} lines.",
++                "Read file contents. Supports text files (with CRC-32 tagged lines for tag-based editing, 'N|TAG' where TAG is an 8-char hex CRC-32) and images (JPEG, PNG, GIF, WebP). Defaults to first {} lines.",
+                 self.max_lines
+             ),
+         }
+@@ -67,7 +78,7 @@ impl Tool for ReadTool {
+         &self,
+         _context: &mut rig::tool::ToolContext,
+         args: ReadArgs,
+-    ) -> Result<String, ToolError> {
++    ) -> Result<ToolOutput, ToolError> {
+         let path = crate::fs::expand_tilde(&args.path);
+         let offset = args.offset.unwrap_or(1).saturating_sub(1);
+         let limit = args.limit.unwrap_or(self.max_lines as usize);
+@@ -81,6 +92,12 @@ impl Tool for ReadTool {
+ 
+         let metadata = tokio::fs::metadata(&path).await?;
+         let file_size = metadata.len();
++        #[cfg(feature = "multimodal")]
++        if let Some(ext_mime) = detect_media(std::path::Path::new(&path))
++            && MediaKind::from_mime(ext_mime) == Some(MediaKind::Image)
++        {
++            return read_image_file(&path, file_size, ext_mime, coaching).await;
++        }
+         if file_size > self.max_text_file_size {
+             tracing::warn!(
+                 "tool read file too large: path={}, size={}, max={}",
+@@ -190,8 +207,54 @@ impl Tool for ReadTool {
+             total_lines,
+             end - start,
+         );
+-        Ok(info)
++        Ok(ToolOutput::text(info))
++    }
++}
++
++#[cfg(feature = "multimodal")]
++async fn read_image_file(
++    path: &str,
++    file_size: u64,
++    ext_mime: &'static str,
++    coaching: Option<String>,
++) -> Result<ToolOutput, ToolError> {
++    if file_size > MAX_MEDIA_BYTES {
++        return Err(ToolError::Msg(format!(
++            "Image file too large ({} bytes). Maximum allowed image size is {} bytes.",
++            file_size, MAX_MEDIA_BYTES
++        )));
++    }
++    let bytes = tokio::fs::read(path).await?;
++    let mime = match sniff_mime(&bytes) {
++        Some(found) if MediaKind::from_mime(found) == Some(MediaKind::Image) => found,
++        Some(found) => {
++            return Err(ToolError::Msg(format!(
++                "File content is {found}, but the extension says {ext_mime}."
++            )));
++        }
++        None => ext_mime,
++    };
++    if let Some(msg) = crate::agent::tools::track_read(path, 0, 0, crc32(&bytes)) {
++        tracing::debug!("tool read blocked (repeated image): path={}", path);
++        return Err(ToolError::Msg(msg));
+     }
++    let summary = format!("File: {} ({}, {} bytes)", path, mime, bytes.len());
++    let info = match coaching {
++        Some(msg) => format!("{}\n\n{}", msg, summary),
++        None => summary,
++    };
++    let media_type = ImageMediaType::from_mime_type(mime);
++    let blocks = vec![
++        ToolResultContent::text(info.clone()),
++        ToolResultContent::image_base64(BASE64.encode(&bytes), media_type, None),
++    ];
++    tracing::debug!(
++        "tool read done (image): path={}, mime={}, bytes={}",
++        path,
++        mime,
++        bytes.len(),
++    );
++    Ok(ToolOutput::content(blocks).unwrap_or_else(|_| ToolOutput::text(info)))
+ }
+ 
+ fn read_bounds(offset: usize, limit: usize, total_lines: usize) -> (usize, usize) {
+@@ -222,4 +285,44 @@ mod tests {
+     fn display_start_handles_empty_file() {
+         assert_eq!(display_start(0, 0), 0);
+     }
++
++    #[cfg(feature = "multimodal")]
++    #[tokio::test]
++    async fn read_tool_returns_image_block_for_jpeg() {
++        use rig::completion::message::{DocumentSourceKind, ImageMediaType, ToolResultContent};
++        use rig::tool::Tool;
++
++        let dir = std::env::temp_dir().join(format!("zs_read_img_{}", uuid::Uuid::new_v4()));
++        std::fs::create_dir_all(&dir).unwrap();
++        let path = dir.join("sample.jpg");
++        let jpeg_bytes = b"\xFF\xD8\xFF\xE0\x00\x10JFIF";
++        std::fs::write(&path, jpeg_bytes).unwrap();
++
++        let tool = super::ReadTool::new(None, None, None, 2000);
++        let mut ctx = rig::tool::ToolContext::new();
++        let out = tool
++            .call(
++                &mut ctx,
++                crate::agent::tools::ReadArgs {
++                    path: path.to_string_lossy().into_owned(),
++                    offset: None,
++                    limit: None,
++                },
++            )
++            .await
++            .unwrap();
++        let _ = std::fs::remove_dir_all(&dir);
++
++        let content = out.as_content();
++        assert_eq!(content.len(), 2);
++        let ToolResultContent::Text(t) = &content[0] else {
++            panic!("expected text summary first");
++        };
++        assert!(t.text.contains("image/jpeg"));
++        let ToolResultContent::Image(img) = &content[1] else {
++            panic!("expected image block second");
++        };
++        assert_eq!(img.media_type, Some(ImageMediaType::JPEG));
++        assert!(matches!(img.data, DocumentSourceKind::Base64(_)));
++    }
+ }
+diff --git a/src/tests/tools_mod_tests.rs b/src/tests/tools_mod_tests.rs
+index 3f408a8..7e01122 100644
+--- a/src/tests/tools_mod_tests.rs
++++ b/src/tests/tools_mod_tests.rs
+@@ -220,11 +220,11 @@ async fn read_tool_allows_reread_after_external_change() {
+     let mut context = rig::tool::ToolContext::new();
+ 
+     let first = tool.call(&mut context, args()).await.unwrap();
+-    assert!(first.contains("count=1"));
++    assert!(first.as_text().unwrap().contains("count=1"));
+ 
+     std::fs::write(tmp.path(), "count=2\n").unwrap();
+     let second = tool.call(&mut context, args()).await.unwrap();
+-    assert!(second.contains("count=2"));
++    assert!(second.as_text().unwrap().contains("count=2"));
+ 
+     let third = tool.call(&mut context, args()).await;
+     assert!(third.is_err());
+@@ -250,8 +250,8 @@ async fn read_tool_allows_repeated_reads_when_disabled() {
+ 
+     let first = tool.call(&mut context, args()).await.unwrap();
+     let second = tool.call(&mut context, args()).await.unwrap();
+-    assert!(first.contains("count=1"));
+-    assert!(second.contains("count=1"));
++    assert!(first.as_text().unwrap().contains("count=1"));
++    assert!(second.as_text().unwrap().contains("count=1"));
+ }
+ 
+ #[test]

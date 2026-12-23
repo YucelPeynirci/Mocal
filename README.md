@@ -83,7 +83,7 @@ CACHE_DIR="$HOME/Library/Caches/mocal-standalone"
 mkdir -p "$CACHE_DIR"
 "$HOME/Applications/Mocal.app/Contents/Helpers/oxil-server" \
   --model-dir "$MODEL_DIR" --host 127.0.0.1 --port 18081 \
-  --ssd-cache-dir "$CACHE_DIR" --vision off
+  --ssd-cache-dir "$CACHE_DIR" --vision lazy
 ```
 
 Point your harness at `http://127.0.0.1:18081/v1`. If Mocal is already open, connecting to `18080` avoids loading a second copy of the weights.
