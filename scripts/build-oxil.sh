@@ -12,5 +12,8 @@ git -C "$WORK/src" checkout --quiet "$PIN"
 for p in "$ROOT"/patches/oxil/*.patch; do [ -f "$p" ] && git -C "$WORK/src" apply "$p"; done
 # Needs MLX headers/libs at $MLX_DIR (developer machines only; the app bundles libmlx). Build MLX with
 # scripts/build-mlx.sh and run this with MACOSX_DEPLOYMENT_TARGET=14.0 so the engine targets macOS 14.
+# Keep the build machine's paths out of the binary (panic locations).
+export CARGO_PROFILE_RELEASE_STRIP=none
+export RUSTFLAGS="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$WORK=/build --remap-path-prefix=$HOME=/home"
 (cd "$WORK/src" && cargo build --release --locked -p oxil-server)
 echo "$WORK/src/target/release/oxil-server"
