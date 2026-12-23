@@ -3,7 +3,7 @@
 # Developer-only; end users receive the prebuilt binary.
 # Usage: scripts/build-zerostack.sh <empty-work-dir>
 set -eu
-PIN=59cf3fa7f9aa874648166bdb62b24d156fcf6698
+PIN=0f87779b9235609318667bde39da6c2df5851def
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 WORK=${1:?usage: build-zerostack.sh <empty-work-dir>}
 [ -z "$(ls -A "$WORK" 2>/dev/null)" ] || { echo "work dir must be empty" >&2; exit 1; }

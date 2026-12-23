@@ -2,7 +2,7 @@
 
 **Benchmark conditions.** The project owner confirmed that the historical in-house benchmarks reported here ran with macOS Low Power Mode enabled.
 
-Pinned to upstream commit `59cf3fa7f9aa874648166bdb62b24d156fcf6698` (after v1.8.7, GPL-3.0-only), built with `--no-default-features --features acp,mcp` by `scripts/build-zerostack.sh`. Patches live in `patches/zerostack/` (0001-0004) and are intended for upstream submission.
+Pinned to upstream commit `0f87779b9235609318667bde39da6c2df5851def` (after v1.8.7, 2026-12-23, GPL-3.0-only), built with `--no-default-features --features acp,mcp` by `scripts/build-zerostack.sh`. Patches live in `patches/zerostack/` (0001-0004) and are intended for upstream submission.
 
 **Upstream sync (2026-12-23).** Upstream merged our project-scope, ACP session persistence, context compaction, live usage and repeated-tool-call-loop changes. The patch set was consolidated: 0001-0003 are the macOS shell isolation, shell temp-file and image-read patches; 0004 carries the remaining ACP context/history and sandbox-escalation changes on top of upstream. The numbered list below still describes the behaviour; items upstream already ships are no longer patches.
 
