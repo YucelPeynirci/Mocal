@@ -4,7 +4,7 @@
 
 ## MVP
 
-- [x] Select GPL-3.0-only and upstream ZeroStack with ACP/stdio.
+- [x] Select MIT for Mocal code (ZeroStack and its patches stay GPL-3.0-only) and upstream ZeroStack with ACP/stdio.
 - [ ] Pin and test a minimal ZeroStack build (ACP only where supported); verify local Qwen4 tool calling, permissions, cancellation, resume and project isolation. _Status: built and pinned; ACP, restrictive/guarded permissions, cancel, resume and project isolation verified with a stub provider (docs/ZEROSTACK.md); three upstream patches. Real Qwen4 tool call (write, permission asked) verified in two concurrent tabs on the isolated engine; engine death ends the turn cleanly.__
 - [ ] Benchmark Oxil first. Inspect existing memory, expert and KV cache mechanisms before writing code. Compare compatible alternatives only if required; ship one backend. _Status: built from the pinned commit; real Qwen4 inference ran on an isolated server with the checkpoint read in place (docs/OXIL.md). Measured fully resident throughput at about 42 tok/s for short outputs and benchmarked 32, 64, 128 and 256 expert slots._
 - [x] Replace model selection with the single pinned Qwen4-35B-A3B-oQ3e-mtp checkpoint; remove automatic quantization/model switching and user-facing model options. Retain only engine-required auxiliary assets with verified licenses. _Done: manifest has one model, the Q2.5 and drafter entries and `choose` are gone; verified by unit tests, manifest regenerated twice byte-identically from Hugging Face._

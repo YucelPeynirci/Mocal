@@ -2,7 +2,7 @@
 
 | Component | License | Source |
 | --- | --- | --- |
-| Mocal | GPL-3.0-only | this repository |
+| Mocal (app, scripts, docs) | MIT | this repository |
 | ZeroStack with local patches | GPL-3.0-only | https://github.com/gi-dellav/zerostack at the commit pinned in `scripts/build-zerostack.sh` |
 | Oxil with local patches | Apache-2.0 | https://github.com/zach0028/oxil at the commit pinned in `scripts/build-oxil.sh` |
 | MLX 0.32.5 including its Metal kernels (the in-tree JACCL library is not shipped) | MIT | https://github.com/ml-explore/mlx/tree/v0.32.5 |
@@ -11,6 +11,6 @@
 
 [The crate license inventory](dependency-licenses.tsv) records Cargo-declared license expressions and origins reachable through normal and build edges of the locked arm64 macOS Oxil server and ACP/MCP ZeroStack dependency graphs. It is a source/build inventory and can include platform, codegen and feature branches whose code does not reach a shipped executable. No reachable crate lacked a declared expression. The inventory includes `option-ext` under MPL-2.0 and certificate data under CDLA-Permissive-2.0; preserve their applicable terms and notices. Review the exact linked code and collect each required text and notice before binary distribution. MLX incorporates C/C++ build inputs; the Rust inventory does not cover these. Preserve the MLX MIT and metal-cpp Apache license texts and verify notices for native inputs such as fmt, nlohmann/json and gguflib. [Pinned MLX build configuration](https://github.com/ml-explore/mlx/blob/v0.32.5/CMakeLists.txt)
 
-For distribution, supply the GPL Corresponding Source for the app and patched ZeroStack, including the exact upstream sources, dependency source and scripts needed to build and install the corresponding binaries. Preserve copyright and license notices, and include applicable GPL installation information, Apache license/NOTICE and modification notices. `SOURCE.md` maps each shipped binary to its source and lists the notice files bundled in the app. [GPL-3.0 text](../LICENSE)
+For distribution, supply the GPL Corresponding Source for patched ZeroStack, including the exact upstream sources, dependency source and scripts needed to build and install the corresponding binaries. Preserve copyright and license notices, and include applicable GPL installation information, Apache license/NOTICE and modification notices. `SOURCE.md` maps each shipped binary to its source and lists the notice files bundled in the app. [MIT text](../LICENSE) · [GPL-3.0 text](../patches/zerostack/LICENSE)
 
 The repository and named history were checked for model weights, private key/archive formats, local database and log artifacts, environment files and hardcoded personal paths. Keep benchmark logs, real conversations, downloaded model weights and credentials in user-owned paths outside the repo.

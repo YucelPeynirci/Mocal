@@ -46,7 +46,8 @@ else
   MINIMUM=$(python3 "$ROOT/scripts/audit-app.py" "$APP")
 fi
 cp "$ROOT/release/model-manifest.json" "$APP/Contents/Resources/manifest.json"
-cp "$ROOT/LICENSE" "$APP/Contents/Resources/licenses/Mocal-GPL-3.0.txt"
+cp "$ROOT/LICENSE" "$APP/Contents/Resources/licenses/Mocal-MIT.txt"
+cp "$ROOT/patches/zerostack/LICENSE" "$APP/Contents/Resources/licenses/ZeroStack-GPL-3.0.txt"
 cp "$ROOT/docs/THIRD_PARTY.md" "$APP/Contents/Resources/licenses/THIRD_PARTY.md"
 cp "$ROOT/docs/dependency-licenses.tsv" "$ROOT/docs/SOURCE.md" "$ROOT"/docs/licenses/* "$NOTICES" "$APP/Contents/Resources/licenses/"
 cp "$MLX/../LICENSE" "$APP/Contents/Resources/licenses/MLX-MIT.txt"

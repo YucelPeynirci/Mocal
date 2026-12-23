@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <sub>Apple Silicon · macOS 14+ target · Offline after setup · No sudo, Homebrew, or account required · GPL-3.0-only</sub>
+  <sub>Apple Silicon · macOS 14+ target · Offline after setup · No sudo, Homebrew, or account required · MIT</sub>
 </p>
 
 ---
@@ -95,4 +95,4 @@ Point your harness at `http://127.0.0.1:18081/v1`. If Mocal is already open, con
 
 - **Architecture:** [Oxil integration](docs/OXIL.md) · [ZeroStack integration](docs/ZEROSTACK.md) · [Source for shipped binaries](docs/SOURCE.md)
 - **Project:** [Roadmap](TODO.md) · [Release & verification notes](docs/RELEASE.md)
-- **Licenses:** [GPL-3.0-only](LICENSE) · [Third-party licenses](docs/THIRD_PARTY.md)
+- **Licenses:** [MIT](LICENSE) (ZeroStack and its patches: [GPL-3.0-only](patches/zerostack/LICENSE)) · [Third-party licenses](docs/THIRD_PARTY.md)
