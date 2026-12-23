@@ -1,17 +1,16 @@
 <p align="center">
-  <img src="docs/images/icon.png" width="96" alt="Mocal app icon">
+  <img src="docs/brand/mocal-icon.svg" width="128" alt="Mocal">
 </p>
 
 <h1 align="center">Mocal</h1>
 
 <p align="center">
   <strong>Local AI for your Mac.</strong><br>
-  A private, native local AI coding agent for Apple Silicon.<br>
-  Open any folder to explain code, edit files, and run tests—powered by a local 35B MoE model that adapts to your Mac’s live memory.
+  Open a folder. Ask about your code, edit files and run tests. The model runs on your Mac and adapts to its live memory.
 </p>
 
 <p align="center">
-  <sub>Apple Silicon · macOS 14+ target · Offline after setup · No sudo, Homebrew, or account required · MIT</sub>
+  <sub>Apple Silicon · macOS 14+ target · Offline after setup · No sudo, Homebrew or account required · MIT</sub>
 </p>
 
 ---
@@ -88,6 +87,12 @@ mkdir -p "$CACHE_DIR"
 ```
 
 Point your harness at `http://127.0.0.1:18081/v1`. If Mocal is already open, connecting to `18080` avoids loading a second copy of the weights.
+
+---
+
+## Brand
+
+The Mocal mark is a continuous white waveform inside a blue-to-violet rounded square. The tagline is **Local AI for your Mac.**, used exactly as written, with the period. Colors: Midnight `#111017`, icon surface `#14131C`, soft white `#F7F7FA`, muted silver `#B5B3BF`, electric blue `#528CEB`, violet `#8C61E7`. Type: SF Pro. The source mark is [docs/brand/mocal-icon.svg](docs/brand/mocal-icon.svg); `scripts/make-icon.swift` builds the app icon from the same geometry.
 
 ---
 
