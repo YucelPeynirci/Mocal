@@ -408,3 +408,78 @@ fn enforce_ssd_limit(dir: &Path, max_bytes: u64) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_dummy_cache(tokens: Vec<i32>) -> ModelCache {
+        let mut mc = ModelCache::new(&[false, true]);
+        if let LayerCache::Linear(ref mut lc) = mc.layers[0] {
+            lc.conv_state = Some(Array::from_i32_slice(&[1, 2, 3, 4], &[1, 2, 2]));
+            lc.ssm_state = Some(Array::ones(&[1, 2, 2], Dtype::F32));
+        }
+        if let LayerCache::Full(ref mut fc) = mc.layers[1] {
+            let k = Array::ones(&[1, 1, tokens.len() as i32, 4], Dtype::F32);
+            let v = Array::zeros(&[1, 1, tokens.len() as i32, 4], Dtype::F32);
+            fc.update_kv(&k, &v);
+        }
+        mc.tokens = tokens;
+        mc
+    }
+
+    #[test]
+    fn ram_and_ssd_prefix_cache_roundtrip_and_corruption_resilience() {
+        let dir = std::env::temp_dir().join(format!("mmlx_kv_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut pc = PrefixCache::new(Some(dir.clone()), 1);
+
+        let prefix: Vec<i32> = (1..=40).collect();
+        pc.insert(make_dummy_cache(prefix.clone()));
+
+        let mut query = prefix.clone();
+        query.extend_from_slice(&[99, 100]);
+
+        // RAM hit
+        let hit_ram = pc.lookup(&query).expect("RAM prefix hit");
+        assert_eq!(hit_ram.seq_len(), 40);
+
+        // Exact-length query must NOT match (need >= 1 token left for logits)
+        assert!(pc.lookup(&prefix).is_none());
+
+        // Evict RAM -> must still hit via SSD chunks/*.kv
+        pc.evict_ram();
+        let hit_ssd = pc.lookup(&query).expect("SSD prefix hit");
+        assert_eq!(hit_ssd.seq_len(), 40);
+        if let LayerCache::Full(ref fc) = hit_ssd.layers[1] {
+            assert_eq!(fc.offset, 40);
+            assert!(fc.keys.is_some());
+        } else {
+            panic!("expected full attention layer");
+        }
+
+        // Corrupt the .kv file -> lookup must fail gracefully without panicking
+        for e in fs::read_dir(dir.join("chunks")).unwrap().flatten() {
+            fs::write(e.path(), b"CORRUPT").unwrap();
+        }
+        assert!(pc.lookup(&query).is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ssd_limit_evicts_oldest_files() {
+        let dir = std::env::temp_dir().join(format!("mmlx_kv_evict_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let p1 = dir.join("a.kv");
+        let p2 = dir.join("b.kv");
+        fs::write(&p1, vec![1u8; 200]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(&p2, vec![2u8; 200]).unwrap();
+        enforce_ssd_limit(&dir, 250);
+        assert!(!p1.exists());
+        assert!(p2.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

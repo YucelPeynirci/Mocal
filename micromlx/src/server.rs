@@ -11,7 +11,7 @@ use crate::qwen4::Qwen4Model;
 use crate::tokenizer::{format_chat_prompt, parse_tool_calls, ChatMessage, Tokenizer, ToolCallMsg};
 
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -21,13 +21,71 @@ use std::convert::Infallible;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::ReceiverStream;
 
 const PREFILL_CHUNK_SIZE: usize = 512;
+const TOOL_CALL_OPEN_TAG: &str = "<tool_call>";
+
+static PRNG_STATE: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
+
+/// Incremental filter that suppresses `<tool_call>...` from streamed assistant text
+/// even when `<tool_call>` is split across multiple tokens.
+pub(crate) struct ToolCallStreamFilter {
+    pending: String,
+    suppressed: bool,
+}
+
+impl ToolCallStreamFilter {
+    pub(crate) fn new() -> Self {
+        Self {
+            pending: String::new(),
+            suppressed: false,
+        }
+    }
+
+    pub(crate) fn push(&mut self, piece: &str) -> Option<String> {
+        if self.suppressed {
+            return None;
+        }
+        self.pending.push_str(piece);
+        if let Some(pos) = self.pending.find(TOOL_CALL_OPEN_TAG) {
+            let emit = self.pending[..pos].to_string();
+            self.pending.clear();
+            self.suppressed = true;
+            return if emit.is_empty() { None } else { Some(emit) };
+        }
+        // Hold back any trailing suffix that could be the start of `<tool_call>`.
+        let max_hold = TOOL_CALL_OPEN_TAG.len() - 1;
+        let mut hold = 0usize;
+        for cand in (1..=max_hold.min(self.pending.len())).rev() {
+            if self.pending.is_char_boundary(self.pending.len() - cand)
+                && TOOL_CALL_OPEN_TAG.starts_with(&self.pending[self.pending.len() - cand..])
+            {
+                hold = cand;
+                break;
+            }
+        }
+        let emit_len = self.pending.len() - hold;
+        if emit_len == 0 {
+            return None;
+        }
+        let emit = self.pending[..emit_len].to_string();
+        self.pending.drain(..emit_len);
+        Some(emit)
+    }
+
+    pub(crate) fn finish(&mut self) -> Option<String> {
+        if self.suppressed || self.pending.is_empty() {
+            self.pending.clear();
+            return None;
+        }
+        Some(std::mem::take(&mut self.pending))
+    }
+}
 
 #[derive(Clone)]
 pub struct EngineConfig {
@@ -74,6 +132,7 @@ struct TelemetryRecord {
 }
 
 enum StreamItem {
+    Admitted,
     Delta {
         content: Option<String>,
         reasoning: Option<String>,
@@ -82,6 +141,7 @@ enum StreamItem {
         prompt_tokens: usize,
         completion_tokens: usize,
         finish_reason: String,
+        clean_content: String,
         tool_calls: Vec<ToolCallMsg>,
     },
     Overloaded(String),
@@ -113,12 +173,35 @@ fn should_enable_thinking(req: &ChatCompletionRequest) -> bool {
     }
 }
 
-fn sample_token(logits_1d: &Array, temperature: f32) -> i32 {
-    if temperature <= 1e-4 {
-        return logits_1d.argmax(-1).item_i32();
+fn next_rand_unit_f32() -> f32 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(1);
+    let prev = PRNG_STATE.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
+    let mut x = prev ^ nanos.rotate_left(17);
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    let y = x.wrapping_mul(0x2545_F491_4F6C_DD1D);
+    ((y >> 40) as f32) / ((1u32 << 24) as f32)
+}
+
+pub(crate) fn sample_from_logits_slice(vals: &[f32], temperature: f32, top_p: f32, rand_u: f32) -> i32 {
+    if vals.is_empty() {
+        return 0;
     }
-    // Lightweight top-p / temperature sampling on CPU over float32 logits.
-    let vals = logits_1d.to_vec_f32();
+    if temperature <= 1e-4 {
+        let mut best_i = 0usize;
+        let mut best_v = f32::NEG_INFINITY;
+        for (i, &v) in vals.iter().enumerate() {
+            if v > best_v {
+                best_v = v;
+                best_i = i;
+            }
+        }
+        return best_i as i32;
+    }
     let inv_t = 1.0 / temperature.max(1e-4);
     let max_v = vals.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let mut probs: Vec<(usize, f32)> = Vec::with_capacity(64);
@@ -131,25 +214,40 @@ fn sample_token(logits_1d: &Array, temperature: f32) -> i32 {
         }
     }
     if probs.is_empty() || sum <= 0.0 {
-        return logits_1d.argmax(-1).item_i32();
+        return 0;
     }
-    // Simple xorshift seeded from nanosecond clock (no extra crate dependency).
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(1);
-    let mut x = nanos ^ (nanos << 13);
-    x ^= x >> 7;
-    x ^= x << 17;
-    let r = ((x & 0xFFFF_FFFF) as f32 / (u32::MAX as f32)) * sum;
+    let effective_top_p = top_p.clamp(1e-4, 1.0);
+    if effective_top_p < 1.0 {
+        probs.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        let mut cum = 0.0f32;
+        let mut keep = 0usize;
+        for &(_, p) in &probs {
+            cum += p / sum;
+            keep += 1;
+            if cum >= effective_top_p {
+                break;
+            }
+        }
+        probs.truncate(keep.max(1));
+        sum = probs.iter().map(|&(_, p)| p).sum();
+    }
+    let r = rand_u.clamp(0.0, 0.999_999) * sum;
     let mut acc = 0.0f32;
-    for (idx, p) in probs {
+    for &(idx, p) in &probs {
         acc += p;
         if acc >= r {
             return idx as i32;
         }
     }
-    logits_1d.argmax(-1).item_i32()
+    probs[0].0 as i32
+}
+
+fn sample_token(logits_1d: &Array, temperature: f32, top_p: f32) -> i32 {
+    if temperature <= 1e-4 {
+        return logits_1d.argmax(-1).item_i32();
+    }
+    let vals = logits_1d.to_vec_f32();
+    sample_from_logits_slice(&vals, temperature, top_p, next_rand_unit_f32())
 }
 
 fn flush_telemetry(path: Option<&PathBuf>, rec: &TelemetryRecord) {
@@ -189,16 +287,16 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
                 return;
             }
         };
-        let mut model = match Qwen4Model::load(&worker_cfg.model_dir, initial_slots) {
-            Ok(m) => m,
+        let mut model: Option<Qwen4Model> = match Qwen4Model::load(&worker_cfg.model_dir, initial_slots) {
+            Ok(m) => Some(m),
             Err(e) => {
                 let _ = ready_tx.send(Err(format!("model load failed: {e}")));
                 return;
             }
         };
-        let max_ctx = model.config.max_position_embeddings;
-        expert_slots_worker.store(model.current_expert_slots(), Ordering::Relaxed);
-        let _ = ready_tx.send(Ok((max_ctx, model.current_expert_slots())));
+        let max_ctx = model.as_ref().unwrap().config.max_position_embeddings;
+        expert_slots_worker.store(model.as_ref().unwrap().current_expert_slots(), Ordering::Relaxed);
+        let _ = ready_tx.send(Ok((max_ctx, model.as_ref().unwrap().current_expert_slots())));
 
         let mut prefix_cache = PrefixCache::new(worker_cfg.ssd_cache_dir.clone(), worker_cfg.ssd_max_gb);
         let telemetry_path = worker_cfg
@@ -207,26 +305,38 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
             .map(|d| d.join("telemetry.jsonl"));
         let mut monitor = MemoryMonitor::new();
         let mut last_idle_check = Instant::now();
+        let mut last_activity = Instant::now();
 
         loop {
-            // Poll for incoming job with 5-second idle timeout for idle pressure relief.
+            // Poll for incoming job with 5-second idle timeout for idle pressure relief / unload.
             let maybe_job = match job_rx.try_recv() {
                 Ok(j) => Some(j),
                 Err(mpsc::error::TryRecvError::Empty) => {
                     std::thread::sleep(Duration::from_millis(20));
-                    if last_idle_check.elapsed() >= Duration::from_secs(5) {
+                    if worker_cfg.idle_unload_secs > 0
+                        && model.is_some()
+                        && last_activity.elapsed() >= Duration::from_secs(worker_cfg.idle_unload_secs)
+                    {
+                        prefix_cache.evict_ram();
+                        model = None;
+                        mlx::clear_cache();
+                        expert_slots_worker.store(0, Ordering::Relaxed);
+                        last_idle_check = Instant::now();
+                    } else if last_idle_check.elapsed() >= Duration::from_secs(5) {
                         last_idle_check = Instant::now();
                         let sample = MemorySample::sample_macos();
                         let level = monitor.evaluate(sample, Instant::now());
                         if level > PressureLevel::Normal {
                             mlx::clear_cache();
                             prefix_cache.evict_ram();
-                            if worker_cfg.pinned_expert_slots.is_none()
-                                && model.current_expert_slots() > MIN_EXPERT_SLOTS
-                            {
-                                let halved = (model.current_expert_slots() / 2).max(MIN_EXPERT_SLOTS);
-                                let _ = model.resize_experts(halved);
-                                expert_slots_worker.store(model.current_expert_slots(), Ordering::Relaxed);
+                            if let Some(m) = model.as_mut() {
+                                if worker_cfg.pinned_expert_slots.is_none()
+                                    && m.current_expert_slots() > MIN_EXPERT_SLOTS
+                                {
+                                    let halved = (m.current_expert_slots() / 2).max(MIN_EXPERT_SLOTS);
+                                    let _ = m.resize_experts(halved);
+                                    expert_slots_worker.store(m.current_expert_slots(), Ordering::Relaxed);
+                                }
                             }
                         }
                     }
@@ -236,8 +346,22 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
             };
 
             let Some(job) = maybe_job else { continue };
+            if model.is_none() {
+                match Qwen4Model::load(&worker_cfg.model_dir, initial_slots) {
+                    Ok(m) => {
+                        expert_slots_worker.store(m.current_expert_slots(), Ordering::Relaxed);
+                        model = Some(m);
+                    }
+                    Err(e) => {
+                        let _ = job.tx.blocking_send(StreamItem::Error(format!(
+                            "model reload failed: {e}"
+                        )));
+                        continue;
+                    }
+                }
+            }
             handle_job(
-                &mut model,
+                model.as_mut().unwrap(),
                 &tokenizer,
                 &mut prefix_cache,
                 &mut monitor,
@@ -246,6 +370,7 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
                 &expert_slots_worker,
                 job,
             );
+            last_activity = Instant::now();
             last_idle_check = Instant::now();
         }
     });
@@ -349,6 +474,10 @@ fn handle_job(
         }
     }
 
+    if job.tx.blocking_send(StreamItem::Admitted).is_err() {
+        return;
+    }
+
     let enable_thinking = should_enable_thinking(&job.req);
     let prompt_str = format_chat_prompt(
         &job.req.messages,
@@ -370,6 +499,7 @@ fn handle_job(
         .or(job.req.max_tokens)
         .unwrap_or(4096);
     let temperature = job.req.temperature.unwrap_or(0.0);
+    let top_p = job.req.top_p.unwrap_or(1.0);
 
     // Reuse longest matching prefix from RAM/SSD cache.
     let mut cache = prefix_cache
@@ -478,7 +608,7 @@ fn handle_job(
     let mut in_think = enable_thinking;
     let mut utf8_buf: Vec<u8> = Vec::new();
     let mut full_content = String::new();
-    let mut suppress_tool_stream = false;
+    let mut tool_filter = ToolCallStreamFilter::new();
     let mut finish_reason = "length".to_string();
     let mut cancelled = false;
 
@@ -489,7 +619,7 @@ fn handle_job(
         }
 
         let logits_1d = logits.reshape(&[model.config.vocab_size as i32]);
-        let next_id = sample_token(&logits_1d, temperature);
+        let next_id = sample_token(&logits_1d, temperature, top_p);
         if next_id < 0 || tokenizer.is_eos(next_id as u32) {
             finish_reason = "stop".to_string();
             break;
@@ -520,14 +650,11 @@ fn handle_job(
                     }
                 } else {
                     full_content.push_str(&piece);
-                    if full_content.contains("<tool_call>") {
-                        suppress_tool_stream = true;
-                    }
-                    if !suppress_tool_stream {
+                    if let Some(emit) = tool_filter.push(&piece) {
                         if job
                             .tx
                             .blocking_send(StreamItem::Delta {
-                                content: Some(piece),
+                                content: Some(emit),
                                 reasoning: None,
                             })
                             .is_err()
@@ -604,7 +731,14 @@ fn handle_job(
         return;
     }
 
-    let (_clean, tool_calls) = parse_tool_calls(&full_content);
+    if let Some(tail) = tool_filter.finish() {
+        let _ = job.tx.blocking_send(StreamItem::Delta {
+            content: Some(tail),
+            reasoning: None,
+        });
+    }
+
+    let (clean_content, tool_calls) = parse_tool_calls(&full_content);
     if !tool_calls.is_empty() {
         finish_reason = "tool_calls".to_string();
     }
@@ -613,6 +747,7 @@ fn handle_job(
         prompt_tokens: prompt_len,
         completion_tokens,
         finish_reason,
+        clean_content,
         tool_calls,
     });
 }
@@ -662,7 +797,10 @@ async fn health_handler(State(st): State<Arc<SharedState>>) -> Json<serde_json::
         "model": st.model_id,
         "max_context_tokens": st.max_context_tokens,
         "expert_slots": st.expert_slots.load(Ordering::Relaxed),
+        "gpu_active_bytes": mlx::get_active_memory(),
+        "gpu_cache_bytes": mlx::get_cache_memory(),
         "footprint_bytes": sample.footprint_bytes,
+        "phys_footprint_bytes": sample.footprint_bytes,
         "available_bytes": sample.available_bytes,
         "kernel_pressure": sample.kernel_pressure,
     }))
@@ -677,6 +815,17 @@ async fn models_handler(State(st): State<Arc<SharedState>>) -> Json<serde_json::
             "owned_by": "microMLX"
         }]
     }))
+}
+
+fn overloaded_response(msg: String) -> Response {
+    let mut resp = (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(serde_json::json!({"error": {"message": msg, "type": "memory_pressure"}})),
+    )
+        .into_response();
+    resp.headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
+    resp
 }
 
 async fn chat_completions_handler(
@@ -694,11 +843,7 @@ async fn chat_completions_handler(
     };
 
     if st.job_tx.send(job).await.is_err() {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": {"message": "engine unavailable"}})),
-        )
-            .into_response();
+        return overloaded_response("engine unavailable".into());
     }
 
     let created = SystemTime::now()
@@ -708,17 +853,11 @@ async fn chat_completions_handler(
     let id = format!("chatcmpl-mmlx-{created}");
 
     if !stream_mode {
-        let mut content = String::new();
         let mut reasoning = String::new();
         while let Some(item) = rx.recv().await {
             match item {
-                StreamItem::Delta {
-                    content: c,
-                    reasoning: r,
-                } => {
-                    if let Some(s) = c {
-                        content.push_str(&s);
-                    }
+                StreamItem::Admitted => {}
+                StreamItem::Delta { reasoning: r, .. } => {
                     if let Some(s) = r {
                         reasoning.push_str(&s);
                     }
@@ -727,11 +866,16 @@ async fn chat_completions_handler(
                     prompt_tokens,
                     completion_tokens,
                     finish_reason,
+                    clean_content,
                     tool_calls,
                 } => {
                     let mut msg = serde_json::json!({
                         "role": "assistant",
-                        "content": if content.is_empty() && !tool_calls.is_empty() { serde_json::Value::Null } else { serde_json::Value::String(content) }
+                        "content": if clean_content.is_empty() && !tool_calls.is_empty() {
+                            serde_json::Value::Null
+                        } else {
+                            serde_json::Value::String(clean_content)
+                        }
                     });
                     if !reasoning.is_empty() {
                         msg["reasoning_content"] = serde_json::Value::String(reasoning);
@@ -757,13 +901,7 @@ async fn chat_completions_handler(
                     }))
                     .into_response();
                 }
-                StreamItem::Overloaded(msg) => {
-                    return (
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        Json(serde_json::json!({"error": {"message": msg, "type": "memory_pressure"}})),
-                    )
-                        .into_response();
-                }
+                StreamItem::Overloaded(msg) => return overloaded_response(msg),
                 StreamItem::Error(msg) => {
                     return (
                         StatusCode::INTERNAL_SERVER_ERROR,
@@ -780,7 +918,28 @@ async fn chat_completions_handler(
             .into_response();
     }
 
-    // Streaming SSE response. Dropping the stream sets `cancelled` so the worker stops immediately.
+    // Wait for admission decision before committing 200 OK SSE headers so Hard pressure
+    // returns a proper HTTP 503 with Retry-After even for streaming requests.
+    match rx.recv().await {
+        Some(StreamItem::Admitted) => {}
+        Some(StreamItem::Overloaded(msg)) => return overloaded_response(msg),
+        Some(StreamItem::Error(msg)) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": {"message": msg}})),
+            )
+                .into_response();
+        }
+        _ => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": {"message": "engine closed before admission"}})),
+            )
+                .into_response();
+        }
+    }
+
+    // Streaming SSE response. Dropping the stream sets `cancelled` immediately (even during prefill).
     struct CancelOnDrop(Arc<AtomicBool>);
     impl Drop for CancelOnDrop {
         fn drop(&mut self) {
@@ -791,8 +950,16 @@ async fn chat_completions_handler(
     let (sse_tx, sse_rx) = mpsc::channel::<Result<Event, Infallible>>(64);
     tokio::spawn(async move {
         let _guard = CancelOnDrop(cancelled);
-        while let Some(item) = rx.recv().await {
+        loop {
+            let item = tokio::select! {
+                _ = sse_tx.closed() => break,
+                maybe = rx.recv() => match maybe {
+                    Some(i) => i,
+                    None => break,
+                }
+            };
             match item {
+                StreamItem::Admitted => {}
                 StreamItem::Delta { content, reasoning } => {
                     let mut delta = serde_json::Map::new();
                     if let Some(c) = content {
@@ -825,6 +992,7 @@ async fn chat_completions_handler(
                     completion_tokens,
                     finish_reason,
                     tool_calls,
+                    ..
                 } => {
                     if !tool_calls.is_empty() {
                         let tc_deltas: Vec<serde_json::Value> = tool_calls
@@ -894,4 +1062,70 @@ async fn chat_completions_handler(
     Sse::new(ReceiverStream::new(sse_rx))
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_call_stream_filter_handles_split_tag_and_false_alarms() {
+        let mut f = ToolCallStreamFilter::new();
+        let mut emitted = String::new();
+        for piece in ["Merhaba ", "<to", "ol_info>", " devam ", "<", "tool", "_call", ">", "{\"name\":\"x\"}"] {
+            if let Some(s) = f.push(piece) {
+                emitted.push_str(&s);
+            }
+        }
+        if let Some(tail) = f.finish() {
+            emitted.push_str(&tail);
+        }
+        assert_eq!(emitted, "Merhaba <tool_info> devam ");
+    }
+
+    #[test]
+    fn tool_call_stream_filter_flushes_trailing_partial_on_finish() {
+        let mut f = ToolCallStreamFilter::new();
+        let mut emitted = String::new();
+        for piece in ["2 < 3 and ", "<to"] {
+            if let Some(s) = f.push(piece) {
+                emitted.push_str(&s);
+            }
+        }
+        if let Some(tail) = f.finish() {
+            emitted.push_str(&tail);
+        }
+        assert_eq!(emitted, "2 < 3 and <to");
+    }
+
+    #[test]
+    fn sample_logits_respects_greedy_and_top_p() {
+        let logits = [0.1f32, 5.0, 4.9, -10.0];
+        assert_eq!(sample_from_logits_slice(&logits, 0.0, 1.0, 0.5), 1);
+        // With very tight top_p, only top token (index 1) stays in nucleus.
+        assert_eq!(sample_from_logits_slice(&logits, 1.0, 0.1, 0.99), 1);
+        // With top_p = 0.95, both index 1 and 2 can be sampled depending on rand_u.
+        assert_eq!(sample_from_logits_slice(&logits, 1.0, 0.95, 0.01), 1);
+        assert_eq!(sample_from_logits_slice(&logits, 1.0, 0.95, 0.90), 2);
+    }
+
+    #[test]
+    fn thinking_toggle_precedence() {
+        let base = ChatCompletionRequest {
+            model: None,
+            messages: vec![],
+            stream: false,
+            max_tokens: None,
+            max_completion_tokens: None,
+            temperature: None,
+            top_p: None,
+            tools: None,
+            reasoning_effort: Some("off".into()),
+            enable_thinking: None,
+        };
+        assert!(!should_enable_thinking(&base));
+        let mut forced = base;
+        forced.enable_thinking = Some(true);
+        assert!(should_enable_thinking(&forced));
+    }
 }

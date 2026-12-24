@@ -15,6 +15,7 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 pub struct ModelConfigFile {
     pub model_type: String,
@@ -45,6 +46,7 @@ fn default_max_pos() -> usize {
     1048576
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 pub struct TextConfig {
     pub hidden_size: usize,
@@ -94,6 +96,7 @@ pub struct TextConfig {
 }
 
 impl TextConfig {
+    #[allow(dead_code)]
     pub fn primary_eos(&self) -> i32 {
         match &self.eos_token_id {
             serde_json::Value::Number(n) => n.as_i64().unwrap_or(248044) as i32,

@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io;
 use std::os::unix::fs::FileExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 #[derive(Debug, Clone)]
@@ -33,7 +33,6 @@ struct RawEntry {
 
 pub struct SafetensorsStore {
     shards: Vec<Arc<File>>,
-    shard_paths: Vec<PathBuf>,
     tensors: HashMap<String, TensorMeta>,
 }
 
@@ -53,7 +52,6 @@ impl SafetensorsStore {
         };
 
         let mut shards = Vec::with_capacity(shard_names.len());
-        let mut shard_paths = Vec::with_capacity(shard_names.len());
         let mut tensors = HashMap::new();
 
         for (shard_idx, name) in shard_names.iter().enumerate() {
@@ -97,14 +95,9 @@ impl SafetensorsStore {
             }
 
             shards.push(Arc::new(file));
-            shard_paths.push(path);
         }
 
-        Ok(Self {
-            shards,
-            shard_paths,
-            tensors,
-        })
+        Ok(Self { shards, tensors })
     }
 
     pub fn contains(&self, name: &str) -> bool {
@@ -119,10 +112,6 @@ impl SafetensorsStore {
         self.tensors.keys()
     }
 
-    pub fn shard_count(&self) -> usize {
-        self.shard_paths.len()
-    }
-
     /// Load a full tensor into an MLX array via `pread`.
     pub fn load(&self, name: &str) -> io::Result<Array> {
         let meta = self.tensors.get(name).ok_or_else(|| {
@@ -131,22 +120,6 @@ impl SafetensorsStore {
         let mut buf = vec![0u8; meta.nbytes];
         self.shards[meta.shard_idx].read_exact_at(&mut buf, meta.file_offset)?;
         Ok(Array::from_bytes(&buf, &meta.shape, meta.dtype))
-    }
-
-    /// Read a contiguous range of rows along axis 0 (`row_start..row_start + row_count`)
-    /// directly via `pread` without touching the rest of the tensor.
-    pub fn read_rows_bytes(&self, name: &str, row_start: usize, row_count: usize) -> io::Result<Vec<u8>> {
-        let meta = self.tensors.get(name).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::NotFound, format!("missing tensor: {name}"))
-        })?;
-        assert!(!meta.shape.is_empty(), "scalar tensor {name}");
-        let total_rows = meta.shape[0] as usize;
-        assert!(row_start + row_count <= total_rows, "row OOB in {name}");
-        let row_bytes = meta.nbytes / total_rows;
-        let offset = meta.file_offset + (row_start * row_bytes) as u64;
-        let mut buf = vec![0u8; row_count * row_bytes];
-        self.shards[meta.shard_idx].read_exact_at(&mut buf, offset)?;
-        Ok(buf)
     }
 
     /// Read a single row along axis 0 into a pre-allocated buffer via `pread`.

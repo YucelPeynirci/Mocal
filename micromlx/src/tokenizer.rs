@@ -27,11 +27,9 @@ struct AddedToken {
 pub struct Tokenizer {
     encoder: HashMap<Vec<u8>, u32>,
     decoder: Vec<Vec<u8>>,
-    special_tokens: HashMap<String, u32>,
     special_by_id: HashMap<u32, String>,
     special_list: Vec<(String, u32)>,
     pretokenize: Regex,
-    pub im_start_id: u32,
     pub im_end_id: u32,
     pub eos_ids: Vec<u32>,
     pub think_start_id: u32,
@@ -94,7 +92,6 @@ impl Tokenizer {
         // Match longest special token first.
         special_list.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
 
-        let im_start_id = *special_tokens.get("<|im_start|>").unwrap_or(&248045);
         let im_end_id = *special_tokens.get("<|im_end|>").unwrap_or(&248046);
         let eot_id = *special_tokens.get("<|endoftext|>").unwrap_or(&248044);
         let think_start_id = *special_tokens.get("<think>").unwrap_or(&248068);
@@ -103,11 +100,9 @@ impl Tokenizer {
         Ok(Self {
             encoder,
             decoder,
-            special_tokens,
             special_by_id,
             special_list,
             pretokenize,
-            im_start_id,
             im_end_id,
             eos_ids: vec![im_end_id, eot_id],
             think_start_id,
@@ -244,6 +239,7 @@ impl Tokenizer {
         self.decoder.get(id as usize).cloned().unwrap_or_default()
     }
 
+    #[allow(dead_code)]
     pub fn decode(&self, ids: &[i32]) -> String {
         let mut buf = Vec::new();
         for &id in ids {
@@ -410,6 +406,8 @@ pub fn format_chat_prompt(
 }
 
 /// Parse `<tool_call>...</tool_call>` blocks from completed assistant text.
+/// Supports both JSON (`{"name": ..., "arguments": ...}`) and Qwen3.5/Qwen4 XML
+/// (`<function=name><parameter=key>val</parameter></function>`) formats.
 pub fn parse_tool_calls(text: &str) -> (String, Vec<ToolCallMsg>) {
     let mut calls = Vec::new();
     let mut clean = String::new();
@@ -421,23 +419,16 @@ pub fn parse_tool_calls(text: &str) -> (String, Vec<ToolCallMsg>) {
         let after = &rest[start + "<tool_call>".len()..];
         if let Some(end) = after.find("</tool_call>") {
             let body = after[..end].trim();
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(body) {
-                if let Some(name) = val.get("name").and_then(|v| v.as_str()) {
-                    let args = match val.get("arguments") {
-                        Some(serde_json::Value::String(s)) => s.clone(),
-                        Some(v) => v.to_string(),
-                        None => "{}".to_string(),
-                    };
-                    idx += 1;
-                    calls.push(ToolCallMsg {
-                        id: format!("call_mmlx_{idx}"),
-                        r#type: "function".to_string(),
-                        function: ToolCallFn {
-                            name: name.to_string(),
-                            arguments: args,
-                        },
-                    });
-                }
+            if let Some((name, args)) = parse_json_tool_call(body).or_else(|| parse_xml_tool_call(body)) {
+                idx += 1;
+                calls.push(ToolCallMsg {
+                    id: format!("call_mmlx_{idx}"),
+                    r#type: "function".to_string(),
+                    function: ToolCallFn {
+                        name,
+                        arguments: args,
+                    },
+                });
             }
             rest = &after[end + "</tool_call>".len()..];
         } else {
@@ -448,6 +439,54 @@ pub fn parse_tool_calls(text: &str) -> (String, Vec<ToolCallMsg>) {
     }
     clean.push_str(rest);
     (clean.trim().to_string(), calls)
+}
+
+fn parse_json_tool_call(body: &str) -> Option<(String, String)> {
+    let val = serde_json::from_str::<serde_json::Value>(body).ok()?;
+    let name = val.get("name")?.as_str()?.to_string();
+    let args = match val.get("arguments") {
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(v) => v.to_string(),
+        None => "{}".to_string(),
+    };
+    Some((name, args))
+}
+
+fn parse_xml_tool_call(body: &str) -> Option<(String, String)> {
+    let fn_start = body.find("<function=")?;
+    let after_tag = &body[fn_start + "<function=".len()..];
+    let gt = after_tag.find('>')?;
+    let name = after_tag[..gt].trim().to_string();
+    if name.is_empty() {
+        return None;
+    }
+    let fn_body = &after_tag[gt + 1..];
+    let fn_body = match fn_body.find("</function>") {
+        Some(end) => &fn_body[..end],
+        None => fn_body,
+    };
+    let mut args = serde_json::Map::new();
+    let mut cur = fn_body;
+    while let Some(p_start) = cur.find("<parameter=") {
+        let after_p = &cur[p_start + "<parameter=".len()..];
+        let Some(p_gt) = after_p.find('>') else { break };
+        let key = after_p[..p_gt].trim().to_string();
+        let val_start = &after_p[p_gt + 1..];
+        let Some(p_end) = val_start.find("</parameter>") else { break };
+        let raw_val = &val_start[..p_end];
+        let val_str = raw_val
+            .strip_prefix('\n')
+            .unwrap_or(raw_val)
+            .strip_suffix('\n')
+            .unwrap_or(raw_val);
+        let parsed = serde_json::from_str::<serde_json::Value>(val_str)
+            .unwrap_or_else(|_| serde_json::Value::String(val_str.to_string()));
+        if !key.is_empty() {
+            args.insert(key, parsed);
+        }
+        cur = &val_start[p_end + "</parameter>".len()..];
+    }
+    Some((name, serde_json::Value::Object(args).to_string()))
 }
 
 #[cfg(test)]
@@ -477,5 +516,70 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].function.name, "read_file");
         assert_eq!(calls[0].function.arguments, "{\"path\":\"a.rs\"}");
+    }
+
+    #[test]
+    fn parses_multiple_and_malformed_tool_calls() {
+        let raw = "Start\n<tool_call>{\"name\":\"a\",\"arguments\":{\"x\":1}}</tool_call>\
+                   <tool_call>not json</tool_call>\
+                   <tool_call>{\"name\":\"b\",\"arguments\":\"raw\"}</tool_call>";
+        let (text, calls) = parse_tool_calls(raw);
+        assert_eq!(text, "Start");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].function.name, "a");
+        assert_eq!(calls[1].function.name, "b");
+        assert_eq!(calls[1].function.arguments, "raw");
+    }
+
+    #[test]
+    fn parses_qwen4_xml_tool_calls() {
+        let raw = "I'll read the file.\n<tool_call>\n<function=read>\n<parameter=path>\nsecret.txt\n</parameter>\n<parameter=limit>20</parameter>\n</function>\n</tool_call>";
+        let (text, calls) = parse_tool_calls(raw);
+        assert_eq!(text, "I'll read the file.");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].function.name, "read");
+        let parsed: serde_json::Value = serde_json::from_str(&calls[0].function.arguments).unwrap();
+        assert_eq!(parsed["path"], "secret.txt");
+        assert_eq!(parsed["limit"], 20);
+    }
+
+    #[test]
+    fn chatml_groups_consecutive_tool_responses_and_multimodal_text() {
+        let msgs = vec![
+            ChatMessage {
+                role: "system".into(),
+                content: serde_json::json!("Be brief."),
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+            },
+            ChatMessage {
+                role: "user".into(),
+                content: serde_json::json!([{"type": "text", "text": "Merhaba dünya"}]),
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+            },
+            ChatMessage {
+                role: "tool".into(),
+                content: serde_json::json!("res1"),
+                tool_calls: None,
+                tool_call_id: Some("c1".into()),
+                name: Some("t1".into()),
+            },
+            ChatMessage {
+                role: "tool".into(),
+                content: serde_json::json!("res2"),
+                tool_calls: None,
+                tool_call_id: Some("c2".into()),
+                name: Some("t2".into()),
+            },
+        ];
+        let tools = vec![serde_json::json!({"type": "function", "function": {"name": "t1"}})];
+        let prompt = format_chat_prompt(&msgs, Some(&tools), false);
+        assert!(prompt.contains("# Tools"));
+        assert!(prompt.contains("Merhaba dünya"));
+        // Consecutive tool messages share a single `<|im_start|>user` turn.
+        assert!(prompt.contains("<|im_start|>user\n<tool_response>\nres1\n</tool_response>\n<tool_response>\nres2\n</tool_response><|im_end|>"));
     }
 }

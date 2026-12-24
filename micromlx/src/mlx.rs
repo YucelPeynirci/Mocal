@@ -1,4 +1,5 @@
 //! Safe Rust wrapper around the minimal C++ MLX bridge (`libmlx.dylib`).
+#![allow(dead_code)]
 
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_void};

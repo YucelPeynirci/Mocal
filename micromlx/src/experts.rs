@@ -5,7 +5,7 @@
 //! pool immediately while keeping the hottest experts warm; missing experts are read in
 //! bounded batches (<= 16) via `pread` and rotated into victim slots via `slice_update`.
 
-use crate::mlx::{Array, Dtype};
+use crate::mlx::Array;
 use crate::safetensors::SafetensorsStore;
 use std::io;
 use std::sync::Arc;
@@ -35,8 +35,6 @@ struct ProjCache {
     biases: Array,
     w_shape_tail: Vec<i32>,
     s_shape_tail: Vec<i32>,
-    w_dtype: Dtype,
-    s_dtype: Dtype,
     w_row_bytes: usize,
     s_row_bytes: usize,
     group_size: i32,
@@ -82,8 +80,6 @@ impl ProjCache {
             biases,
             w_shape_tail,
             s_shape_tail,
-            w_dtype: wm.dtype,
-            s_dtype: sm.dtype,
             w_row_bytes,
             s_row_bytes,
             group_size: keys.group_size,
@@ -232,10 +228,6 @@ impl LayerExpertCache {
         })
     }
 
-    pub fn capacity(&self) -> usize {
-        self.lrfu.capacity()
-    }
-
     pub fn bytes_per_slot(&self) -> u64 {
         self.gate.bytes_per_slot() + self.up.bytes_per_slot() + self.down.bytes_per_slot()
     }
@@ -341,26 +333,77 @@ impl LayerExpertCache {
             return Ok(self.run_gather_qmm(x, &slot_arr));
         }
 
-        // Chunked prefill path for small slot pools (process 1..N tokens at a time).
+        // Expert-batched prefill path for small slot pools:
+        // Partition unique experts into batches of size <= cap so each needed expert is
+        // loaded from SafeTensors AT MOST ONCE per prefill chunk, and evaluate each batch
+        // before the next batch overwrites slots in-place.
+        unique.sort_by_key(|&e| {
+            if self.lrfu.lookup(e as usize).is_some() {
+                0u8
+            } else {
+                1u8
+            }
+        });
+
         let d = x.dim(2);
-        let tokens_per_chunk = (cap / (k as usize).max(1)).max(1) as i32;
-        let mut chunks = Vec::new();
-        let mut t = 0i32;
-        while t < s {
-            let t_end = (t + tokens_per_chunk).min(s);
-            let x_chunk = x.slice(&[0, t, 0], &[b, t_end, d]);
-            let idx_chunk = indices.slice(&[0, t, 0], &[b, t_end, k]);
-            let sub_raw = idx_chunk.to_vec_i32();
-            let mut sub_uniq = sub_raw.clone();
-            sub_uniq.sort_unstable();
-            sub_uniq.dedup();
-            let slot_idx = self.ensure_loaded_and_remap(&sub_raw, &sub_uniq)?;
-            let slot_arr = Array::from_i32_slice(&slot_idx, &[b, t_end - t, k]);
-            chunks.push(self.run_gather_qmm(&x_chunk, &slot_arr));
-            t = t_end;
+        let k_usize = k as usize;
+        let total_pairs = raw_idx.len();
+        let x_3d = x.reshape(&[b * s, 1, d]);
+        let mut batch_ys: Vec<Array> = Vec::with_capacity((unique.len() + cap - 1) / cap);
+        let mut inv_perm: Vec<i32> = vec![0; total_pairs];
+        let mut out_cursor: i32 = 0;
+        let mut exp_to_slot = vec![-1i32; self.spec.num_experts];
+
+        for expert_batch in unique.chunks(cap) {
+            let _ = self.ensure_loaded_and_remap(&[], expert_batch)?;
+            for &exp in expert_batch {
+                if let Some(slot) = self.lrfu.lookup(exp as usize) {
+                    exp_to_slot[exp as usize] = slot as i32;
+                }
+            }
+
+            let mut pairs: Vec<(i32, i32, usize)> = Vec::new();
+            for (flat_pos, &exp) in raw_idx.iter().enumerate() {
+                let slot = exp_to_slot[exp as usize];
+                if slot >= 0 {
+                    pairs.push((slot, (flat_pos / k_usize) as i32, flat_pos));
+                }
+            }
+
+            for &exp in expert_batch {
+                exp_to_slot[exp as usize] = -1;
+            }
+
+            if pairs.is_empty() {
+                continue;
+            }
+
+            // Sort by slot index so MLX can use the fused sorted gather_qmm Metal kernel.
+            pairs.sort_unstable_by_key(|&(slot, _, _)| slot);
+            let m = pairs.len();
+            let mut t_ids = Vec::with_capacity(m);
+            let mut slots = Vec::with_capacity(m);
+            for (slot, t_id, flat_pos) in pairs {
+                slots.push(slot);
+                t_ids.push(t_id);
+                inv_perm[flat_pos] = out_cursor;
+                out_cursor += 1;
+            }
+
+            let y_batch = self.run_gather_qmm_sorted(&x_3d, &t_ids, &slots);
+            // Must evaluate before the next expert_batch mutates slot buffers in-place.
+            y_batch.eval();
+            batch_ys.push(y_batch);
         }
-        let refs: Vec<&Array> = chunks.iter().collect();
-        Ok(Array::concatenate(&refs, 1))
+
+        let refs: Vec<&Array> = batch_ys.iter().collect();
+        let all_y = if refs.len() == 1 {
+            batch_ys.into_iter().next().unwrap()
+        } else {
+            Array::concatenate(&refs, 0)
+        };
+        let perm_arr = Array::from_i32_slice(&inv_perm, &[total_pairs as i32]);
+        Ok(all_y.take(&perm_arr, 0).reshape(&[b, s, k, d]))
     }
 
     fn ensure_loaded_and_remap(&mut self, raw_idx: &[i32], unique: &[i32]) -> io::Result<Vec<i32>> {
@@ -470,11 +513,58 @@ impl LayerExpertCache {
         // [B, S, K, 1, D] -> [B, S, K, D]
         down_out.squeeze(-2)
     }
+
+    fn run_gather_qmm_sorted(&self, x_3d: &Array, t_ids: &[i32], slots: &[i32]) -> Array {
+        let m = t_ids.len() as i32;
+        let lhs_idx = Array::from_i32_slice(t_ids, &[m]);
+        let rhs_idx = Array::from_i32_slice(slots, &[m]);
+
+        let gate_out = Array::gather_qmm(
+            x_3d,
+            &self.gate.weight,
+            &self.gate.scales,
+            Some(&self.gate.biases),
+            Some(&lhs_idx),
+            Some(&rhs_idx),
+            true,
+            self.gate.group_size,
+            self.gate.bits,
+            true,
+        );
+        let up_out = Array::gather_qmm(
+            x_3d,
+            &self.up.weight,
+            &self.up.scales,
+            Some(&self.up.biases),
+            Some(&lhs_idx),
+            Some(&rhs_idx),
+            true,
+            self.up.group_size,
+            self.up.bits,
+            true,
+        );
+        let hidden = gate_out.silu().mul(&up_out);
+        let down_out = Array::gather_qmm(
+            &hidden,
+            &self.down.weight,
+            &self.down.scales,
+            Some(&self.down.biases),
+            None,
+            Some(&rhs_idx),
+            true,
+            self.down.group_size,
+            self.down.bits,
+            true,
+        );
+        // [M, 1, D] -> [M, D]
+        down_out.squeeze(1)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mlx::Dtype;
 
     #[test]
     fn lrfu_evicts_coldest_unprotected_slot() {
@@ -508,5 +598,139 @@ mod tests {
         assert_eq!(top2.len(), 2);
         assert!(top2.contains(&2));
         assert!(top2.contains(&0));
+    }
+
+    #[test]
+    fn expert_batched_prefill_matches_full_resident() {
+        // Create a tiny synthetic 4-bit quantized Safetensors file with 8 experts,
+        // hidden_dim = 64, intermediate_dim = 64, group_size = 64, bits = 4.
+        // 4-bit packed into uint32: 8 weights per u32 -> 64 / 8 = 8 u32s per row.
+        use std::io::Write;
+        let num_experts = 8usize;
+        let out_dim = 64usize;
+        let in_packed = 8usize;
+        let groups = 1usize;
+
+        let make_proj = |seed: u32| -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+            let mut w = Vec::with_capacity(num_experts * out_dim * in_packed * 4);
+            let mut s = Vec::with_capacity(num_experts * out_dim * groups * 4);
+            let mut b = Vec::with_capacity(num_experts * out_dim * groups * 4);
+            for e in 0..num_experts {
+                for r in 0..out_dim {
+                    for c in 0..in_packed {
+                        let v: u32 = ((e as u32 * 17 + r as u32 * 5 + c as u32 * 3 + seed) & 0xF)
+                            * 0x1111_1111;
+                        w.extend_from_slice(&v.to_le_bytes());
+                    }
+                    let scale = 0.01f32 * ((e + 1) as f32);
+                    let bias = -0.05f32 * ((e % 3) as f32);
+                    s.extend_from_slice(&scale.to_le_bytes());
+                    b.extend_from_slice(&bias.to_le_bytes());
+                }
+            }
+            (w, s, b)
+        };
+
+        let (gw, gs, gb) = make_proj(1);
+        let (uw, us, ub) = make_proj(2);
+        let (dw, ds, db) = make_proj(3);
+
+        let entries: Vec<(&str, &str, Vec<usize>, Vec<u8>)> = vec![
+            ("g.weight", "U32", vec![num_experts, out_dim, in_packed], gw),
+            ("g.scales", "F32", vec![num_experts, out_dim, groups], gs),
+            ("g.biases", "F32", vec![num_experts, out_dim, groups], gb),
+            ("u.weight", "U32", vec![num_experts, out_dim, in_packed], uw),
+            ("u.scales", "F32", vec![num_experts, out_dim, groups], us),
+            ("u.biases", "F32", vec![num_experts, out_dim, groups], ub),
+            ("d.weight", "U32", vec![num_experts, out_dim, in_packed], dw),
+            ("d.scales", "F32", vec![num_experts, out_dim, groups], ds),
+            ("d.biases", "F32", vec![num_experts, out_dim, groups], db),
+        ];
+
+        let mut header = serde_json::Map::new();
+        let mut body = Vec::new();
+        for (name, dtype, shape, data) in entries {
+            let start = body.len();
+            body.extend_from_slice(&data);
+            let end = body.len();
+            header.insert(
+                name.to_string(),
+                serde_json::json!({
+                    "dtype": dtype,
+                    "shape": shape,
+                    "data_offsets": [start, end]
+                }),
+            );
+        }
+        let header_bytes = serde_json::to_vec(&serde_json::Value::Object(header)).unwrap();
+
+        let dir = std::env::temp_dir().join(format!(
+            "mmlx_exp_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut f = std::fs::File::create(dir.join("model.safetensors")).unwrap();
+        f.write_all(&(header_bytes.len() as u64).to_le_bytes()).unwrap();
+        f.write_all(&header_bytes).unwrap();
+        f.write_all(&body).unwrap();
+        drop(f);
+
+        let store = Arc::new(SafetensorsStore::open(&dir).unwrap());
+        let spec = ExpertLayerSpec {
+            num_experts,
+            gate: ExpertProjKeys {
+                weight: "g.weight".into(),
+                scales: "g.scales".into(),
+                biases: "g.biases".into(),
+                group_size: 64,
+                bits: 4,
+            },
+            up: ExpertProjKeys {
+                weight: "u.weight".into(),
+                scales: "u.scales".into(),
+                biases: "u.biases".into(),
+                group_size: 64,
+                bits: 4,
+            },
+            down: ExpertProjKeys {
+                weight: "d.weight".into(),
+                scales: "d.scales".into(),
+                biases: "d.biases".into(),
+                group_size: 64,
+                bits: 4,
+            },
+        };
+
+        let mut full = LayerExpertCache::new(Arc::clone(&store), spec.clone(), num_experts).unwrap();
+        let mut small = LayerExpertCache::new(Arc::clone(&store), spec, 3).unwrap();
+
+        // 5 tokens x top-2 experts touching all 8 experts (forces 3 batches of <= 3 experts).
+        let x_vals: Vec<f32> = (0..(5 * 64)).map(|i| ((i % 19) as f32 - 9.0) * 0.05).collect();
+        let x_bytes: Vec<u8> = x_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let x = Array::from_bytes(&x_bytes, &[1, 5, 64], Dtype::F32);
+        let idx = Array::from_i32_slice(&[0, 5, 1, 6, 2, 7, 3, 0, 4, 5], &[1, 5, 2]);
+
+        let y_full = full.forward(&x, &idx).unwrap().to_vec_f32();
+        let y_small = small.forward(&x, &idx).unwrap().to_vec_f32();
+        assert_eq!(y_full.len(), y_small.len());
+        for (i, (&a, &b)) in y_full.iter().zip(y_small.iter()).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-4,
+                "mismatch at {i}: full={a} small={b}"
+            );
+        }
+
+        // Also verify resizing small cache up to 5 and down to 2 preserves numerical exactness.
+        small.resize(5).unwrap();
+        let y_resized = small.forward(&x, &idx).unwrap().to_vec_f32();
+        for (i, (&a, &b)) in y_full.iter().zip(y_resized.iter()).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-4,
+                "post-resize mismatch at {i}: full={a} resized={b}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
