@@ -1,0 +1,102 @@
+diff --git a/src/extras/acp/compaction.rs b/src/extras/acp/compaction.rs
+index 63d62ad..0944ad7 100644
+--- a/src/extras/acp/compaction.rs
++++ b/src/extras/acp/compaction.rs
+@@ -55,7 +55,7 @@ impl LiveCompaction {
+             anthropic_native,
+             window,
+             trigger: (window as f64 * threshold).round() as u64,
+-            keep_recent: cfg.resolve_keep_recent_tokens(),
++            keep_recent: cfg.resolve_keep_recent_tokens().min(window / 3),
+             notices,
+             progress: Arc::default(),
+         })
+@@ -166,7 +166,7 @@ impl AgentHook for LiveCompaction {
+             return CompletionCallAction::Continue;
+         };
+         let recap = Arc::new(Message::assistant(format!(
+-            "[Summary of the conversation and completed work so far]\n{summary}"
++            "[Summary of prior work and active plan — trust these facts and file findings; do not re-read unchanged files already summarized here]\n{summary}"
+         )));
+         let history = std::iter::once(recap).chain(suffix.iter().cloned());
+         CompletionCallAction::patch(RequestPatch::new().history(history))
+diff --git a/src/extras/acp/mod.rs b/src/extras/acp/mod.rs
+index a11cabf..db92d6b 100644
+--- a/src/extras/acp/mod.rs
++++ b/src/extras/acp/mod.rs
+@@ -124,7 +124,7 @@ impl SessionState {
+             calibrated_msg_count: 0,
+             last_compaction_tokens: 0,
+             slow_prefills: 0,
+-            turns_since_compaction: 0,
++            turns_since_compaction: EARLY_COOLDOWN_TURNS,
+             prefill_baseline_tps: 0.0,
+             last_prefill_loaded: false,
+             compaction_summary: None,
+@@ -226,7 +226,7 @@ impl SessionState {
+         let cut = cut.max(usize::from(self.compaction_summary.is_some()));
+         self.compacted_prefix += cut - usize::from(self.compaction_summary.is_some());
+         self.messages.splice(..cut, [Message::assistant(format!(
+-            "[Recap of my prior work in this conversation]\n{summary}"
++            "[Recap of prior work and active plan — trust these facts and file findings; do not re-read unchanged files already summarized here]\n{summary}"
+         ))]);
+         self.compaction_summary = Some(summary);
+         let tokens = acp_effective_tokens(0, 0, &self.messages);
+@@ -1684,7 +1684,7 @@ async fn finish_turn_with_metrics(
+     }
+ }
+ 
+-const ACP_COMPACT_INSTRUCTIONS: &str = "Preserve all initial constraints, unique IDs/constants, user decisions, file paths read or modified, verified test or command outcomes (so completed side effects are never repeated), permission boundaries, and the newest instructions.";
++const ACP_COMPACT_INSTRUCTIONS: &str = "Produce a dense, concise bullet-point handoff (under ~500 words) preserving: (1) active goal and plan (exact plan IDs, numbered steps, and which steps are done vs remaining), (2) files already read or modified with key paths, symbols, constants, line numbers, and findings so already-inspected files are NOT re-read, (3) exact IDs, ports, commit hashes, numbers, and user decisions, (4) verified test/command outcomes so completed side effects are never repeated, and (5) permission boundaries and newest instructions.";
+ 
+ fn message_plain_text(msg: &Message) -> String {
+     match msg {
+@@ -1817,6 +1817,16 @@ fn select_acp_compaction_cut(messages: &[Message], keep_recent: u64) -> usize {
+     {
+         cut_idx -= 1;
+     }
++    // If backward accumulation walked all the way to message 0 (e.g. an early turn had
++    // huge tool reads while recent turns are just under `keep_recent`), compact at least
++    // the oldest complete turn by finding the first real User boundary at index >= 2.
++    if cut_idx < 2 {
++        if let Some(next_user) = (2..messages.len()).find(|&i| {
++            matches!(messages[i], Message::User { .. }) && !compaction::is_tool_result(&messages[i])
++        }) {
++            cut_idx = next_user;
++        }
++    }
+     cut_idx
+ }
+ 
+@@ -1842,8 +1852,15 @@ async fn maybe_compact_acp(
+     cx: &ConnectionTo<Client>,
+ ) {
+     let context_window = state.cfg.context_window.unwrap_or(32_768);
+-    let reserve = state.cfg.reserve_tokens.unwrap_or(6_144);
+-    let keep_recent = state.cfg.resolve_keep_recent_tokens();
++    let reserve = state
++        .cfg
++        .reserve_tokens
++        .unwrap_or(6_144)
++        .min(context_window / 4);
++    let keep_recent = state
++        .cfg
++        .resolve_keep_recent_tokens()
++        .min(context_window / 3);
+     let trigger = context_window.saturating_sub(reserve);
+ 
+     let (to_summarize, prev_summary, cut_idx, effective, overhead) = {
+diff --git a/src/provider.rs b/src/provider.rs
+index df299ef..dc9d998 100644
+--- a/src/provider.rs
++++ b/src/provider.rs
+@@ -757,6 +757,9 @@ async fn run_summarizer(model: DynModel<Completion>, prompt: String) -> anyhow::
+ 
+     let agent = rig::agent::AgentBuilder::new(model)
+         .preamble(&preamble)
++        .max_tokens(1536)
++        .reasoning(crate::config::types::ReasoningLevel::Off.to_rig())
++        .on_unsupported(rig::completion::OnUnsupported::Ignore)
+         .build();
+ 
+     let agent_ref = &agent;

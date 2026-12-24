@@ -63,7 +63,7 @@ final class Engine: ObservableObject {
             }
             try p.run()
             process = p
-            for _ in 0..<600 {                       // model load can take a while
+            for _ in 0..<2000 {                      // model load can take a while
                 let responding = await healthy()
                 guard process === p else { return }
                 guard p.isRunning else {
@@ -72,7 +72,7 @@ final class Engine: ObservableObject {
                     return
                 }
                 if responding { state = .ready; return }
-                try await Task.sleep(for: .milliseconds(500))
+                try await Task.sleep(for: .milliseconds(150))
             }
             process = nil
             p.terminate()

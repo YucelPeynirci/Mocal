@@ -141,3 +141,18 @@ ZIP, checksum and corresponding-source archives together.
 ## v0.0.27 pre-release evidence
 
 First release with the microMLX engine (pin in `scripts/build-micromlx.sh`) in place of Oxil, MLX 0.33.0, and ZeroStack patches 0001-0005. microMLX tests (23) and Swift tests (62, 8 skipped) passed; the ZeroStack suite (1,131) passed on the same patch set. `audit-app.py` strict passes (14.0) and no build-machine path was found in the bundled binaries. On a 32 GiB Apple Silicon Mac (macOS 27.2.1, AC power, Low Power Mode on) the packaged engine loaded the pinned Qwen4 model and the packaged ZeroStack answered a chat and ran three shell calls with one permission prompt. `install.sh --local-test` installed the archive. Not tested: a click-through of the window, a clean non-admin Mac, macOS 14/15/26, sustained memory pressure, an offline Mac.
+
+## v0.0.28 pre-release evidence
+
+microMLX pinned to `914bf13` (24/24 unit tests), ZeroStack patches `0001-0007` (42/42 ACP unit tests, `acp_live_context.py`, and `context_e2e.py` pass), Swift tests (62/62, 8 skipped, 0 failures), and `audit-app.py` strict passes (14.0, no build-machine paths).
+
+- **Machine & conditions:** Apple Silicon Mac (`32 GiB` RAM, `macOS 27.2.1`, AC power, Low Power Mode **on** via `pmset -g custom`, competing background `micromlx-server` + desktop processes; ~4.8 GiB static historical swap).
+- **microMLX (`914bf13`):**
+  - Low-pressure RAM utilization: removed static-swap growth lock and 25% held-memory haircut; starts at up to 128 zero-init slots and promotes to full 256-slot residency under Normal pressure (`kp=1`), dropping Turn 1 cold 2.2K-token prefill from `263.7s` to `22.3s` and 12K-token prefill from `214.0s` to `67.8s`.
+  - Idle relief matches active inference: stays warm at `256` slots (`19.81 GiB` footprint) when idle under `kp=1`; under live incompressible RAM pressure (`kp=2`), steps through the exact same `ReliefLadder` (`CacheFlush` `1.08 -> 0.00 GiB` -> `EvictRamPrefixCache` `18.74 -> 16.83 GiB` -> `HalveExperts` `256 -> 128` / `12.31 GiB`, stopping immediately once `kp` returned to `1` and answering follow-up requests cleanly).
+  - Reduced RAM/disk churn: zero-copy `mmap` expert slot fills, superseded RAM prefix deduplication, and skipping SSD `.kv` writes for one-shot (<3 message) summarizer prompts and turns under 6K new tokens (cut 6-turn SSD writes from >2 GB to 2 files / 850 MB).
+- **ZeroStack (`0006-0007`) & Mocal app:**
+  - `0006`: recovers invalid/unknown tool calls via `AgentHook::on_invalid_tool_call` (3-retry cap) and avoids empty-reply prompt echo loops; single-window `Window("Mocal", id: "main")` with `public.folder` open handler and singular/plural `"Working · 1 action"` fix.
+  - `0007`: disables thinking and bounds `max_tokens` (`1536`) in `run_summarizer`, adds proportional reserve/keep_recent caps and forward-turn cut fallback for limited windows, starts fresh sessions ready for first Auto compaction, enables `mid_turn_compact_threshold = 0.80`, and preserves active plans/IDs/file findings in compaction handoffs.
+  - **6-turn Mocal codebase inspection (`32K` limited window, `reasoning=low`):** all 6 turns completed (`0` tool failures), compacted cleanly on Turn 3 (`29,974 -> 7,994` tokens), sped up Turn 5 from `54.5s` (`16.1 tok/s`) to `31.9s` (`22.9 tok/s`), and scored **5/5 recall** without tools (`PLAN-M28`, port `18080`, pin `600c665`, retry cap `3`, macOS `14.0`).
+- **Not tested:** clean non-admin Mac, physical 8 GiB Mac, macOS 14/15/26 runtime, notarization.

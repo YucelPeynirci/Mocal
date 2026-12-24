@@ -674,7 +674,7 @@ struct AgentSettings {
         try policy.write(to: configDir.appendingPathComponent("mocal.md"), atomically: true, encoding: .utf8)
         let baseline = (adaptive && prefillBaselineTps.map { $0 > 0 } == true)
             ? "prefill_baseline_tps = \(Int(prefillBaselineTps!.rounded()))\n" : ""
-        let window = effective.map { "compact_enabled = true\ncompact_on_slowdown = \(adaptive)\n\(baseline)context_window = \($0)\n" } ?? ""
+        let window = effective.map { "compact_enabled = true\ncompact_on_slowdown = \(adaptive)\nmid_turn_compact_threshold = 0.80\n\(baseline)context_window = \($0)\n" } ?? ""
         let config = """
         provider = "local"
         model = "\(model)"
