@@ -2,7 +2,8 @@
 
 | Component | License | Source |
 | --- | --- | --- |
-| Mocal (app, microMLX engine, scripts, docs) | MIT | this repository |
+| Mocal (app, scripts, docs) | MIT | this repository |
+| microMLX (Rust inference engine) | MIT | https://github.com/YucelPeynirci/microMLX at the commit pinned in `scripts/build-micromlx.sh` |
 | ZeroStack with local patches | GPL-3.0-only | https://github.com/gi-dellav/zerostack at the commit pinned in `scripts/build-zerostack.sh` |
 | MLX 0.33.0 including its Metal kernels (the in-tree JACCL library is not shipped) | MIT | https://github.com/ml-explore/mlx/tree/v0.33.0 |
 | metal-cpp 26 (MLX build input) | Apache-2.0 | https://developer.apple.com/metal/cpp/files/metal-cpp_26.zip |

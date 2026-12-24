@@ -10,9 +10,9 @@ Checked 2026-12-17 against upstream default branches. Sources were built and run
 - **Gap:** ACP sessions are held in memory only. They are not written to the sessions directory, and a restart loses them. The "session resume" and "recover from backend failure without losing sessions" TODO items therefore need either an upstream change or the TUI persistence path.
 - **Open:** in the default permission mode a `bash` tool call ran without any `session/request_permission` request. Permission behaviour, cancellation and project isolation are not yet verified and need a dedicated test.
 
-## microMLX (in-repo, MIT)
+## microMLX (MIT)
 
-- Replaced the external Oxil server with the in-repo Rust crate `micromlx/` built directly against the bundled macOS 14.0 `libmlx.dylib` (`scripts/build-mlx.sh` + `scripts/build-micromlx.sh`).
+- Replaced the external Oxil server with the standalone Rust crate [microMLX](https://github.com/YucelPeynirci/microMLX) (MIT), pinned in `scripts/build-micromlx.sh` and built directly against the bundled macOS 14.0 `libmlx.dylib` (`scripts/build-mlx.sh` + `scripts/build-micromlx.sh`).
 - Implements the `mlx-lm` `qwen4_moe` architecture (HyperConnections, zero-RAM `pread` PLE n-gram lookups, GatedDeltaNet via `mx::fast::gated_delta_update`, FullAttention + QSA, SwitchMLP with bounded LRFU in-place unified-memory expert offload), live macOS memory pressure & swap-growth relief, RAM + bounded SSD prefix caching, and per-turn flushed `telemetry.jsonl` for ZeroStack Auto context compaction. See [microMLX architecture](MICROMLX.md).
 
 ## Model licenses

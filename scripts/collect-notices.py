@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Collect the license and notice files of every Rust crate in docs/dependency-licenses.tsv.
 Release machine only. Usage: collect-notices.py <out.txt> <patched-src-dir>[:<cargo flags>]...
-Run with the pinned, patched ZeroStack checkout and in-repo micromlx (their crates must be fetched)."""
+Run with the pinned, patched ZeroStack checkout and pinned microMLX checkout (their crates must be fetched)."""
 import hashlib, json, os, subprocess, sys
 
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
