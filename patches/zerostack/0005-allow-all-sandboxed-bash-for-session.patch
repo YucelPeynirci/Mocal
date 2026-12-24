@@ -1,0 +1,269 @@
+diff --git a/src/agent/tools/bash.rs b/src/agent/tools/bash.rs
+index 94688a1..951f06a 100644
+--- a/src/agent/tools/bash.rs
++++ b/src/agent/tools/bash.rs
+@@ -1125,6 +1125,7 @@ impl Tool for BashTool {
+                 &check.key,
+                 check.force,
+                 &check.write_targets,
++                !left_sandbox && self.sandbox.is_enabled(),
+             )
+             .await?
+             {
+diff --git a/src/agent/tools/mod.rs b/src/agent/tools/mod.rs
+index ed950fa..ddbfb18 100644
+--- a/src/agent/tools/mod.rs
++++ b/src/agent/tools/mod.rs
+@@ -214,6 +214,7 @@ async fn handle_ask_inner(
+     permission: &PermCheck,
+     tool: &str,
+     input: &str,
++    sandboxed_bash: bool,
+ ) -> Result<(), ToolError> {
+     let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+     ask_tx
+@@ -227,10 +228,12 @@ async fn handle_ask_inner(
+     match reply_rx.await {
+         Ok(UserDecision::AllowOnce) => Ok(()),
+         Ok(UserDecision::AllowAlways(pattern)) => {
+-            permission
+-                .lock()
+-                .unwrap_or_else(|e| e.into_inner())
+-                .add_session_allowlist(tool.to_string(), &pattern);
++            let mut guard = permission.lock().unwrap_or_else(|e| e.into_inner());
++            if sandboxed_bash {
++                guard.allow_all_sandboxed_bash();
++            } else {
++                guard.add_session_allowlist(tool.to_string(), &pattern);
++            }
+             Ok(())
+         }
+         _ => Err(ToolError::Msg("Permission denied by user".to_string())),
+@@ -302,7 +305,7 @@ pub async fn check_perm(
+             let Some(tx) = ask_tx else {
+                 return Err(ToolError::Msg(NO_ASK_CHANNEL_DENIAL.to_string()));
+             };
+-            handle_ask_inner(tx, perm, tool, input_key).await?;
++            handle_ask_inner(tx, perm, tool, input_key, false).await?;
+             Ok(None)
+         }
+     }
+@@ -318,13 +321,25 @@ pub async fn check_perm_bash(
+     input_key: &str,
+     force: bash::Force,
+     write_targets: &[Option<String>],
++    sandboxed: bool,
+ ) -> Result<Option<String>, ToolError> {
+     let Some(perm) = permission else {
+         return Ok(None);
+     };
+     let result = {
+         let mut guard = perm.lock().unwrap_or_else(|e| e.into_inner());
+-        bash::decide_bash_check(&mut guard, input_key, force, write_targets)
++        let verdict = bash::decide_bash_check(&mut guard, input_key, force, write_targets);
++        if matches!(verdict, CheckResult::Ask) && sandboxed && guard.all_sandboxed_bash() {
++            // Deny rules still hold, including those on redirection targets.
++            write_targets
++                .iter()
++                .flatten()
++                .map(|path| guard.check_path("write", path))
++                .find(|v| matches!(v, CheckResult::Denied(_)))
++                .unwrap_or(CheckResult::Allowed)
++        } else {
++            verdict
++        }
+     };
+     match result {
+         CheckResult::Allowed => Ok(None),
+@@ -338,7 +353,7 @@ pub async fn check_perm_bash(
+                     "Permission denied (non-interactive mode)".to_string(),
+                 ));
+             };
+-            handle_ask_inner(tx, perm, "bash", input_key).await?;
++            handle_ask_inner(tx, perm, "bash", input_key, sandboxed).await?;
+             Ok(None)
+         }
+     }
+@@ -377,7 +392,7 @@ async fn resolve_path_check(
+             let Some(tx) = ask_tx else {
+                 return Err(ToolError::Msg(NO_ASK_CHANNEL_DENIAL.to_string()));
+             };
+-            handle_ask_inner(tx, perm, tool, path).await?;
++            handle_ask_inner(tx, perm, tool, path, false).await?;
+             Ok(None)
+         }
+     }
+diff --git a/src/extras/acp/mod.rs b/src/extras/acp/mod.rs
+index 2ea7188..334cf86 100644
+--- a/src/extras/acp/mod.rs
++++ b/src/extras/acp/mod.rs
+@@ -1171,7 +1171,7 @@ async fn run_prompt(
+ 
+     let ask_tx = permission
+         .as_ref()
+-        .map(|_| spawn_acp_asker(&cx, &session_id));
++        .map(|_| spawn_acp_asker(&cx, &session_id, state.cli.resolve_sandbox(&state.cfg)));
+     // Warnings are dropped here on purpose: handle_new_session already logged
+     // them once for this session.
+     let sandbox = sandbox_setup(state).sandbox;
+@@ -2029,6 +2029,7 @@ async fn request_client_permission(
+     cx: &ConnectionTo<Client>,
+     session_id: &SessionId,
+     req: &AskRequest,
++    sandboxed: bool,
+ ) -> UserDecision {
+     let mut options = vec![
+         PermissionOption::new(
+@@ -2043,11 +2044,17 @@ async fn request_client_permission(
+         ),
+         PermissionOption::new(OPTION_REJECT, "Reject", PermissionOptionKind::RejectOnce),
+     ];
+-    // For leaving the sandbox, "always" means the rest of this session.
+-    if req.tool == "outside the sandbox" {
++    // For leaving the sandbox, "always" means the rest of this session, and
++    // for a sandboxed shell it covers every command of the session.
++    let always = match req.tool.as_str() {
++        "outside the sandbox" => Some("Allow for this session"),
++        "bash" if sandboxed => Some("Allow all commands this session"),
++        _ => None,
++    };
++    if let Some(label) = always {
+         options[1] = PermissionOption::new(
+             OPTION_ALLOW_ALWAYS,
+-            "Allow for this session",
++            label,
+             PermissionOptionKind::AllowAlways,
+         );
+     }
+@@ -2100,7 +2107,11 @@ fn build_acp_checker(state: &AcpState) -> Option<PermCheck> {
+ 
+ /// Forward this turn's `Ask` verdicts to the client. Per turn, because the
+ /// forwarding task holds the turn's connection handle.
+-fn spawn_acp_asker(cx: &ConnectionTo<Client>, session_id: &SessionId) -> AskSender {
++fn spawn_acp_asker(
++    cx: &ConnectionTo<Client>,
++    session_id: &SessionId,
++    sandboxed: bool,
++) -> AskSender {
+     let (ask_tx, mut ask_rx) = tokio::sync::mpsc::channel::<AskRequest>(64);
+     // There is no terminal to prompt in: the client is the one that asks the
+     // user, over `session/request_permission`.
+@@ -2108,7 +2119,7 @@ fn spawn_acp_asker(cx: &ConnectionTo<Client>, session_id: &SessionId) -> AskSend
+     let session_id = session_id.clone();
+     tokio::spawn(async move {
+         while let Some(req) = ask_rx.recv().await {
+-            let decision = request_client_permission(&cx, &session_id, &req).await;
++            let decision = request_client_permission(&cx, &session_id, &req, sandboxed).await;
+             tracing::debug!("ACP permission for {} resolved to {:?}", req.tool, decision);
+             if req.reply.send(decision).is_err() {
+                 // The tool stopped waiting: its turn was cancelled or aborted.
+diff --git a/src/permission/checker.rs b/src/permission/checker.rs
+index abe4b8b..87f8ada 100644
+--- a/src/permission/checker.rs
++++ b/src/permission/checker.rs
+@@ -41,6 +41,8 @@ pub struct PermissionChecker {
+     allow_all_mcp_calls: bool,
+     /// The user let this session leave the sandbox (asked once, covers every later shell command).
+     left_sandbox: bool,
++    /// "Allow always" on a sandboxed shell command covers the whole session.
++    all_sandboxed_bash: bool,
+     /// One-shot: the next `check`/`check_path` call for this tool is forced
+     /// to `Ask`, consumed immediately after. Set by a hook `ask` verdict.
+     #[cfg(feature = "hooks")]
+@@ -205,6 +207,7 @@ impl PermissionChecker {
+             permission_modes: resolved_modes,
+             allow_all_mcp_calls: false,
+             left_sandbox: false,
++            all_sandboxed_bash: false,
+             #[cfg(feature = "hooks")]
+             pending_forced_ask: None,
+             #[cfg(feature = "hooks")]
+@@ -541,6 +544,14 @@ impl PermissionChecker {
+         self.left_sandbox = left;
+     }
+ 
++    pub fn all_sandboxed_bash(&self) -> bool {
++        self.all_sandboxed_bash
++    }
++
++    pub fn allow_all_sandboxed_bash(&mut self) {
++        self.all_sandboxed_bash = true;
++    }
++
+     pub fn set_allow_all_mcp_calls(&mut self, allow: bool) {
+         self.allow_all_mcp_calls = allow;
+     }
+diff --git a/src/sandbox.rs b/src/sandbox.rs
+index ba7f457..8a7d510 100644
+--- a/src/sandbox.rs
++++ b/src/sandbox.rs
+@@ -649,6 +649,10 @@ impl Sandbox {
+ 
+     /// `Some(reason)` when the sandbox is required but its backend is missing,
+     /// meaning bash commands must be refused rather than run unsandboxed.
++    pub fn is_enabled(&self) -> bool {
++        self.enabled
++    }
++
+     pub fn refusal_reason(&self) -> Option<String> {
+         if !self.enabled || !self.required {
+             return None;
+diff --git a/src/tests/bash_tests.rs b/src/tests/bash_tests.rs
+index c17e004..801c61c 100644
+--- a/src/tests/bash_tests.rs
++++ b/src/tests/bash_tests.rs
+@@ -790,3 +790,54 @@ async fn allowing_the_session_asks_once_and_later_calls_need_no_answer() {
+     assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+     assert!(permission.lock().unwrap().left_sandbox());
+ }
++
++#[tokio::test]
++async fn allow_always_covers_every_sandboxed_command_of_the_session() {
++    use crate::agent::tools::bash::plan_bash_checks;
++    use crate::agent::tools::check_perm_bash;
++    let permission: PermCheck = Arc::new(Mutex::new(checker(SecurityMode::Guarded)));
++    let (tx, mut rx) = tokio::sync::mpsc::channel::<crate::permission::ask::AskRequest>(16);
++    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
++    let counter = asked.clone();
++    tokio::spawn(async move {
++        while let Some(req) = rx.recv().await {
++            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
++            let _ = req
++                .reply
++                .send(crate::permission::ask::UserDecision::AllowAlways("ls **".to_string()));
++        }
++    });
++    let permission = Some(permission);
++    let ask = Some(tx);
++    let run = async |command: &str, sandboxed: bool| {
++        for check in plan_bash_checks(command) {
++            check_perm_bash(
++                &permission,
++                &ask,
++                &check.key,
++                check.force,
++                &check.write_targets,
++                sandboxed,
++            )
++            .await
++            .unwrap();
++        }
++    };
++    let count = || asked.load(std::sync::atomic::Ordering::SeqCst);
++
++    run("ls", true).await;
++    assert_eq!(count(), 1);
++    for command in [
++        "ls",
++        "git status && swift build | tail",
++        "echo hi > out.txt",
++        "echo $(date)",
++        "printf 'a\nb'",
++    ] {
++        run(command, true).await;
++    }
++    assert_eq!(count(), 1);
++    // Outside the sandbox the session-wide answer does not apply.
++    run("echo hi > out.txt", false).await;
++    assert_eq!(count(), 2);
++}
