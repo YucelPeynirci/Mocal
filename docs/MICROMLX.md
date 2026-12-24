@@ -1,6 +1,6 @@
 # microMLX
 
-`microMLX` (`micromlx/`, MIT) is Mocal's lean, in-repo Rust inference engine built directly on top of the bundled macOS 14.0 `libmlx.dylib` (v0.32.5). It implements the `mlx-lm` `qwen4_moe` architecture without Python, Homebrew, or external runtime dependencies.
+`microMLX` (`micromlx/`, MIT) is Mocal's lean, in-repo Rust inference engine built directly on top of the bundled macOS 14.0 `libmlx.dylib` (v0.33.0). It implements the `mlx-lm` `qwen4_moe` architecture without Python, Homebrew, or external runtime dependencies.
 
 ## Architecture
 

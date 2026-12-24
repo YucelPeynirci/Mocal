@@ -7,7 +7,7 @@ Mocal's own code is MIT; the bundled ZeroStack helper and its patches are GPL-3.
 | `Contents/MacOS/Mocal` (this repository) | The release tag of https://github.com/YucelPeynirci/Mocal, folder `app/`. |
 | `Contents/Helpers/zerostack` (GPL-3.0-only) | The release asset `mocal-zerostack-source.tar.gz`: ZeroStack at the commit pinned in `scripts/build-zerostack.sh` with `patches/zerostack/` applied. Rust dependencies are the exact crates in its `Cargo.lock` from crates.io (`cargo build --locked`). Build with `scripts/build-zerostack.sh`. |
 | `Contents/Helpers/micromlx` (MIT, this repository) | The release tag of https://github.com/YucelPeynirci/Mocal, folder `micromlx/`, built with `scripts/build-micromlx.sh` against the MLX prefix from `scripts/build-mlx.sh`. |
-| `Contents/Resources/mlx/*` (MIT) | MLX v0.32.5, https://github.com/ml-explore/mlx/tree/v0.32.5, built from the pinned source archives by `scripts/build-mlx.sh` with macOS deployment target 14.0 (no JACCL) after applying `patches/mlx/0001-separate-nax-metallib.patch`, which only moves the upstream Neural Accelerator kernels into `mlx_nax.metallib`. |
+| `Contents/Resources/mlx/*` (MIT) | MLX v0.33.0, https://github.com/ml-explore/mlx/tree/v0.33.0, built from the pinned source archives by `scripts/build-mlx.sh` with macOS deployment target 14.0 (no JACCL) after applying `patches/mlx/0001-separate-nax-metallib.patch`, which only moves the upstream Neural Accelerator kernels into `mlx_nax.metallib`. |
 
 Mocal (MIT) starts ZeroStack and microMLX as separate processes and does not link ZeroStack. The GPL applies to ZeroStack and its patches, not to Mocal or microMLX.
 
