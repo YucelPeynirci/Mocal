@@ -137,3 +137,7 @@ the bundle lookup without recording the build directory. The packager removes Ma
 debug records before signing. Audit the packaged binaries
 for machine-specific paths before publishing. Publish the version-specific installer,
 ZIP, checksum and corresponding-source archives together.
+
+## v0.0.27 pre-release evidence
+
+First release with the microMLX engine (pin in `scripts/build-micromlx.sh`) in place of Oxil, MLX 0.33.0, and ZeroStack patches 0001-0005. microMLX tests (23) and Swift tests (62, 8 skipped) passed; the ZeroStack suite (1,131) passed on the same patch set. `audit-app.py` strict passes (14.0) and no build-machine path was found in the bundled binaries. On a 32 GiB Apple Silicon Mac (macOS 27.2.1, AC power, Low Power Mode on) the packaged engine loaded the pinned Qwen4 model and the packaged ZeroStack answered a chat and ran three shell calls with one permission prompt. `install.sh --local-test` installed the archive. Not tested: a click-through of the window, a clean non-admin Mac, macOS 14/15/26, sustained memory pressure, an offline Mac.
