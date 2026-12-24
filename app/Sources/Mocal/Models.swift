@@ -50,7 +50,7 @@ struct ActivityGroup: Identifiable, Equatable {
             if let current = unfinished.last {
                 return n > 1 ? "\(current.title) · \(n) actions" : current.title
             }
-            return n > 0 ? "Working · \(n) actions" : "Thinking…"
+            return n > 0 ? "Working · \(n) action\(n == 1 ? "" : "s")" : "Thinking…"
         }
         var parts: [String] = []
         if n > 0 {

@@ -9,6 +9,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @MainActor static var quitImpact: () -> (working: Int, downloading: Bool) = { (0, false) }
     /// Set by AppUpdater right before relaunching into the updated bundle.
     @MainActor static var skipQuitConfirmation = false
+    /// Routes folders opened via Finder / `open -a Mocal.app <dir>` into tabs.
+    @MainActor static var openFolders: (([URL]) -> Void)?
+    @MainActor static var pendingFolders: [URL] = []
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        let dirs = urls.filter {
+            var isDir: ObjCBool = false
+            return $0.isFileURL && FileManager.default.fileExists(atPath: $0.path, isDirectory: &isDir) && isDir.boolValue
+        }
+        guard !dirs.isEmpty else { return }
+        MainActor.assumeIsolated {
+            if let handler = Self.openFolders {
+                handler(dirs)
+            } else {
+                Self.pendingFolders.append(contentsOf: dirs)
+            }
+            CloseAsksToQuit.mainWindow?.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        }
+    }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
@@ -74,7 +94,7 @@ struct MocalApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @StateObject private var store = Store()
     var body: some Scene {
-        WindowGroup("Mocal") {
+        Window("Mocal", id: "main") {
             ContentView().environmentObject(store).tint(Color(red: 0.322, green: 0.549, blue: 0.922)).frame(minWidth: 640, minHeight: 440)
                 .background(CloseAsksToQuit())
         }
@@ -199,6 +219,14 @@ final class Store: ObservableObject {
             var downloading = self.optionalDownload.isActive
             switch self.setup { case .downloading, .verifying: downloading = true; default: break }
             return (self.tabs.filter(\.busy).count, downloading)
+        }
+        AppDelegate.openFolders = { [weak self] urls in
+            for url in urls { self?.open(path: url.path) }
+        }
+        if !AppDelegate.pendingFolders.isEmpty {
+            let queued = AppDelegate.pendingFolders
+            AppDelegate.pendingFolders.removeAll()
+            for url in queued { open(path: url.path) }
         }
         quitObserver = NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.tabs.forEach { $0.close() }; self?.engine.stop() }

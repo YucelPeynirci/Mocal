@@ -67,6 +67,12 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <key>CFBundleVersion</key><string>${APP_BUILD:-2}</string>
 <key>LSMinimumSystemVersion</key><string>$MINIMUM</string>
 <key>NSHighResolutionCapable</key><true/>
+<key>CFBundleDocumentTypes</key><array><dict>
+<key>CFBundleTypeName</key><string>Folder</string>
+<key>CFBundleTypeRole</key><string>Viewer</string>
+<key>LSHandlerRank</key><string>Alternate</string>
+<key>LSItemContentTypes</key><array><string>public.folder</string></array>
+</dict></array>
 </dict></plist>
 PLIST
 # Remove Mach-O debug records that carry build machine paths before signing.

@@ -1,0 +1,107 @@
+diff --git a/src/agent/runner.rs b/src/agent/runner.rs
+index a477b46..6e4e307 100644
+--- a/src/agent/runner.rs
++++ b/src/agent/runner.rs
+@@ -490,7 +490,11 @@ pub fn spawn_agent(
+                     .await;
+                 return;
+             }
+-            current_prompt = prompt.clone();
++            // Do not echo the original user prompt verbatim: repeating it after
++            // a thought-only reply makes local models loop on empty output.
++            current_prompt = UserPrompt::text(
++                "Your previous reply had no visible answer or tool call. Either call a tool to continue or write your answer directly.",
++            );
+         }
+     });
+ 
+diff --git a/src/extras/acp/mod.rs b/src/extras/acp/mod.rs
+index 334cf86..a11cabf 100644
+--- a/src/extras/acp/mod.rs
++++ b/src/extras/acp/mod.rs
+@@ -1208,9 +1208,12 @@ async fn run_prompt(
+             #[cfg(feature = "mcp")]
+             mcp_manager: mcp_manager.as_deref(),
+         },
+-        |builder| match compaction.clone() {
+-            Some(hook) => builder.add_hook(hook),
+-            None => builder,
++        |builder| {
++            let builder = builder.add_hook(InvalidToolRecovery::new());
++            match compaction.clone() {
++                Some(hook) => builder.add_hook(hook),
++                None => builder,
++            }
+         },
+     )
+     .await;
+@@ -2969,4 +2972,69 @@ mod loop_watch_tests {
+         assert!(w.record("edit", "{}").is_none());
+         assert!(w.record("bash", "{\"command\":\"pytest\"}").is_none());
+     }
++
++    #[test]
++    fn invalid_tool_recovery_retries_up_to_cap_then_defers() {
++        let hook = super::InvalidToolRecovery::new();
++        assert!(hook.take_feedback("python", &["bash".into(), "edit".into()], false).unwrap().contains("bash, edit"));
++        assert!(hook.take_feedback("run_cmd", &["bash".into()], false).unwrap().contains("run_cmd"));
++        assert!(hook.take_feedback("edit", &["edit".into()], true).unwrap().contains("malformed JSON"));
++        assert!(hook.take_feedback("python", &["bash".into()], false).is_none());
++    }
++}
++
++/// Feeds unknown-tool or malformed-argument calls back to the model as a tool
++/// retry (bounded to 3 per turn) instead of aborting the turn immediately.
++#[derive(Clone)]
++struct InvalidToolRecovery {
++    remaining: std::sync::Arc<std::sync::atomic::AtomicUsize>,
++}
++
++impl InvalidToolRecovery {
++    fn new() -> Self {
++        Self {
++            remaining: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(3)),
++        }
++    }
++
++    fn take_feedback(&self, tool_name: &str, allowed_tools: &[String], malformed: bool) -> Option<String> {
++        self.remaining
++            .fetch_update(
++                std::sync::atomic::Ordering::SeqCst,
++                std::sync::atomic::Ordering::SeqCst,
++                |n| n.checked_sub(1),
++            )
++            .ok()?;
++        if malformed {
++            Some(format!(
++                "Tool `{tool_name}` received malformed JSON arguments. Retry with valid JSON matching its schema."
++            ))
++        } else {
++            let allowed = allowed_tools.join(", ");
++            Some(format!(
++                "Tool `{tool_name}` is not available. Only call one of these tools: {allowed}."
++            ))
++        }
++    }
++}
++
++impl rig::agent::AgentHook for InvalidToolRecovery {
++    async fn on_invalid_tool_call(
++        &self,
++        _ctx: &rig::agent::HookContext,
++        event: &rig::agent::InvalidToolCallContext,
++    ) -> Option<rig::agent::InvalidToolCallAction> {
++        let malformed = !matches!(
++            event.reason,
++            rig::agent::InvalidToolCallReason::UnknownTool
++                | rig::agent::InvalidToolCallReason::DisallowedByToolChoice
++        );
++        let msg = self.take_feedback(&event.tool_name, &event.allowed_tools, malformed)?;
++        tracing::warn!(
++            "acp: recovering invalid tool call `{}` ({:?})",
++            event.tool_name,
++            event.reason
++        );
++        Some(rig::agent::InvalidToolCallAction::retry(msg))
++    }
+ }
