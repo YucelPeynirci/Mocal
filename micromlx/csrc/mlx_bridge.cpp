@@ -241,6 +241,7 @@ MlxArr* mlx_c_maximum_scalar_f32(const MlxArr* a, float s) { return wrap(mx::max
 MlxArr* mlx_c_greater_scalar_f32(const MlxArr* a, float s) { return wrap(mx::greater(a->arr, mx::array(s, a->arr.dtype()))); }
 MlxArr* mlx_c_add_scalar_i32(const MlxArr* a, int32_t s) { return wrap(mx::add(a->arr, mx::array(s, mx::int32))); }
 MlxArr* mlx_c_mul_scalar_i32(const MlxArr* a, int32_t s) { return wrap(mx::multiply(a->arr, mx::array(s, mx::int32))); }
+MlxArr* mlx_c_floor_divide_scalar_i32(const MlxArr* a, int32_t s) { return wrap(mx::floor_divide(a->arr, mx::array(s, mx::int32))); }
 MlxArr* mlx_c_minimum_scalar_i32(const MlxArr* a, int32_t s) { return wrap(mx::minimum(a->arr, mx::array(s, mx::int32))); }
 MlxArr* mlx_c_equal_scalar_i64(const MlxArr* a, int64_t s) { return wrap(mx::equal(a->arr, mx::array(s, mx::int64))); }
 
@@ -248,6 +249,7 @@ MlxArr* mlx_c_sum(const MlxArr* a, int axis, int keepdims) { return wrap(mx::sum
 MlxArr* mlx_c_mean(const MlxArr* a, int axis, int keepdims) { return wrap(mx::mean(a->arr, axis, keepdims != 0)); }
 MlxArr* mlx_c_softmax(const MlxArr* a, int axis) { return wrap(mx::softmax(a->arr, axis, true)); }
 MlxArr* mlx_c_argmax(const MlxArr* a, int axis) { return wrap(mx::argmax(a->arr, axis)); }
+MlxArr* mlx_c_argsort(const MlxArr* a, int axis) { return wrap(mx::argsort(a->arr, axis)); }
 MlxArr* mlx_c_argpartition(const MlxArr* a, int kth, int axis) { return wrap(mx::argpartition(a->arr, kth, axis)); }
 MlxArr* mlx_c_matmul(const MlxArr* a, const MlxArr* b) { return wrap(mx::matmul(a->arr, b->arr)); }
 

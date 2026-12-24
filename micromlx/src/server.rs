@@ -531,8 +531,13 @@ fn handle_job(
     };
 
     let mut processed = 0usize;
+    let prefill_chunk = if model.current_expert_slots() >= model.config.num_experts {
+        1024
+    } else {
+        PREFILL_CHUNK_SIZE
+    };
     for (segment, wants_logits, snapshot_after) in prefill_segments {
-        for (chunk_idx, chunk) in segment.chunks(PREFILL_CHUNK_SIZE).enumerate() {
+        for (chunk_idx, chunk) in segment.chunks(prefill_chunk).enumerate() {
             if job.cancelled.load(Ordering::Relaxed) {
                 flush_telemetry(
                     telemetry_path,
@@ -546,7 +551,7 @@ fn handle_job(
                 );
                 return;
             }
-            let is_last_chunk = (chunk_idx + 1) * PREFILL_CHUNK_SIZE >= segment.len();
+            let is_last_chunk = (chunk_idx + 1) * prefill_chunk >= segment.len();
             let compute_logits = wants_logits && is_last_chunk;
             let logits = match model.forward(chunk, &mut cache, compute_logits) {
                 Ok(l) => l,
@@ -584,6 +589,9 @@ fn handle_job(
         if snapshot_after {
             prefix_cache.insert(cache.clone());
         }
+    }
+    if processed >= 1024 {
+        mlx::clear_cache();
     }
     let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
 

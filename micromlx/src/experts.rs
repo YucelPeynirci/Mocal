@@ -467,10 +467,67 @@ impl LayerExpertCache {
     }
 
     fn run_gather_qmm(&self, x: &Array, slot_indices: &Array) -> Array {
-        // x: [B, S, D] -> [B, S, 1, 1, D] for gather_qmm with rhs_indices: [B, S, K]
+        // x: [B, S, D], slot_indices: [B, S, K]
         let b = x.dim(0);
         let s = x.dim(1);
         let d = x.dim(2);
+        let k = slot_indices.dim(2);
+
+        // For prefill (many token-expert pairs), sort by expert slot on GPU so MLX uses
+        // the fused sorted gather_qmm Steel/NAX GEMM kernels without any CPU-GPU sync.
+        if b * s * k >= 64 {
+            let m = b * s * k;
+            let flat_idx = slot_indices.reshape(&[m]);
+            let order = flat_idx.argsort(0);
+            let inv_order = order.argsort(0);
+            let sorted_rhs = flat_idx.take(&order, 0);
+            let lhs_idx = order.floor_div_i32(k);
+            let x_3d = x.reshape(&[b * s, 1, d]);
+
+            let gate_out = Array::gather_qmm(
+                &x_3d,
+                &self.gate.weight,
+                &self.gate.scales,
+                Some(&self.gate.biases),
+                Some(&lhs_idx),
+                Some(&sorted_rhs),
+                true,
+                self.gate.group_size,
+                self.gate.bits,
+                true,
+            );
+            let up_out = Array::gather_qmm(
+                &x_3d,
+                &self.up.weight,
+                &self.up.scales,
+                Some(&self.up.biases),
+                Some(&lhs_idx),
+                Some(&sorted_rhs),
+                true,
+                self.up.group_size,
+                self.up.bits,
+                true,
+            );
+            let hidden = gate_out.silu().mul(&up_out);
+            let down_out = Array::gather_qmm(
+                &hidden,
+                &self.down.weight,
+                &self.down.scales,
+                Some(&self.down.biases),
+                None,
+                Some(&sorted_rhs),
+                true,
+                self.down.group_size,
+                self.down.bits,
+                true,
+            );
+            // [M, 1, D] -> [M, D] -> unsort -> [B, S, K, D]
+            return down_out
+                .squeeze(1)
+                .take(&inv_order, 0)
+                .reshape(&[b, s, k, d]);
+        }
+
         let x5 = x.reshape(&[b, s, 1, 1, d]);
 
         let gate_out = Array::gather_qmm(

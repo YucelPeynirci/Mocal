@@ -152,12 +152,14 @@ extern "C" {
     fn mlx_c_greater_scalar_f32(a: *const MlxArr, s: f32) -> *mut MlxArr;
     fn mlx_c_add_scalar_i32(a: *const MlxArr, s: i32) -> *mut MlxArr;
     fn mlx_c_mul_scalar_i32(a: *const MlxArr, s: i32) -> *mut MlxArr;
+    fn mlx_c_floor_divide_scalar_i32(a: *const MlxArr, s: i32) -> *mut MlxArr;
     fn mlx_c_minimum_scalar_i32(a: *const MlxArr, s: i32) -> *mut MlxArr;
     fn mlx_c_equal_scalar_i64(a: *const MlxArr, s: i64) -> *mut MlxArr;
     fn mlx_c_sum(a: *const MlxArr, axis: c_int, keepdims: c_int) -> *mut MlxArr;
     fn mlx_c_mean(a: *const MlxArr, axis: c_int, keepdims: c_int) -> *mut MlxArr;
     fn mlx_c_softmax(a: *const MlxArr, axis: c_int) -> *mut MlxArr;
     fn mlx_c_argmax(a: *const MlxArr, axis: c_int) -> *mut MlxArr;
+    fn mlx_c_argsort(a: *const MlxArr, axis: c_int) -> *mut MlxArr;
     fn mlx_c_argpartition(a: *const MlxArr, kth: c_int, axis: c_int) -> *mut MlxArr;
     fn mlx_c_matmul(a: *const MlxArr, b: *const MlxArr) -> *mut MlxArr;
 
@@ -470,6 +472,7 @@ impl Array {
     pub fn greater_f32(&self, s: f32) -> Self { Self::from_raw(unsafe { mlx_c_greater_scalar_f32(self.ptr, s) }) }
     pub fn add_i32(&self, s: i32) -> Self { Self::from_raw(unsafe { mlx_c_add_scalar_i32(self.ptr, s) }) }
     pub fn mul_i32(&self, s: i32) -> Self { Self::from_raw(unsafe { mlx_c_mul_scalar_i32(self.ptr, s) }) }
+    pub fn floor_div_i32(&self, s: i32) -> Self { Self::from_raw(unsafe { mlx_c_floor_divide_scalar_i32(self.ptr, s) }) }
     pub fn minimum_i32(&self, s: i32) -> Self { Self::from_raw(unsafe { mlx_c_minimum_scalar_i32(self.ptr, s) }) }
     pub fn equal_i64(&self, s: i64) -> Self { Self::from_raw(unsafe { mlx_c_equal_scalar_i64(self.ptr, s) }) }
 
@@ -484,6 +487,9 @@ impl Array {
     }
     pub fn argmax(&self, axis: i32) -> Self {
         Self::from_raw(unsafe { mlx_c_argmax(self.ptr, axis) })
+    }
+    pub fn argsort(&self, axis: i32) -> Self {
+        Self::from_raw(unsafe { mlx_c_argsort(self.ptr, axis) })
     }
     pub fn argpartition(&self, kth: i32, axis: i32) -> Self {
         Self::from_raw(unsafe { mlx_c_argpartition(self.ptr, kth, axis) })

@@ -1,4 +1,4 @@
-//! Read-only sharded SafeTensors store using `pread` (zero disk copies, thread-safe).
+//! Read-only sharded SafeTensors store using `mmap` + `pread` fallback (zero disk copies, thread-safe).
 
 use crate::mlx::{Array, Dtype};
 use serde::Deserialize;
@@ -6,8 +6,57 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io;
 use std::os::unix::fs::FileExt;
+use std::os::unix::io::AsRawFd;
 use std::path::Path;
 use std::sync::Arc;
+
+struct MappedShard {
+    ptr: *const u8,
+    len: usize,
+}
+
+// Read-only private mapping of an immutable SafeTensors shard.
+unsafe impl Send for MappedShard {}
+unsafe impl Sync for MappedShard {}
+
+impl MappedShard {
+    fn map(file: &File) -> Option<Self> {
+        let len = usize::try_from(file.metadata().ok()?.len()).ok()?;
+        if len == 0 {
+            return None;
+        }
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return None;
+        }
+        Some(Self {
+            ptr: ptr as *const u8,
+            len,
+        })
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+
+impl Drop for MappedShard {
+    fn drop(&mut self) {
+        unsafe {
+            libc::munmap(self.ptr as *mut libc::c_void, self.len);
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct TensorMeta {
@@ -33,6 +82,7 @@ struct RawEntry {
 
 pub struct SafetensorsStore {
     shards: Vec<Arc<File>>,
+    maps: Vec<Option<MappedShard>>,
     tensors: HashMap<String, TensorMeta>,
 }
 
@@ -52,6 +102,7 @@ impl SafetensorsStore {
         };
 
         let mut shards = Vec::with_capacity(shard_names.len());
+        let mut maps = Vec::with_capacity(shard_names.len());
         let mut tensors = HashMap::new();
 
         for (shard_idx, name) in shard_names.iter().enumerate() {
@@ -94,10 +145,15 @@ impl SafetensorsStore {
                 );
             }
 
+            maps.push(MappedShard::map(&file));
             shards.push(Arc::new(file));
         }
 
-        Ok(Self { shards, tensors })
+        Ok(Self {
+            shards,
+            maps,
+            tensors,
+        })
     }
 
     pub fn contains(&self, name: &str) -> bool {
@@ -112,17 +168,40 @@ impl SafetensorsStore {
         self.tensors.keys()
     }
 
-    /// Load a full tensor into an MLX array via `pread`.
+    /// Copy `dst.len()` bytes from `shard_idx` at `offset` (zero-syscall via mmap when mapped).
+    #[inline]
+    pub fn copy_bytes(&self, shard_idx: usize, offset: u64, dst: &mut [u8]) -> io::Result<()> {
+        if let Some(Some(m)) = self.maps.get(shard_idx) {
+            let start = offset as usize;
+            let end = start + dst.len();
+            let slice = m.as_slice();
+            if end <= slice.len() {
+                dst.copy_from_slice(&slice[start..end]);
+                return Ok(());
+            }
+        }
+        self.shards[shard_idx].read_exact_at(dst, offset)
+    }
+
+    /// Load a full tensor into an MLX array.
     pub fn load(&self, name: &str) -> io::Result<Array> {
         let meta = self.tensors.get(name).ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, format!("missing tensor: {name}"))
         })?;
+        if let Some(Some(m)) = self.maps.get(meta.shard_idx) {
+            let start = meta.file_offset as usize;
+            let end = start + meta.nbytes;
+            let slice = m.as_slice();
+            if end <= slice.len() {
+                return Ok(Array::from_bytes(&slice[start..end], &meta.shape, meta.dtype));
+            }
+        }
         let mut buf = vec![0u8; meta.nbytes];
         self.shards[meta.shard_idx].read_exact_at(&mut buf, meta.file_offset)?;
         Ok(Array::from_bytes(&buf, &meta.shape, meta.dtype))
     }
 
-    /// Read a single row along axis 0 into a pre-allocated buffer via `pread`.
+    /// Read a single row along axis 0 into a pre-allocated buffer.
     pub fn read_row_into(&self, name: &str, row: usize, dst: &mut [u8]) -> io::Result<()> {
         let meta = self.tensors.get(name).ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, format!("missing tensor: {name}"))
@@ -131,6 +210,6 @@ impl SafetensorsStore {
         let row_bytes = meta.nbytes / total_rows;
         debug_assert_eq!(dst.len(), row_bytes);
         let offset = meta.file_offset + (row * row_bytes) as u64;
-        self.shards[meta.shard_idx].read_exact_at(dst, offset)
+        self.copy_bytes(meta.shard_idx, offset, dst)
     }
 }

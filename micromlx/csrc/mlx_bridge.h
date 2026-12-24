@@ -105,12 +105,14 @@ MlxArr* mlx_c_maximum_scalar_f32(const MlxArr* a, float s);
 MlxArr* mlx_c_greater_scalar_f32(const MlxArr* a, float s);
 MlxArr* mlx_c_add_scalar_i32(const MlxArr* a, int32_t s);
 MlxArr* mlx_c_mul_scalar_i32(const MlxArr* a, int32_t s);
+MlxArr* mlx_c_floor_divide_scalar_i32(const MlxArr* a, int32_t s);
 MlxArr* mlx_c_minimum_scalar_i32(const MlxArr* a, int32_t s);
 MlxArr* mlx_c_equal_scalar_i64(const MlxArr* a, int64_t s);
 MlxArr* mlx_c_sum(const MlxArr* a, int axis, int keepdims);
 MlxArr* mlx_c_mean(const MlxArr* a, int axis, int keepdims);
 MlxArr* mlx_c_softmax(const MlxArr* a, int axis);
 MlxArr* mlx_c_argmax(const MlxArr* a, int axis);
+MlxArr* mlx_c_argsort(const MlxArr* a, int axis);
 MlxArr* mlx_c_argpartition(const MlxArr* a, int kth, int axis);
 MlxArr* mlx_c_matmul(const MlxArr* a, const MlxArr* b);
 

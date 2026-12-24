@@ -383,10 +383,19 @@ fn inject_residual(hyper: &Array, x: &Array, inject: &Array) -> Array {
     hyper.add(&scaled)
 }
 
-/// Zero-RAM PLE n-gram embedding layer using direct `pread` from safetensors shards.
+struct PleShardMeta {
+    w_shard: usize,
+    w_offset: u64,
+    s_shard: usize,
+    s_offset: u64,
+    b_shard: usize,
+    b_offset: u64,
+}
+
+/// Zero-RAM PLE n-gram embedding layer using pre-resolved mmap/pread shard handles.
 struct PleLayer {
     store: Arc<SafetensorsStore>,
-    shard_prefix: String,
+    shards: Vec<PleShardMeta>,
     shard_rows: usize,
     w_row_bytes: usize,
     s_row_bytes: usize,
@@ -448,12 +457,31 @@ impl PleLayer {
         };
 
         let shard_prefix = format!("{emb_prefix}.ngram_embedding.shards");
-        let s0_w = store.meta(&format!("{shard_prefix}.0.weight")).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::NotFound, "missing PLE shard 0 weight")
-        })?;
-        let s0_s = store.meta(&format!("{shard_prefix}.0.scales")).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::NotFound, "missing PLE shard 0 scales")
-        })?;
+        let mut shards = Vec::new();
+        let mut shard_i = 0usize;
+        while let (Some(wm), Some(sm), Some(bm)) = (
+            store.meta(&format!("{shard_prefix}.{shard_i}.weight")),
+            store.meta(&format!("{shard_prefix}.{shard_i}.scales")),
+            store.meta(&format!("{shard_prefix}.{shard_i}.biases")),
+        ) {
+            shards.push(PleShardMeta {
+                w_shard: wm.shard_idx,
+                w_offset: wm.file_offset,
+                s_shard: sm.shard_idx,
+                s_offset: sm.file_offset,
+                b_shard: bm.shard_idx,
+                b_offset: bm.file_offset,
+            });
+            shard_i += 1;
+        }
+        if shards.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "missing PLE shard 0 weight",
+            ));
+        }
+        let s0_w = store.meta(&format!("{shard_prefix}.0.weight")).unwrap();
+        let s0_s = store.meta(&format!("{shard_prefix}.0.scales")).unwrap();
         let shard_rows = s0_w.shape[0] as usize;
         let w_row_bytes = s0_w.nbytes / shard_rows;
         let s_row_bytes = s0_s.nbytes / shard_rows;
@@ -479,7 +507,7 @@ impl PleLayer {
 
         Ok(Self {
             store,
-            shard_prefix,
+            shards,
             shard_rows,
             w_row_bytes,
             s_row_bytes,
@@ -567,19 +595,20 @@ impl PleLayer {
                     let w_off = dst_idx * self.w_row_bytes;
                     let s_off = dst_idx * self.s_row_bytes;
 
-                    self.store.read_row_into(
-                        &format!("{}.{shard}.weight", self.shard_prefix),
-                        row_in_shard,
+                    let sm = &self.shards[shard];
+                    self.store.copy_bytes(
+                        sm.w_shard,
+                        sm.w_offset + (row_in_shard * self.w_row_bytes) as u64,
                         &mut w_buf[w_off..w_off + self.w_row_bytes],
                     )?;
-                    self.store.read_row_into(
-                        &format!("{}.{shard}.scales", self.shard_prefix),
-                        row_in_shard,
+                    self.store.copy_bytes(
+                        sm.s_shard,
+                        sm.s_offset + (row_in_shard * self.s_row_bytes) as u64,
                         &mut s_buf[s_off..s_off + self.s_row_bytes],
                     )?;
-                    self.store.read_row_into(
-                        &format!("{}.{shard}.biases", self.shard_prefix),
-                        row_in_shard,
+                    self.store.copy_bytes(
+                        sm.b_shard,
+                        sm.b_offset + (row_in_shard * self.s_row_bytes) as u64,
                         &mut b_buf[s_off..s_off + self.s_row_bytes],
                     )?;
                 }
