@@ -1,9 +1,9 @@
 """Restart check on a real engine: build a large (compacted) conversation, kill the agent AND the engine
 (like quitting the app), start both again, `session/load` the same session and check what it remembers.
-usage: reload_recall.py <zerostack-binary> <oxil-server> <model-dir> <port> <window> [notes]"""
+usage: reload_recall.py <zerostack-binary> <micromlx> <model-dir> <port> <window> [notes]"""
 import json, os, random, signal, subprocess, sys, tempfile, time, threading, queue, urllib.request
 
-exe, oxil, model, port, window = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5])
+exe, engine_bin, model, port, window = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5])
 notes = int(sys.argv[6]) if len(sys.argv) > 6 else 12
 root = tempfile.mkdtemp()
 cfg, data, proj, cache = (os.path.join(root, d) for d in ("cfg", "data", "proj", "cache"))
@@ -28,7 +28,7 @@ api_style = "completions"
 engine = None
 def start_engine():
     global engine
-    engine = subprocess.Popen([oxil, "--model-dir", model, "--host", "127.0.0.1", "--port", port, "--ssd-cache-dir", cache,
+    engine = subprocess.Popen([engine_bin, "--model-dir", model, "--host", "127.0.0.1", "--port", port, "--ssd-cache-dir", cache,
                                "--vision", "off"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     for _ in range(120):
         try: urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2); return

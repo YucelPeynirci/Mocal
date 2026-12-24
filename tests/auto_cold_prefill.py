@@ -1,11 +1,11 @@
 """Auto context check on a real engine: repeated cold prefills of a large context.
-usage: auto_cold_prefill.py <zerostack> <oxil-server> <model-dir> <port> <adaptive:0|1> [min-context]
+usage: auto_cold_prefill.py <zerostack> <micromlx> <model-dir> <port> <adaptive:0|1> [min-context]
 Builds a context of >= min-context (default 32000) tokens, then runs turns that each start on a freshly
 started engine with an empty cache (what a reload after memory pressure or a restart looks like), so every
 turn must prefill the whole context again. Prints seconds, usage and compaction phases per turn."""
 import json, os, random, signal, subprocess, sys, tempfile, time, threading, queue, urllib.request
 
-exe, oxil, model, port, adaptive = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5] == "1"
+exe, engine_bin, model, port, adaptive = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5] == "1"
 min_ctx = int(sys.argv[6]) if len(sys.argv) > 6 else 32000
 root = tempfile.mkdtemp()
 cfg, data, proj = (os.path.join(root, d) for d in ("cfg", "data", "proj"))
@@ -29,7 +29,7 @@ engine = None
 def start_engine():
     global engine
     cache = tempfile.mkdtemp(dir=root)           # empty cache: nothing to reuse
-    engine = subprocess.Popen([oxil, "--model-dir", model, "--host", "127.0.0.1", "--port", port, "--ssd-cache-dir", cache,
+    engine = subprocess.Popen([engine_bin, "--model-dir", model, "--host", "127.0.0.1", "--port", port, "--ssd-cache-dir", cache,
                                "--vision", "off"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     for _ in range(120):
         try: urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2); return

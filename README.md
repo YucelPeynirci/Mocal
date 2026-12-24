@@ -37,12 +37,12 @@ Launch **Mocal** from `~/Applications/Mocal.app` (or run `open ~/Applications/Mo
 - **Per-tab reasoning & transparent activity:** Choose a reasoning effort level (`Off`, `Low`, `High`, `Extra high`) per tab, expand collapsible tool calls and thoughts, and track live prefill/decode throughput in the status bar.
 
 ### Multi-model library & per-chat switching
-- **Search Hugging Face in Settings:** Browse public Oxil-compatible MLX `qwen4_moe` checkpoints (or paste any Hugging Face URL / `owner/model` shorthand) directly in **Settings → Models**.
+- **Search Hugging Face in Settings:** Browse public microMLX-compatible MLX `qwen4_moe` checkpoints (or paste any Hugging Face URL / `owner/model` shorthand) directly in **Settings → Models**.
 - **Device memory fit indicators:** Inspect download size and see whether a checkpoint **Fits well**, **Fits with offload**, or is **Too large for this Mac** before downloading.
 - **Background downloads & per-chat models:** Download optional models in the background while you keep working, then pick any downloaded model per chat from the composer. Mocal checks memory readiness and switches the shared engine automatically on send.
 
 ### Adaptive memory, context & SSD cache
-- **Live memory adaptation:** Instead of fixed RAM tiers or silently downgrading quantization, Oxil on MLX responds to live macOS memory pressure and available headroom—keeping hot experts resident, streaming cold weights from SSD, and releasing or restoring capacity in bounded steps as other apps compete for RAM.
+- **Live memory adaptation:** Instead of fixed RAM tiers or silently downgrading quantization, **microMLX** on MLX responds to live macOS memory pressure and available headroom—keeping hot experts resident, streaming cold weights from read-only SafeTensors shards via `pread`, and releasing or restoring capacity in bounded steps as other apps compete for RAM.
 - **Auto context compaction:** Context defaults to **Auto** (with `32K`–`512K` and `Maximum` options). Auto compacts early only when context growth itself slows repeated uncached prefills, without false triggers when other apps use your GPU or memory.
 - **Configurable SSD KV cache:** Reusable prompt prefixes are cached on SSD so long chats stay responsive. Adjust the cache limit (default **20 GiB**), inspect live usage, or clear the cache in **Settings → Cache & Storage**.
 
@@ -59,9 +59,9 @@ Launch **Mocal** from `~/Applications/Mocal.app` (or run `open ~/Applications/Mo
 
 ## Efficiency & Measured Results
 
-One shared **Oxil + MLX** process serves independent **ZeroStack** agent sessions across all open tabs, reusing prompt prefixes on SSD and preventing repeated redundant file reads.
+One shared **microMLX + MLX** process (pure Rust + thin C++ MLX FFI bridge) serves independent **ZeroStack** agent sessions across all open tabs, reusing prompt prefixes on SSD and preventing repeated redundant file reads.
 
-- **Adaptive prefill:** On a 32 GiB Mac mini M6 (macOS 27.2.1, AC power, Low Power Mode on; 64 pinned expert slots, 2 decode slots, 12 GiB engine ceiling), time to first token on a cold 18.3K-token prompt dropped from **~65 s to 40 s** with no observed swapouts. ([Method & trade-offs](docs/OXIL.md#patch-0018-large-prefill-steps-unless-a-request-is-waiting))
+- **Real-model verification (`Qwen4-35B-A3B-oQ3e-mtp`):** On a 32 GiB `Mac18,5` (macOS 27.2.1, AC power, Low Power Mode on), microMLX starts in ~1.8–2.1 s with live headroom-sized expert slots (`32` slots ≈ 3.0 GiB resident; `64` pinned slots ≈ 6.3–6.5 GiB resident), reuses prompt prefixes across turns from RAM/SSD (`110/175` tokens cached on turn 2), and flushes per-turn `telemetry.jsonl` for Auto context compaction. ([Architecture & benchmarks](docs/MICROMLX.md))
 - **Long-horizon investigations:** In a 225K-line repository study, the updated agent completed the investigation in **3 of 3 runs**, where the baseline stalled in **2 of 2** (generated fixes still missed three upstream edge cases). ([Workload & limits](docs/RELEASE.md#v0011-pre-release-evidence-long-investigation-on-a-large-repository))
 
 ---
@@ -72,8 +72,8 @@ Mocal exposes two clean local interfaces if you want to pair its engine or agent
 
 | If your harness needs | Connect to |
 | --- | --- |
-| A local OpenAI-compatible model endpoint | **Oxil + MLX** at `http://127.0.0.1:18080/v1` while Mocal is running (`GET /v1/models` returns the active model ID). |
-| An agent with tools, sandboxing, permissions & history | **ZeroStack over ACP (stdio)** using the bundled `zerostack` binary pointed at Oxil. |
+| A local OpenAI-compatible model endpoint | **microMLX + MLX** at `http://127.0.0.1:18080/v1` while Mocal is running (`GET /v1/models` returns the active model ID). |
+| An agent with tools, sandboxing, permissions & history | **ZeroStack over ACP (stdio)** using the bundled `zerostack` binary pointed at microMLX. |
 
 To run the bundled inference server independently of the app UI (using a verified model directory from **Settings**):
 
@@ -81,7 +81,7 @@ To run the bundled inference server independently of the app UI (using a verifie
 MODEL_DIR="/path/to/downloaded/model"
 CACHE_DIR="$HOME/Library/Caches/mocal-standalone"
 mkdir -p "$CACHE_DIR"
-"$HOME/Applications/Mocal.app/Contents/Helpers/oxil-server" \
+"$HOME/Applications/Mocal.app/Contents/Helpers/micromlx" \
   --model-dir "$MODEL_DIR" --host 127.0.0.1 --port 18081 \
   --ssd-cache-dir "$CACHE_DIR" --vision lazy
 ```
@@ -98,6 +98,6 @@ The Mocal mark is a continuous white waveform inside a blue-to-violet rounded sq
 
 ## Documentation & Licensing
 
-- **Architecture:** [Oxil integration](docs/OXIL.md) · [ZeroStack integration](docs/ZEROSTACK.md) · [Source for shipped binaries](docs/SOURCE.md)
+- **Architecture:** [microMLX engine](docs/MICROMLX.md) · [ZeroStack integration](docs/ZEROSTACK.md) · [Source for shipped binaries](docs/SOURCE.md)
 - **Project:** [Roadmap](TODO.md) · [Release & verification notes](docs/RELEASE.md)
 - **Licenses:** [MIT](LICENSE) (ZeroStack and its patches: [GPL-3.0-only](patches/zerostack/LICENSE)) · [Third-party licenses](docs/THIRD_PARTY.md)

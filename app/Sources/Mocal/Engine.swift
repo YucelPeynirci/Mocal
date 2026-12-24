@@ -1,6 +1,6 @@
 import Foundation
 
-/// The one shared inference engine (oxil-server), loopback only. Started on
+/// The one shared inference engine (microMLX), loopback only. Started on
 /// demand, never restarted behind the user's back, stopped when the app quits.
 @MainActor
 final class Engine: ObservableObject {

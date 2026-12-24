@@ -71,7 +71,7 @@ def audit(bundle, limit):
                        for p in candidates if p.resolve().is_relative_to(bundle)):
                 raise ValueError(f"{name}: unresolved Mach-O dependency {dep}")
     expected = {"Contents/MacOS/Mocal", "Contents/Helpers/zerostack",
-                "Contents/Helpers/oxil-server", "Contents/Resources/mlx/libmlx.dylib"}
+                "Contents/Helpers/micromlx", "Contents/Resources/mlx/libmlx.dylib"}
     if "Contents/Resources/mlx/libjaccl.dylib" in binaries:
         raise ValueError("JACCL (RDMA) is not needed for one-device inference and needs macOS 26.2")
     if not expected <= binaries:

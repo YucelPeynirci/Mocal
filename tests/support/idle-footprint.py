@@ -75,7 +75,7 @@ def probe(binary, args, name):
         child = subprocess.Popen([binary, "--model-dir", str(args.model_dir), "--port", str(port),
                                   "--vision", "off", "--idle-unload-secs", "7",
                                   "--external-reserve-bytes", "0", *flags],
-                                 env=dict(os.environ, OXIL_EXPERT_SLOTS="64"), stdout=log, stderr=subprocess.STDOUT)
+                                 env=dict(os.environ, MICROMLX_EXPERT_SLOTS="64"), stdout=log, stderr=subprocess.STDOUT)
         try:
             wait_for(lambda h: h["gpu_active_bytes"] > 0, 40)
             answer, _, _ = chat("What is 4 plus 5? Answer with just the number.", 32)

@@ -1,12 +1,12 @@
 """Real-engine verification of Auto compaction: context bloat vs external GPU load.
-usage: auto_load_vs_context.py <zerostack> <oxil-server> <model-dir> <port> <mode:context|gpu_load> [metal_stress]
+usage: auto_load_vs_context.py <zerostack> <micromlx> <model-dir> <port> <mode:context|gpu_load> [metal_stress]
 Modes:
   context  - Idle Mac: cold reload 1, warm turn, cold reload 2 -> Auto compacts; cold reload 3 is faster and recalls early facts.
   gpu_load - External GPU load (metal_stress) during 2 cold reloads -> prefill rate drops below baseline -> Auto does NOT compact.
 """
 import json, os, random, signal, subprocess, sys, tempfile, time, threading, queue, urllib.request
 
-exe, oxil, model, port, mode = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
+exe, engine_bin, model, port, mode = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
 metal_bin = sys.argv[6] if len(sys.argv) > 6 else None
 min_ctx = 32000
 
@@ -37,7 +37,7 @@ def start_engine():
     global engine
     cache = tempfile.mkdtemp(dir=root)
     engine = subprocess.Popen(
-        [oxil, "--model-dir", model, "--host", "127.0.0.1", "--port", port,
+        [engine_bin, "--model-dir", model, "--host", "127.0.0.1", "--port", port,
          "--ssd-cache-dir", cache, "--vision", "off"],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )

@@ -43,7 +43,7 @@ class H(BaseHTTPRequestHandler):
             ptok=max(1,len(json.dumps(msgs))//4)
             # STUB_SLOW_US_PER_TOKEN simulates a cold prefill (first token after ptok*x us) for large
             # prompts. WARM: whole prefix reused (cached, fast). HOT: prefix reused but the first
-            # token is slow anyway (machine load). Cached counts are reported like Oxil does.
+            # token is slow anyway (machine load). Cached counts are reported like microMLX does.
             cached=ptok if "WARM" in utext else (max(0,ptok-1000) if "HOT" in utext else 0)
             # LOADED: the machine is busy (other apps), so the same prefill runs 2x slower.
             if ptok>=2048 and "WARM" not in utext:

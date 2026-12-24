@@ -627,7 +627,7 @@ final class Store: ObservableObject {
         }
         if !preserveWorkspace { setup = .starting }
         engineNotice = nil
-        await engine.start(executable: Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/oxil-server"),
+        await engine.start(executable: Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/micromlx"),
                            modelDir: ModelDownloader.directory(of: m, in: models),
                            cacheDir: cacheDirectory,
                            ssdMaxGiB: ssdCacheLimitGiB)

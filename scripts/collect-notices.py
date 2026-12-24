@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Collect the license and notice files of every Rust crate in docs/dependency-licenses.tsv.
 Release machine only. Usage: collect-notices.py <out.txt> <patched-src-dir>[:<cargo flags>]...
-Run with the pinned, patched ZeroStack and Oxil checkouts (their crates must be fetched)."""
+Run with the pinned, patched ZeroStack checkout and in-repo micromlx (their crates must be fetched)."""
 import hashlib, json, os, subprocess, sys
 
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -47,7 +47,7 @@ for (name, ver), d in sorted(found.items()):
         lic = wanted[(name, ver)]
         who = ", ".join(a.split("<")[0].strip() for a in i.get("authors", [])) or "the %s authors" % name
         if "Apache-2.0" in lic:
-            body = "Licensed under the Apache License, Version 2.0; the full text is in the Oxil Apache-2.0 license file of this bundle.\n"
+            body = "Licensed under the Apache License, Version 2.0; the full text is in the metal-cpp Apache-2.0 license file of this bundle.\n"
         elif "MIT" in lic:
             body = "MIT License\n\nCopyright (c) %s\n\n%s\n" % (who, MIT_BODY)
         else:
@@ -57,7 +57,7 @@ for (name, ver), d in sorted(found.items()):
         t = open(os.path.join(d, f), encoding="utf-8", errors="replace").read().strip()
         texts.setdefault(hashlib.sha256(t.encode()).hexdigest(), (t, []))[1].append("%s %s" % (name, ver))
 with open(sys.argv[1], "w") as out:
-    out.write("Rust crates in the Mocal engine and agent binaries (ZeroStack and Oxil).\n"
+    out.write("Rust crates in the Mocal engine and agent binaries (ZeroStack and microMLX).\n"
               "Each text is printed once, followed by the crates that ship it.\n")
     for t, crates in sorted(texts.values(), key=lambda x: x[1][0]):
         out.write("\n" + "=" * 78 + "\nUsed by: " + ", ".join(crates) + "\n" + "=" * 78 + "\n" + t + "\n")

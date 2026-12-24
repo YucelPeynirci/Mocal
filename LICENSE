@@ -22,8 +22,7 @@ SOFTWARE.
 
 Exception: everything under patches/zerostack/ is a modification of ZeroStack
 and remains GNU GPL-3.0-only (see patches/zerostack/LICENSE). Patches under
-patches/oxil/ and patches/mlx/ remain under the licenses of Oxil (Apache-2.0)
-and MLX (MIT). Files under docs/licenses/ and docs/dependency-licenses.tsv
-reproduce third-party license texts and inventories and belong to their
-respective owners. Upstream ZeroStack, Oxil, MLX and model weights are not part
-of this repository and keep their own licenses.
+patches/mlx/ remain under the license of MLX (MIT). Files under docs/licenses/
+and docs/dependency-licenses.tsv reproduce third-party license texts and
+inventories and belong to their respective owners. Upstream ZeroStack, MLX and
+model weights are not part of this repository and keep their own licenses.

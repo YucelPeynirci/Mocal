@@ -1,13 +1,13 @@
 #!/bin/sh
 # Assemble Mocal.app from already-built components (developer/release machine only).
-# Usage: scripts/package-app.sh <out-dir> <zerostack-bin> <oxil-server-bin> <mlx-lib-dir> <RUST_NOTICES.txt>
+# Usage: scripts/package-app.sh <out-dir> <zerostack-bin> <micromlx-bin> <mlx-lib-dir> <RUST_NOTICES.txt>
 # <mlx-lib-dir> comes from scripts/build-mlx.sh (macOS 14.0 deployment target, no JACCL; mlx_nax.metallib
 # holds the Neural Accelerator kernels, loaded only on macOS 26.2+ with a supporting GPU).
 # (make the notices with scripts/collect-notices.py)
 # SIGN_IDENTITY: codesigning identity (default "-" = ad-hoc). Release builds need a
 # Developer ID identity plus notarization (see docs/RELEASE.md); this script does not notarize.
 set -eu
-OUT=${1:?out dir}; ZS=${2:?zerostack}; OX=${3:?oxil-server}; MLX=${4:?mlx lib dir}; NOTICES=${5:?RUST_NOTICES.txt}
+OUT=${1:?out dir}; ZS=${2:?zerostack}; MMLX=${3:?micromlx}; MLX=${4:?mlx lib dir}; NOTICES=${5:?RUST_NOTICES.txt}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 ID=${SIGN_IDENTITY:--}
 # Hardened runtime (library validation) needs one Team ID across all binaries, i.e. a real identity.
@@ -18,12 +18,12 @@ rm -rf "$APP"; mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Helpers" "$APP/Cont
 cp "$ROOT/app/.build/release/Mocal" "$APP/Contents/MacOS/"
 cp "$ROOT/app/Resources/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 cp "$ZS" "$APP/Contents/Helpers/zerostack"
-cp "$OX" "$APP/Contents/Helpers/oxil-server"
+cp "$MMLX" "$APP/Contents/Helpers/micromlx"
 cp "$MLX/libmlx.dylib" "$MLX/mlx.metallib" "$MLX/mlx_nax.metallib" "$APP/Contents/Resources/mlx/"
 chmod u+w "$APP"/Contents/Resources/mlx/* "$APP"/Contents/Helpers/*
-# Make the bundle self-contained: no Homebrew path may remain.
-OLD=$(otool -L "$APP/Contents/Helpers/oxil-server" | awk '/libmlx.dylib/{print $1}')
-install_name_tool -change "$OLD" "@loader_path/../Resources/mlx/libmlx.dylib" "$APP/Contents/Helpers/oxil-server"
+# Make the bundle self-contained: no Homebrew or build-machine path may remain.
+OLD=$(otool -L "$APP/Contents/Helpers/micromlx" | awk '/libmlx.dylib/{print $1}')
+install_name_tool -change "$OLD" "@loader_path/../Resources/mlx/libmlx.dylib" "$APP/Contents/Helpers/micromlx"
 install_name_tool -id "@rpath/libmlx.dylib" "$APP/Contents/Resources/mlx/libmlx.dylib"
 for f in "$APP"/Contents/MacOS/* "$APP"/Contents/Helpers/* "$APP"/Contents/Resources/mlx/*.dylib; do
   otool -l "$f" | awk '/cmd LC_RPATH/ {r=1;next} r && / path / {sub(/^.*path /,""); sub(/ \(offset.*$/,""); print; r=0}' |

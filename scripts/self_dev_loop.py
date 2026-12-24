@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Headless supervised self-test and self-improvement loop for Mocal.
 
-No UI automation is used. Mocal's own ZeroStack (ACP) and Oxil engine inspect
+No UI automation is used. Mocal's own ZeroStack (ACP) and microMLX engine inspect
 the repository, decide what to test and improve according to project goals
 (AGENTS.md, README.md, TODO.md), apply edits, and run tests inside an isolated
 git worktree.
@@ -129,14 +129,14 @@ def start_engine(state: dict[str, Any], work_dir: Path) -> int:
         return int(existing)
 
     stop_engine(state)
-    oxil = state["oxil_bin"]
+    engine_bin = state["micromlx_bin"]
     model_dir = state["model_dir"]
     cache_dir = work_dir / "kv-cache"
     cache_dir.mkdir(parents=True, exist_ok=True)
     log_file = work_dir / "engine.log"
 
     cmd = [
-        oxil,
+        engine_bin,
         "--model-dir", model_dir,
         "--host", "127.0.0.1",
         "--port", str(port),
@@ -159,13 +159,13 @@ def start_engine(state: dict[str, Any], work_dir: Path) -> int:
     while time.time() < deadline:
         if not pid_alive(proc.pid):
             tail = log_file.read_text(encoding="utf-8", errors="replace")[-1500:]
-            raise SystemExit(f"oxil-server exited early (pid {proc.pid}):\n{tail}")
+            raise SystemExit(f"micromlx exited early (pid {proc.pid}):\n{tail}")
         if engine_healthy(port):
             return proc.pid
         time.sleep(1.5)
 
     stop_engine(state)
-    raise SystemExit(f"oxil-server did not become healthy on port {port} within 180s")
+    raise SystemExit(f"micromlx did not become healthy on port {port} within 180s")
 
 
 def stop_engine(state: dict[str, Any]) -> None:
@@ -540,15 +540,15 @@ def cmd_init(args: argparse.Namespace) -> None:
 
     work_dir.mkdir(parents=True, exist_ok=True)
     app_bundle = Path(args.app_bundle).expanduser().resolve()
-    oxil_bin = Path(args.oxil_bin).expanduser().resolve() if args.oxil_bin else (app_bundle / "Contents/Helpers/oxil-server")
+    micromlx_bin = Path(args.micromlx_bin).expanduser().resolve() if args.micromlx_bin else (app_bundle / "Contents/Helpers/micromlx")
     zs_bin = Path(args.zerostack_bin).expanduser().resolve() if args.zerostack_bin else (app_bundle / "Contents/Helpers/zerostack")
     model_dir = Path(args.model_dir).expanduser().resolve() if args.model_dir else default_model_dir()
 
     if not zs_bin.is_file():
         raise SystemExit(f"zerostack binary not found: {zs_bin}")
     if not args.external_engine:
-        if not oxil_bin.is_file():
-            raise SystemExit(f"oxil-server binary not found: {oxil_bin}")
+        if not micromlx_bin.is_file():
+            raise SystemExit(f"micromlx binary not found: {micromlx_bin}")
         if not model_dir.is_dir():
             raise SystemExit(f"model directory not found: {model_dir}")
 
@@ -568,7 +568,7 @@ def cmd_init(args: argparse.Namespace) -> None:
         "worktree": str(worktree),
         "branch": branch,
         "base_commit": run_cmd(["git", "rev-parse", "HEAD"], cwd=worktree).stdout.strip(),
-        "oxil_bin": str(oxil_bin),
+        "micromlx_bin": str(micromlx_bin),
         "zerostack_bin": str(zs_bin),
         "model_dir": str(model_dir),
         "port": args.port,
@@ -897,7 +897,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--port", type=int, default=DEFAULT_PORT)
     p_init.add_argument("--ssd-max-gb", type=int, default=20)
     p_init.add_argument("--app-bundle", default=str(default_app_bundle()))
-    p_init.add_argument("--oxil-bin", default=None)
+    p_init.add_argument("--micromlx-bin", default=None)
     p_init.add_argument("--zerostack-bin", default=None)
     p_init.add_argument("--model-dir", default=None)
     p_init.add_argument("--external-engine", action="store_true", help="Connect to an already-running engine on --port.")
@@ -921,7 +921,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_app.add_argument("--feedback", default=None, help="Optional supervisor note for the next round.")
     p_app.add_argument("--next-session", choices=("same", "fresh"), default=None)
     p_app.add_argument("--rebuild-app", action="store_true", help="Run `swift build -c release` in the worktree.")
-    p_app.add_argument("--restart-engine", action="store_true", help="Restart oxil-server before the next round.")
+    p_app.add_argument("--restart-engine", action="store_true", help="Restart micromlx before the next round.")
     p_app.add_argument("--no-commit", action="store_true")
     p_app.set_defaults(func=cmd_approve)
 

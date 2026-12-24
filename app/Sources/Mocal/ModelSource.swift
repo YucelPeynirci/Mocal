@@ -91,7 +91,7 @@ enum ModelSource {
         return parts.joined(separator: "/")
     }
 
-    /// Searches public Oxil-compatible MLX Qwen4 MoE checkpoints on Hugging Face Hub.
+    /// Searches public microMLX-compatible MLX Qwen4 MoE checkpoints on Hugging Face Hub.
     static func search(query: String, limit: Int = 20) async throws -> [SearchResult] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         var comps = URLComponents(string: "https://huggingface.co/api/models")!
