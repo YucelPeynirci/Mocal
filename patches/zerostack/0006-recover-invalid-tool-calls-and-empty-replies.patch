@@ -2,7 +2,22 @@ diff --git a/src/agent/runner.rs b/src/agent/runner.rs
 index a477b46..6e4e307 100644
 --- a/src/agent/runner.rs
 +++ b/src/agent/runner.rs
-@@ -490,7 +490,11 @@ pub fn spawn_agent(
+@@ -79,7 +79,13 @@ async fn start_stream(
+     retry::retry_stream_chat(retry_config, || {
+         let p = prompt.to_message();
+         let h = history.clone();
+-        async move { agent.prompt(p).history(h).stream() }
++        async move {
++            agent
++                .prompt(p)
++                .history(h)
++                .max_invalid_tool_call_retries(5)
++                .stream()
++        }
+     })
+     .await
+     .map_err(|e| anyhow::anyhow!("{e}"))
+@@ -490,7 +496,11 @@ pub fn spawn_agent(
                      .await;
                  return;
              }
@@ -35,7 +50,7 @@ index 334cf86..a11cabf 100644
          },
      )
      .await;
-@@ -2969,4 +2972,69 @@ mod loop_watch_tests {
+@@ -2969,4 +2972,93 @@ mod loop_watch_tests {
          assert!(w.record("edit", "{}").is_none());
          assert!(w.record("bash", "{\"command\":\"pytest\"}").is_none());
      }
@@ -43,15 +58,22 @@ index 334cf86..a11cabf 100644
 +    #[test]
 +    fn invalid_tool_recovery_retries_up_to_cap_then_defers() {
 +        let hook = super::InvalidToolRecovery::new();
++        assert_eq!(
++            super::InvalidToolRecovery::case_match("Bash", &["bash".into(), "edit".into()]),
++            Some("bash".to_string())
++        );
 +        assert!(hook.take_feedback("python", &["bash".into(), "edit".into()], false).unwrap().contains("bash, edit"));
 +        assert!(hook.take_feedback("run_cmd", &["bash".into()], false).unwrap().contains("run_cmd"));
 +        assert!(hook.take_feedback("edit", &["edit".into()], true).unwrap().contains("malformed JSON"));
++        assert!(hook.take_feedback("shell", &["bash".into()], false).is_some());
++        assert!(hook.take_feedback("exec", &["bash".into()], false).is_some());
 +        assert!(hook.take_feedback("python", &["bash".into()], false).is_none());
 +    }
 +}
 +
 +/// Feeds unknown-tool or malformed-argument calls back to the model as a tool
-+/// retry (bounded to 3 per turn) instead of aborting the turn immediately.
++/// retry (bounded to 5 per turn, matching `max_invalid_tool_call_retries`)
++/// instead of aborting the turn immediately.
 +#[derive(Clone)]
 +struct InvalidToolRecovery {
 +    remaining: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -60,8 +82,15 @@ index 334cf86..a11cabf 100644
 +impl InvalidToolRecovery {
 +    fn new() -> Self {
 +        Self {
-+            remaining: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(3)),
++            remaining: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(5)),
 +        }
++    }
++
++    fn case_match(tool_name: &str, allowed_tools: &[String]) -> Option<String> {
++        allowed_tools
++            .iter()
++            .find(|a| a.eq_ignore_ascii_case(tool_name) && a.as_str() != tool_name)
++            .cloned()
 +    }
 +
 +    fn take_feedback(&self, tool_name: &str, allowed_tools: &[String], malformed: bool) -> Option<String> {
@@ -96,6 +125,16 @@ index 334cf86..a11cabf 100644
 +            rig::agent::InvalidToolCallReason::UnknownTool
 +                | rig::agent::InvalidToolCallReason::DisallowedByToolChoice
 +        );
++        if !malformed
++            && let Some(matched) = Self::case_match(&event.tool_name, &event.allowed_tools)
++        {
++            tracing::warn!(
++                "acp: repairing case-mismatched tool call `{}` -> `{}`",
++                event.tool_name,
++                matched
++            );
++            return Some(rig::agent::InvalidToolCallAction::repair(matched));
++        }
 +        let msg = self.take_feedback(&event.tool_name, &event.allowed_tools, malformed)?;
 +        tracing::warn!(
 +            "acp: recovering invalid tool call `{}` ({:?})",
