@@ -1,5 +1,5 @@
 diff --git a/src/agent/tools/read.rs b/src/agent/tools/read.rs
-index d900ad1..7ef7689 100644
+index 5eac066..59cb6cf 100644
 --- a/src/agent/tools/read.rs
 +++ b/src/agent/tools/read.rs
 @@ -1,10 +1,21 @@
@@ -25,7 +25,7 @@ index d900ad1..7ef7689 100644
  
  const DEFAULT_MAX_TEXT_SIZE: u64 = 1024 * 1024;
  
-@@ -36,16 +47,16 @@ impl Tool for ReadTool {
+@@ -36,20 +47,20 @@ impl Tool for ReadTool {
  
      type Error = ToolError;
      type Args = ReadArgs;
@@ -44,8 +44,13 @@ index d900ad1..7ef7689 100644
 +                "Read file contents. Supports text files (with CRC-32 tagged lines for tag-based editing, 'N|TAG' where TAG is an 8-char hex CRC-32) and images (JPEG, PNG, GIF, WebP). Defaults to first {} lines.",
                  self.max_lines
              ),
+             EditSystem::Patch => format!(
+-                "Read file contents with 1-based line numbers prefixed as 'N: content'. The prefix is for reference only and is not part of the file content; do not copy it into edit_patch hunks. Defaults to first {} lines. Use offset/limit for large files.",
++                "Read file contents. Supports text files (1-based line numbers prefixed as 'N: content', for reference only — do not copy into edit_patch hunks) and images (JPEG, PNG, GIF, WebP). Defaults to first {} lines. Use offset/limit for large files.",
+                 self.max_lines
+             ),
          }
-@@ -67,7 +78,7 @@ impl Tool for ReadTool {
+@@ -71,7 +82,7 @@ impl Tool for ReadTool {
          &self,
          _context: &mut rig::tool::ToolContext,
          args: ReadArgs,
@@ -54,7 +59,7 @@ index d900ad1..7ef7689 100644
          let path = crate::fs::expand_tilde(&args.path);
          let offset = args.offset.unwrap_or(1).saturating_sub(1);
          let limit = args.limit.unwrap_or(self.max_lines as usize);
-@@ -81,6 +92,12 @@ impl Tool for ReadTool {
+@@ -85,6 +96,12 @@ impl Tool for ReadTool {
  
          let metadata = tokio::fs::metadata(&path).await?;
          let file_size = metadata.len();
@@ -67,7 +72,7 @@ index d900ad1..7ef7689 100644
          if file_size > self.max_text_file_size {
              tracing::warn!(
                  "tool read file too large: path={}, size={}, max={}",
-@@ -190,8 +207,54 @@ impl Tool for ReadTool {
+@@ -205,8 +222,54 @@ impl Tool for ReadTool {
              total_lines,
              end - start,
          );
@@ -123,7 +128,7 @@ index d900ad1..7ef7689 100644
  }
  
  fn read_bounds(offset: usize, limit: usize, total_lines: usize) -> (usize, usize) {
-@@ -222,4 +285,44 @@ mod tests {
+@@ -237,4 +300,44 @@ mod tests {
      fn display_start_handles_empty_file() {
          assert_eq!(display_start(0, 0), 0);
      }
@@ -168,6 +173,18 @@ index d900ad1..7ef7689 100644
 +        assert!(matches!(img.data, DocumentSourceKind::Base64(_)));
 +    }
  }
+diff --git a/src/tests/edit_tests.rs b/src/tests/edit_tests.rs
+index c87be04..9e9114a 100644
+--- a/src/tests/edit_tests.rs
++++ b/src/tests/edit_tests.rs
+@@ -1225,6 +1225,7 @@ async fn test_read_patch_outputs_line_numbers() {
+         )
+         .await
+         .unwrap();
++    let result = result.as_text().unwrap();
+     assert!(result.contains("2: beta"), "{result}");
+     assert!(result.contains("3: gamma"), "{result}");
+     assert!(!result.contains("alpha"), "{result}");
 diff --git a/src/tests/tools_mod_tests.rs b/src/tests/tools_mod_tests.rs
 index 3f408a8..7e01122 100644
 --- a/src/tests/tools_mod_tests.rs

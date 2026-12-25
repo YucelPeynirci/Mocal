@@ -76,7 +76,12 @@ class H(BaseHTTPRequestHandler):
             return
         if utext == "recover-context":
             prior = [m["content"] for m in msgs[:-1] if m["role"]=="user"]
-            recovered = any("bash" in str(text) for text in prior) and all("fail-stream" not in str(text) for text in prior)
+            assistants = [str(m.get("content", "")) for m in msgs[:-1] if m["role"]=="assistant"]
+            recovered = (
+                any("bash" in str(text) for text in prior)
+                and any("fail-stream" in str(text) for text in prior)
+                and any("Partial fixture reply" in a and "failed with an error" in a for a in assistants)
+            )
             delta={"role":"assistant","content":"Context recovered" if recovered else "Context missing"};fin="stop"
         elif last["role"]=="tool":
             delta={"role":"assistant","content":"done: "+str(last["content"])[:40]};fin="stop"

@@ -1,5 +1,5 @@
 diff --git a/src/agent/runner.rs b/src/agent/runner.rs
-index a477b46..9b1e412 100644
+index a477b46..682c567 100644
 --- a/src/agent/runner.rs
 +++ b/src/agent/runner.rs
 @@ -79,7 +79,13 @@ async fn start_stream(
@@ -17,7 +17,7 @@ index a477b46..9b1e412 100644
      })
      .await
      .map_err(|e| anyhow::anyhow!("{e}"))
-@@ -295,7 +301,7 @@ pub fn spawn_agent(
+@@ -290,7 +296,7 @@ pub fn spawn_agent(
          let mut conversation: Vec<Message> = history;
          let mut current_prompt = prompt.clone();
          let mut empty_response_count: u32 = 0;
@@ -26,7 +26,7 @@ index a477b46..9b1e412 100644
          #[cfg(feature = "hooks")]
          let mut stop_hook_active = false;
          #[cfg(feature = "hooks")]
-@@ -330,6 +336,7 @@ pub fn spawn_agent(
+@@ -326,6 +332,7 @@ pub fn spawn_agent(
              // any of their results, so pairing by "most recent call" records
              // the wrong name against a result.
              let mut pending_tool_names: HashMap<String, String> = HashMap::new();
@@ -34,7 +34,7 @@ index a477b46..9b1e412 100644
              let mut response: Option<rig::agent::PromptResponse> = None;
  
              while let Some(item) = stream.next().await {
-@@ -349,6 +356,7 @@ pub fn spawn_agent(
+@@ -344,6 +351,7 @@ pub fn spawn_agent(
                          _ => {}
                      },
                      Ok(MultiTurnStreamItem::ToolCall { tool_call }) => {
@@ -42,7 +42,7 @@ index a477b46..9b1e412 100644
                          let call_id = tool_call.id.to_string();
                          let tool_name = tool_call.function.name.to_string();
                          let args = serde_json::Value::Object(tool_call.function.arguments);
-@@ -481,6 +489,9 @@ pub fn spawn_agent(
+@@ -478,6 +486,9 @@ pub fn spawn_agent(
                  return;
              }
  
@@ -66,10 +66,10 @@ index a477b46..9b1e412 100644
      });
  
 diff --git a/src/extras/acp/mod.rs b/src/extras/acp/mod.rs
-index 334cf86..a11cabf 100644
+index 5889cba..aa0e422 100644
 --- a/src/extras/acp/mod.rs
 +++ b/src/extras/acp/mod.rs
-@@ -1208,9 +1208,12 @@ async fn run_prompt(
+@@ -1209,9 +1209,12 @@ async fn run_prompt(
              #[cfg(feature = "mcp")]
              mcp_manager: mcp_manager.as_deref(),
          },
@@ -85,7 +85,7 @@ index 334cf86..a11cabf 100644
          },
      )
      .await;
-@@ -1529,10 +1532,11 @@ async fn run_prompt(
+@@ -1527,10 +1530,11 @@ async fn run_prompt(
                      SessionUpdate::AgentMessageChunk(chunk),
                  );
                  let _ = cx.send_notification(notif);
@@ -100,7 +100,7 @@ index 334cf86..a11cabf 100644
                  restore_usage_after_abort(state, &cx, &session_id, published_live_tokens).await;
                  let _ = responder.respond(PromptResponse::new(StopReason::Refusal));
                  return Ok(());
-@@ -1646,6 +1650,15 @@ fn interrupted_response(partial: &str) -> String {
+@@ -1645,6 +1649,15 @@ fn interrupted_response(partial: &str) -> String {
      }
  }
  
@@ -116,7 +116,7 @@ index 334cf86..a11cabf 100644
  /// End turn `turn_id` of `session_id`, if the session still exists.
  async fn finish_turn(
      state: &AcpState,
-@@ -2969,4 +2982,105 @@ mod loop_watch_tests {
+@@ -2971,4 +2984,105 @@ mod loop_watch_tests {
          assert!(w.record("edit", "{}").is_none());
          assert!(w.record("bash", "{\"command\":\"pytest\"}").is_none());
      }

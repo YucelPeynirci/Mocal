@@ -1,6 +1,8 @@
+diff --git a/src/sandbox.rs b/src/sandbox.rs
+index 129ee45..2bdb09f 100644
 --- a/src/sandbox.rs
 +++ b/src/sandbox.rs
-@@ -518,7 +518,7 @@
+@@ -518,7 +518,7 @@ impl Sandbox {
  (allow file-read*
      (subpath "/System/Library") (subpath "/usr/lib") (subpath "/usr/share")
      (subpath "/bin") (subpath "/usr/bin") (literal "/dev/null") (literal "/dev/urandom")
@@ -9,7 +11,7 @@
      (subpath "/opt/homebrew") (subpath "/usr/local")
      ; the Xcode shims check that the license was accepted
      (literal "/Library/Preferences/com.apple.dt.Xcode.plist")
-@@ -530,8 +530,8 @@
+@@ -530,8 +530,8 @@ impl Sandbox {
      (literal "/Users") (literal "/dev") (literal "/Applications")
      (literal "/etc") (literal "/private/etc") (literal "/opt") (literal "/usr") (literal "/usr/local")
      (literal "/var") (literal "/private/var") (literal "/private/var/empty")
@@ -20,7 +22,7 @@
  "#;
          let cwd = std::env::current_dir()?.canonicalize()?;
          if cwd.parent().is_none() || dirs::home_dir()
-@@ -562,13 +562,23 @@
+@@ -562,13 +562,23 @@ impl Sandbox {
          project.push(cwd.as_os_str());
          let mut root = std::ffi::OsString::from("DEVROOT=");
          root.push(devroot.as_os_str());

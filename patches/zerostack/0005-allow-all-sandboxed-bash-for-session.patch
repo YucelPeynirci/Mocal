@@ -11,10 +11,10 @@ index 94688a1..951f06a 100644
              .await?
              {
 diff --git a/src/agent/tools/mod.rs b/src/agent/tools/mod.rs
-index ed950fa..ddbfb18 100644
+index b80fa97..3413905 100644
 --- a/src/agent/tools/mod.rs
 +++ b/src/agent/tools/mod.rs
-@@ -214,6 +214,7 @@ async fn handle_ask_inner(
+@@ -224,6 +224,7 @@ async fn handle_ask_inner(
      permission: &PermCheck,
      tool: &str,
      input: &str,
@@ -22,7 +22,7 @@ index ed950fa..ddbfb18 100644
  ) -> Result<(), ToolError> {
      let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
      ask_tx
-@@ -227,10 +228,12 @@ async fn handle_ask_inner(
+@@ -237,10 +238,12 @@ async fn handle_ask_inner(
      match reply_rx.await {
          Ok(UserDecision::AllowOnce) => Ok(()),
          Ok(UserDecision::AllowAlways(pattern)) => {
@@ -39,7 +39,7 @@ index ed950fa..ddbfb18 100644
              Ok(())
          }
          _ => Err(ToolError::Msg("Permission denied by user".to_string())),
-@@ -302,7 +305,7 @@ pub async fn check_perm(
+@@ -312,7 +315,7 @@ pub async fn check_perm(
              let Some(tx) = ask_tx else {
                  return Err(ToolError::Msg(NO_ASK_CHANNEL_DENIAL.to_string()));
              };
@@ -48,7 +48,7 @@ index ed950fa..ddbfb18 100644
              Ok(None)
          }
      }
-@@ -318,13 +321,25 @@ pub async fn check_perm_bash(
+@@ -328,13 +331,25 @@ pub async fn check_perm_bash(
      input_key: &str,
      force: bash::Force,
      write_targets: &[Option<String>],
@@ -75,7 +75,7 @@ index ed950fa..ddbfb18 100644
      };
      match result {
          CheckResult::Allowed => Ok(None),
-@@ -338,7 +353,7 @@ pub async fn check_perm_bash(
+@@ -348,7 +363,7 @@ pub async fn check_perm_bash(
                      "Permission denied (non-interactive mode)".to_string(),
                  ));
              };
@@ -84,7 +84,7 @@ index ed950fa..ddbfb18 100644
              Ok(None)
          }
      }
-@@ -377,7 +392,7 @@ async fn resolve_path_check(
+@@ -387,7 +402,7 @@ async fn resolve_path_check(
              let Some(tx) = ask_tx else {
                  return Err(ToolError::Msg(NO_ASK_CHANNEL_DENIAL.to_string()));
              };
@@ -94,10 +94,10 @@ index ed950fa..ddbfb18 100644
          }
      }
 diff --git a/src/extras/acp/mod.rs b/src/extras/acp/mod.rs
-index 2ea7188..334cf86 100644
+index 7cc7c1b..5889cba 100644
 --- a/src/extras/acp/mod.rs
 +++ b/src/extras/acp/mod.rs
-@@ -1171,7 +1171,7 @@ async fn run_prompt(
+@@ -1172,7 +1172,7 @@ async fn run_prompt(
  
      let ask_tx = permission
          .as_ref()
@@ -106,7 +106,7 @@ index 2ea7188..334cf86 100644
      // Warnings are dropped here on purpose: handle_new_session already logged
      // them once for this session.
      let sandbox = sandbox_setup(state).sandbox;
-@@ -2029,6 +2029,7 @@ async fn request_client_permission(
+@@ -2030,6 +2030,7 @@ async fn request_client_permission(
      cx: &ConnectionTo<Client>,
      session_id: &SessionId,
      req: &AskRequest,
@@ -114,7 +114,7 @@ index 2ea7188..334cf86 100644
  ) -> UserDecision {
      let mut options = vec![
          PermissionOption::new(
-@@ -2043,11 +2044,17 @@ async fn request_client_permission(
+@@ -2044,11 +2045,17 @@ async fn request_client_permission(
          ),
          PermissionOption::new(OPTION_REJECT, "Reject", PermissionOptionKind::RejectOnce),
      ];
@@ -135,7 +135,7 @@ index 2ea7188..334cf86 100644
              PermissionOptionKind::AllowAlways,
          );
      }
-@@ -2100,7 +2107,11 @@ fn build_acp_checker(state: &AcpState) -> Option<PermCheck> {
+@@ -2101,7 +2108,11 @@ fn build_acp_checker(state: &AcpState) -> Option<PermCheck> {
  
  /// Forward this turn's `Ask` verdicts to the client. Per turn, because the
  /// forwarding task holds the turn's connection handle.
@@ -148,7 +148,7 @@ index 2ea7188..334cf86 100644
      let (ask_tx, mut ask_rx) = tokio::sync::mpsc::channel::<AskRequest>(64);
      // There is no terminal to prompt in: the client is the one that asks the
      // user, over `session/request_permission`.
-@@ -2108,7 +2119,7 @@ fn spawn_acp_asker(cx: &ConnectionTo<Client>, session_id: &SessionId) -> AskSend
+@@ -2109,7 +2120,7 @@ fn spawn_acp_asker(cx: &ConnectionTo<Client>, session_id: &SessionId) -> AskSend
      let session_id = session_id.clone();
      tokio::spawn(async move {
          while let Some(req) = ask_rx.recv().await {

@@ -1,5 +1,5 @@
 diff --git a/src/extras/acp/compaction.rs b/src/extras/acp/compaction.rs
-index 63d62ad..3a8d462 100644
+index 63d62ad..971ee22 100644
 --- a/src/extras/acp/compaction.rs
 +++ b/src/extras/acp/compaction.rs
 @@ -12,7 +12,7 @@ use crate::config::Config;
@@ -55,25 +55,24 @@ index 63d62ad..3a8d462 100644
          progress
              .summary
              .clone()
-@@ -98,6 +105,17 @@ impl AgentHook for LiveCompaction {
+@@ -98,6 +105,16 @@ impl AgentHook for LiveCompaction {
          let mut progress = self.progress.lock().await;
          if event.turn == 1 {
              *progress = Progress::default();
-+            if let Some(ref prev) = self.initial_summary {
-+                if event
++            if let Some(ref prev) = self.initial_summary
++                && event
 +                    .history
 +                    .first()
 +                    .is_some_and(|m| message_plain_text(m).starts_with(ACP_RECAP_HEADER))
-+                {
-+                    progress.cut = 1;
-+                    progress.attempted_cut = 1;
-+                    progress.summary = Some(prev.clone());
-+                }
++            {
++                progress.cut = 1;
++                progress.attempted_cut = 1;
++                progress.summary = Some(prev.clone());
 +            }
          }
          if progress.input_tokens >= self.trigger && event.history.len() > progress.cut {
              let mut kept = summarize_message(event.prompt).estimated_tokens;
-@@ -151,6 +169,7 @@ impl AgentHook for LiveCompaction {
+@@ -151,6 +168,7 @@ impl AgentHook for LiveCompaction {
                              );
                              progress.cut = cut;
                              progress.summary = Some(summary);
@@ -81,7 +80,7 @@ index 63d62ad..3a8d462 100644
                              self.notice(estimated, "estimated");
                          }
                          _ => self.notice(progress.input_tokens, "measured"),
-@@ -159,6 +178,9 @@ impl AgentHook for LiveCompaction {
+@@ -159,6 +177,9 @@ impl AgentHook for LiveCompaction {
              }
          }
  
@@ -91,7 +90,7 @@ index 63d62ad..3a8d462 100644
          let Some(summary) = &progress.summary else {
              return CompletionCallAction::Continue;
          };
-@@ -166,7 +188,7 @@ impl AgentHook for LiveCompaction {
+@@ -166,7 +187,7 @@ impl AgentHook for LiveCompaction {
              return CompletionCallAction::Continue;
          };
          let recap = Arc::new(Message::assistant(format!(
@@ -101,7 +100,7 @@ index 63d62ad..3a8d462 100644
          let history = std::iter::once(recap).chain(suffix.iter().cloned());
          CompletionCallAction::patch(RequestPatch::new().history(history))
 diff --git a/src/extras/acp/mod.rs b/src/extras/acp/mod.rs
-index a11cabf..ffa300d 100644
+index aa0e422..4980cd4 100644
 --- a/src/extras/acp/mod.rs
 +++ b/src/extras/acp/mod.rs
 @@ -124,7 +124,7 @@ impl SessionState {
@@ -113,7 +112,7 @@ index a11cabf..ffa300d 100644
              prefill_baseline_tps: 0.0,
              last_prefill_loaded: false,
              compaction_summary: None,
-@@ -226,7 +226,7 @@ impl SessionState {
+@@ -227,7 +227,7 @@ impl SessionState {
          let cut = cut.max(usize::from(self.compaction_summary.is_some()));
          self.compacted_prefix += cut - usize::from(self.compaction_summary.is_some());
          self.messages.splice(..cut, [Message::assistant(format!(
@@ -122,7 +121,7 @@ index a11cabf..ffa300d 100644
          ))]);
          self.compaction_summary = Some(summary);
          let tokens = acp_effective_tokens(0, 0, &self.messages);
-@@ -1185,11 +1185,18 @@ async fn run_prompt(
+@@ -1186,11 +1186,18 @@ async fn run_prompt(
      // ACP's default preamble is the concise one, so only an explicit non-off level switches it.
      let reasoning = state.cfg.resolve_reasoning();
      let (compaction_tx, mut compaction_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -141,7 +140,7 @@ index a11cabf..ffa300d 100644
          compaction_tx,
      );
      let agent = crate::provider::build_configured_agent(
-@@ -1684,7 +1691,9 @@ async fn finish_turn_with_metrics(
+@@ -1695,7 +1702,9 @@ async fn finish_turn_with_metrics(
      }
  }
  
@@ -152,24 +151,24 @@ index a11cabf..ffa300d 100644
  
  fn message_plain_text(msg: &Message) -> String {
      match msg {
-@@ -1817,6 +1826,16 @@ fn select_acp_compaction_cut(messages: &[Message], keep_recent: u64) -> usize {
+@@ -1828,6 +1837,16 @@ fn select_acp_compaction_cut(messages: &[Message], keep_recent: u64) -> usize {
      {
          cut_idx -= 1;
      }
 +    // If backward accumulation walked all the way to message 0 (e.g. an early turn had
 +    // huge tool reads while recent turns are just under `keep_recent`), compact at least
 +    // the oldest complete turn by finding the first real User boundary at index >= 2.
-+    if cut_idx < 2 {
-+        if let Some(next_user) = (2..messages.len()).find(|&i| {
++    if cut_idx < 2
++        && let Some(next_user) = (2..messages.len()).find(|&i| {
 +            matches!(messages[i], Message::User { .. }) && !compaction::is_tool_result(&messages[i])
-+        }) {
-+            cut_idx = next_user;
-+        }
++        })
++    {
++        cut_idx = next_user;
 +    }
      cut_idx
  }
  
-@@ -1842,8 +1861,15 @@ async fn maybe_compact_acp(
+@@ -1853,8 +1872,15 @@ async fn maybe_compact_acp(
      cx: &ConnectionTo<Client>,
  ) {
      let context_window = state.cfg.context_window.unwrap_or(32_768);
@@ -187,7 +186,7 @@ index a11cabf..ffa300d 100644
      let trigger = context_window.saturating_sub(reserve);
  
      let (to_summarize, prev_summary, cut_idx, effective, overhead) = {
-@@ -1888,7 +1914,11 @@ async fn maybe_compact_acp(
+@@ -1899,7 +1925,11 @@ async fn maybe_compact_acp(
                  return;
              }
          }
@@ -201,10 +200,10 @@ index a11cabf..ffa300d 100644
              .map(compaction::summarize_message)
              .collect();
 diff --git a/src/provider.rs b/src/provider.rs
-index df299ef..dc9d998 100644
+index cb59fff..d32dbc6 100644
 --- a/src/provider.rs
 +++ b/src/provider.rs
-@@ -757,6 +757,9 @@ async fn run_summarizer(model: DynModel<Completion>, prompt: String) -> anyhow::
+@@ -770,6 +770,9 @@ async fn run_summarizer(model: DynModel<Completion>, prompt: String) -> anyhow::
  
      let agent = rig::agent::AgentBuilder::new(model)
          .preamble(&preamble)

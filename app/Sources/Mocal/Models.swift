@@ -672,6 +672,7 @@ struct AgentSettings {
         Respond in English by default. If the user writes in another language, respond in that language.
         Keep answers under four lines unless the user asks for detail. Skip preambles and code summaries unless asked.
         Read before editing, verify changes, and follow existing code patterns. Avoid unrelated edits, new dependencies, and unsolicited code comments.
+        For multi-step or long-horizon tasks, create a concise checklist upfront with todo_write, update step statuses as you progress, verify each milestone before moving on, and keep working until every step is verified complete.
         Use the fewest tool calls necessary. Batch independent calls, read sufficiently large sections, and reuse results. The agent blocks repeated reads of the same section until the file changes.
         Ask before changing system settings or adding dependencies. To look at another folder, open it with the read, grep or list_dir tools using its full path; the shell cannot reach it. If a shell command is blocked, use project tools or installed tools. Only if a command truly cannot work inside the sandbox, call bash with outside_sandbox=true and a plain one-sentence reason; the user is asked each time and may refuse. Never use it to skip a prompt. Never use osascript, System Events or screencapture: they trigger macOS permission requests. To see a SwiftUI window, give the app a `--snapshot <png>` launch option that renders its root view with ImageRenderer and exits, run it, and read the PNG.
         """
@@ -687,6 +688,7 @@ struct AgentSettings {
         enable-context7-mcp = false
         enable-grepapp-mcp = false
         deny_repeated_reads = true
+        max_agent_turns = 2000
         \(window)
         [custom_providers.local]
         provider_type = "openai"

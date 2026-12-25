@@ -405,3 +405,27 @@ final class SandboxToolchainTests: XCTestCase {
         tab.close()
     }
 }
+
+final class LongHorizonConfigTests: XCTestCase {
+    func testAgentLaunchConfiguresLongHorizonTurnsAndPlanningPrompt() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let folder = root.appendingPathComponent("proj")
+        let dataDir = root.appendingPathComponent("data")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        var settings = AgentSettings(executable: URL(fileURLWithPath: "/usr/bin/true"),
+                                     dataDir: dataDir,
+                                     endpoint: "http://127.0.0.1:18080/v1",
+                                     model: "qwen4")
+        settings.contextWindow = 1_048_576
+        let client = try settings.launch(folder: folder, reasoning: .low, contextChoice: .auto)
+        client.terminate()
+
+        let cfgDir = dataDir.appendingPathComponent("config-low-auto")
+        let toml = try String(contentsOf: cfgDir.appendingPathComponent("config.toml"), encoding: .utf8)
+        let prompt = try String(contentsOf: cfgDir.appendingPathComponent("mocal.md"), encoding: .utf8)
+        XCTAssertTrue(toml.contains("max_agent_turns = 2000"), toml)
+        XCTAssertTrue(prompt.contains("todo_write"), prompt)
+    }
+}
