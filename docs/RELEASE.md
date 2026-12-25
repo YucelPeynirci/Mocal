@@ -174,3 +174,17 @@ microMLX pinned to `5a411ab` (24/24 unit tests), ZeroStack patches `0001-0007` (
   - **High-memory 12-turn (`32K` limited, `hog=0 GiB`):** total wall time **`1025.3s`** vs `1931.2s` baseline (**1.88x faster**), steady **`256` expert slots** across all 12 turns (`0` oscillations vs `256 -> 64 -> 186 -> 109 -> 218 -> 256`), decode **`20.8–25.1 tok/s`**, Turn 11 `17.5s` (`0` re-read tool calls), SSD `.kv` `2 files (938 MB)` vs `3 files (1289 MB)`, recall **`4/4`** mid-chat and **`9/9`** final.
   - **Low-memory 8-turn (`20K` limited, `16 GiB` incompressible competing RAM hog):** **`8/8` turns `stop=end_turn`** (`0` refusals), Turn 1 prefill `235.1s` (vs `357.9s` baseline), Turn 4 `27.2s` (`17.9 tok/s`), `0` re-read tool calls, recall **`4/4`** mid-chat and **`8/8`** final, **`0` SSD `.kv` writes**, peak swap delta reduced by `4.9 GiB` (`+16.8 GiB -> +11.9 GiB`), footprint bounded `6.85–9.17 GiB` under pressure.
 - **Not tested:** clean non-admin Mac, physical 8 GiB Mac, macOS 14/15/26 runtime, notarization.
+
+## v0.0.30 pre-release evidence
+
+microMLX pinned to `43e58e2` (25/25 unit tests), ZeroStack patches `0001-0007` (42/42 ACP unit tests, `acp_live_context.py`, `context_e2e.py`, and live ACP invalid-tool recovery stub test pass), Swift tests (62/62, 8 skipped, 0 failures), `audit-app.py` strict passes (`14.0`, `0` build-machine paths), `codesign --verify --deep --strict` passes, `Mocal.zip` SHA-256 `2c2535e722d39f1dcdf04a69299f229d5ddae23324fd2e460cfd3b64dfff2d0d`.
+
+- **ZeroStack (`0006`):**
+  - Enabled `.max_invalid_tool_call_retries(5)` on `agent.prompt(p).history(h)` in `src/agent/runner.rs` (`rig-agent` defaults to `0`, which previously rejected `InvalidToolRecovery`'s retry action on the very first unknown tool call with `error: model attempted to call unknown or disallowed tool ...` before any permission prompt).
+  - Raised `InvalidToolRecovery` retry budget from `3` to `5` and added case-insensitive direct repair (`Read` -> `read`, `Bash` -> `bash`) in `0` extra LLM turns.
+- **microMLX (`43e58e2`):**
+  - Added periodic repetition-loop detection (`detect_repetition_loop`) inside `<think>` (auto-injects `</think>` and blocks `<think>` re-entry) and outside `<think>` (cleanly stops degenerate loops) so runaway thinking or unclosed tool calls cannot stall turns.
+  - Cleared partial multi-byte UTF-8 buffer at `<think>` / `</think>` transitions and added markdown code-fence stripping in `parse_json_tool_call`.
+- **Mocal app:**
+  - Clicking Stop while a permission prompt is open now immediately cancels and dismisses the pending permission request before sending `session/cancel`.
+- **Not tested:** clean non-admin Mac, physical 8 GiB Mac, macOS 14/15/26 runtime, notarization.
