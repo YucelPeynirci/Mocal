@@ -4,7 +4,7 @@
 # Usage: MLX_DIR=/path/to/mlx-install scripts/build-micromlx.sh <empty-work-dir>
 #   or:  MLX_DIR=/path/to/mlx-install MICROMLX_SRC=/path/to/microMLX scripts/build-micromlx.sh
 set -eu
-PIN=6fb02e3e83fdc92ad7625e2312a5529750bfffc3
+PIN=43e58e2363d054a02cd2aac7c12c6e5152e061e6
 REPO=https://github.com/YucelPeynirci/microMLX.git
 if [ -z "${MLX_DIR:-}" ]; then
   echo "MLX_DIR must point to the MLX install prefix from scripts/build-mlx.sh" >&2

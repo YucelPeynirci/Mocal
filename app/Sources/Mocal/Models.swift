@@ -547,6 +547,10 @@ final class ProjectTab: ObservableObject, Identifiable {
     func stop() {
         stopRequested = true
         guard let client, let sessionID else { return }
+        if let req = permission {
+            client.answer(req, optionID: nil)
+            permission = nil
+        }
         client.cancel(sessionID: sessionID)
     }
 
