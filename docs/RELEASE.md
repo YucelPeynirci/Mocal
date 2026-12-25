@@ -188,3 +188,17 @@ microMLX pinned to `43e58e2` (25/25 unit tests), ZeroStack patches `0001-0007` (
 - **Mocal app:**
   - Clicking Stop while a permission prompt is open now immediately cancels and dismisses the pending permission request before sending `session/cancel`.
 - **Not tested:** clean non-admin Mac, physical 8 GiB Mac, macOS 14/15/26 runtime, notarization.
+
+## v0.0.31 pre-release evidence
+
+microMLX pinned to `3fb5ada` (26/26 unit tests), ZeroStack patches `0001-0007` (43/43 ACP unit tests, `acp_live_context.py`, `context_e2e.py`, and live ACP error-recovery continuation stub test pass), Swift tests (62/62, 8 skipped, 0 failures), `audit-app.py` strict passes (`14.0`, `0` build-machine paths), `codesign --verify --deep --strict` passes, `Mocal.zip` SHA-256 `94a2fdea4d6c32857df2c3f7d2c7e8297096b8e9c23c1dda486907f7569f7584`.
+
+- **Machine & conditions (new-session TTFT benchmark):** `Mac mini` (`Mac18,5`, Apple M6, `32 GiB` RAM), `macOS 27.2.1` (`26B131`), AC power, Low Power Mode **on** (`pmset -g custom` `lowpowermode 1`), `Qwen4-35B-A3B-oQ3e-mtp-95e250a4`, `256` expert slots.
+- **microMLX (`3fb5ada`):**
+  - Removed the artificial thinking token budget completely (retaining only degenerate periodic repetition-loop breaking) and raised default `max_new` from `4096` to `32,768` (clamped by `max_position_embeddings - prompt_len`) for long analysis turns.
+  - Added dedicated `system_prefix` KV cache snapshotting at the first `<|im_end|>` boundary (shared system prompt + tool definitions) in RAM and SSD under `Normal` pressure, preserved across conversation deduplication and `trim_ram_to_latest`.
+  - **New-session TTFT benchmark:** Session 1 cold `ttft_ms=69099` (`recomputed=1588`, includes one-time `resize_experts(128->256)`); Session 2 brand-new chat warm RAM **`ttft_ms=930`** (`prefill_ms=659`, `recomputed=24`, **74x faster**); Session 3 brand-new chat after engine restart warm SSD `recomputed=16` (`prefill_ms=8250`, SSD cache hit).
+- **ZeroStack (`0006`):**
+  - Reset `empty_response_count = 0` whenever a stream iteration executes tool calls (`made_tool_progress`) and raised `MAX_EMPTY_RESPONSES` from `3` to `5`, preventing premature `Agent returned empty response too many times, aborting` during long tool-heavy analyses.
+  - Preserved the user's prompt and any partial response + error marker in ACP session history on `AgentEvent::Error` instead of rolling back the turn, so follow-up `"continue"` / `"devam et"` retains full prior context.
+- **Not tested:** clean non-admin Mac, physical 8 GiB Mac, macOS 14/15/26 runtime, notarization.
