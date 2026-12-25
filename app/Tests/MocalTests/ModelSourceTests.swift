@@ -82,6 +82,14 @@ final class ModelSourceTests: XCTestCase {
         XCTAssertEqual(results[0].author, "mlx-community")
     }
 
+    func testSupportedConfigAcceptsGeneralMLXModelsAndTextConfig() {
+        for modelType in ["qwen4_moe", "qwen3", "qwen3_moe", "llama", "mistral", "gemma3", "lfm2", "mixtral", "phi3"] {
+            XCTAssertTrue(ModelSource.isSupportedConfig(Data("{\"model_type\":\"\(modelType)\"}".utf8)), modelType)
+        }
+        XCTAssertTrue(ModelSource.isSupportedConfig(Data("{\"model_type\":\"gemma3\",\"text_config\":{\"model_type\":\"gemma3_text\"}}".utf8)))
+        XCTAssertFalse(ModelSource.isSupportedConfig(Data("{\"model_type\":\"whisper\"}".utf8)))
+    }
+
     func testModelFitClassifiesByPhysicalMemory() {
         let small = Manifest.Model(
             repo: "mlx/qwen4-small", revision: "1111111111111111111111111111111111111111",

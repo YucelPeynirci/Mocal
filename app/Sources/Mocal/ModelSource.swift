@@ -8,7 +8,7 @@ enum ModelSource {
             switch self {
             case .invalidURL: return "Enter a public Hugging Face model URL, such as https://huggingface.co/owner/model."
             case .unavailable: return "Couldn’t read the model from Hugging Face. Check the link and try again."
-            case .unsupported: return "Choose an MLX Qwen4 MoE checkpoint with SafeTensors weights and a tokenizer."
+            case .unsupported: return "Choose a compatible MLX SafeTensors checkpoint (Qwen4, Qwen2/3, Llama, Mistral, Gemma 2/3, LFM2, Mixtral, or Phi-3) with a tokenizer."
             case .gated: return "This model requires Hugging Face access approval or sign-in and cannot be downloaded without an account."
             case .notFound: return "This model was not found on Hugging Face. Check the repository name and try again."
             }
@@ -66,7 +66,28 @@ enum ModelSource {
         let oid: String
         let lfs: LFS?
     }
-    private struct Config: Decodable { let model_type: String }
+    static let supportedModelTypes: Set<String> = [
+        "qwen4_moe", "qwen4_moe_text",
+        "qwen3", "qwen3_moe", "qwen2", "qwen2_moe",
+        "llama", "mistral", "mixtral",
+        "gemma2", "gemma3", "gemma3_text",
+        "lfm2", "phi3",
+    ]
+
+    private struct Config: Decodable {
+        struct TextConfig: Decodable { let model_type: String? }
+        let model_type: String?
+        let text_config: TextConfig?
+        var resolvedModelType: String? { text_config?.model_type ?? model_type }
+    }
+
+    static func isSupportedConfig(_ data: Data) -> Bool {
+        guard let config = try? JSONDecoder().decode(Config.self, from: data),
+              let modelType = config.resolvedModelType else {
+            return false
+        }
+        return supportedModelTypes.contains(modelType)
+    }
 
     static func repository(_ input: String) throws -> String {
         guard let url = URLComponents(string: input.trimmingCharacters(in: .whitespacesAndNewlines)),
@@ -91,13 +112,12 @@ enum ModelSource {
         return parts.joined(separator: "/")
     }
 
-    /// Searches public microMLX-compatible MLX Qwen4 MoE checkpoints on Hugging Face Hub.
+    /// Searches public MLX checkpoints on Hugging Face Hub.
     static func search(query: String, limit: Int = 20) async throws -> [SearchResult] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         var comps = URLComponents(string: "https://huggingface.co/api/models")!
         var items = [
             URLQueryItem(name: "filter", value: "mlx"),
-            URLQueryItem(name: "filter", value: "qwen4_moe"),
             URLQueryItem(name: "sort", value: "downloads"),
             URLQueryItem(name: "direction", value: "-1"),
             URLQueryItem(name: "limit", value: "\(max(1, min(limit, 50)))"),
@@ -145,8 +165,7 @@ enum ModelSource {
         let tree = try JSONDecoder().decode([Entry].self, from: await read("\(hub)/api/models/\(repo)/tree/\(rev.sha)", session: session))
         let files = try modelFiles(tree)
         let configData = try await read("\(hub)/\(repo)/resolve/\(rev.sha)/config.json", session: session)
-        guard let config = try? JSONDecoder().decode(Config.self, from: configData),
-              ["qwen4_moe", "qwen4_moe_text"].contains(config.model_type) else {
+        guard isSupportedConfig(configData) else {
             throw SourceError.unsupported
         }
         let total = files.reduce(Int64(0)) { $0 + $1.size }

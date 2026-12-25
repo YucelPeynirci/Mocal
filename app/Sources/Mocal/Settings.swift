@@ -252,7 +252,7 @@ struct ModelsSettingsTab: View {
 
             Section("Downloaded Optional Models") {
                 if store.installedOptionalModels.isEmpty {
-                    Text("No optional models downloaded yet. Search Hugging Face below to add compatible MLX Qwen4 MoE models.")
+                    Text("No optional models downloaded yet. Search Hugging Face below to add compatible MLX models.")
                         .font(.callout).foregroundStyle(.secondary)
                 } else {
                     ForEach(store.installedOptionalModels) { model in
@@ -313,14 +313,14 @@ struct ModelsSettingsTab: View {
                             .onSubmit(runSearchOrInspect)
                         Button("Search", action: runSearchOrInspect)
                             .disabled(searching || inspectingRepo != nil)
-                        Button("Browse Qwen4") {
+                        Button("Browse MLX") {
                             query = "qwen4"
                             runSearchOrInspect()
                         }
                         .disabled(searching || inspectingRepo != nil)
                     }
 
-                    Text("Only public MLX Qwen4 MoE checkpoints are supported by Mocal’s engine. Memory fit is estimated from this Mac’s \(physicalBytes >> 30) GiB unified memory.")
+                    Text("Public MLX checkpoints (Qwen4 default; experimental support for Qwen2/3, Llama, Mistral, Gemma 2/3, LFM2, Mixtral, Phi-3). Memory fit is estimated from this Mac’s \(physicalBytes >> 30) GiB unified memory.")
                         .font(.caption).foregroundStyle(.secondary)
 
                     if searching {
@@ -532,7 +532,7 @@ struct ModelsSettingsTab: View {
                 results = found
                 if found.isEmpty {
                     let term = trimmed.isEmpty ? "qwen4" : trimmed
-                    searchError = "No compatible public MLX Qwen4 MoE models matched “\(term)”. Try “qwen4” or click Browse Qwen4."
+                    searchError = "No compatible public MLX models matched “\(term)”. Try “qwen”, “llama”, or click Browse MLX."
                 }
             } catch {
                 searchError = "Could not reach Hugging Face. Check your internet connection and try again."
@@ -611,7 +611,7 @@ struct ModelSourceControls: View {
                 Button("Check Model", action: check).disabled(input.trimmingCharacters(in: .whitespaces).isEmpty)
             }
             .disabled(busy || !store.canSelectModel)
-            Text("Try a public MLX Qwen4 MoE model for this launch.")
+            Text("Try a public MLX model for this launch (Qwen4 default; other architectures are experimental).")
                 .font(.caption).foregroundStyle(.secondary)
             if busy { ProgressView().controlSize(.small) }
             if let candidate {
