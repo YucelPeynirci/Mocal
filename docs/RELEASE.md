@@ -202,3 +202,15 @@ microMLX pinned to `3fb5ada` (26/26 unit tests), ZeroStack patches `0001-0007` (
   - Reset `empty_response_count = 0` whenever a stream iteration executes tool calls (`made_tool_progress`) and raised `MAX_EMPTY_RESPONSES` from `3` to `5`, preventing premature `Agent returned empty response too many times, aborting` during long tool-heavy analyses.
   - Preserved the user's prompt and any partial response + error marker in ACP session history on `AgentEvent::Error` instead of rolling back the turn, so follow-up `"continue"` / `"devam et"` retains full prior context.
 - **Not tested:** clean non-admin Mac, physical 8 GiB Mac, macOS 14/15/26 runtime, notarization.
+
+## v0.0.32 pre-release evidence
+
+microMLX pinned to `f6faf31` (27/27 unit tests), ZeroStack patches `0001-0007` (unchanged from `v0.0.31`), Swift tests (62/62, 8 skipped, 0 failures), `audit-app.py` strict passes (`14.0`, `0` build-machine paths), `codesign --verify --deep --strict` passes, `Mocal.zip` SHA-256 `16279cc9352e9bbee1e4d04768a28136210efd3d39197317669e817a11c5a543`.
+
+- **Machine & conditions (startup & new-session TTFT benchmark):** `Mac mini` (`Mac18,5`, Apple M6, `32 GiB` RAM), `macOS 27.2.1` (`26B131`), AC power, Low Power Mode **on** (`pmset -g custom` `lowpowermode 1`), competing load (~10 GiB local model running concurrently), `Qwen4-35B-A3B-oQ3e-mtp-95e250a4`, adaptive `32 -> 64 -> 128` expert slots.
+- **microMLX (`f6faf31`):**
+  - Temporarily hints `MADV_SEQUENTIAL + MADV_WILLNEED` for large full-tensor SafeTensors loads (`>= 256 KiB`), then restores `MADV_RANDOM + MADV_DONTNEED` so full expert loads avoid synchronous per-page faults and file page-cache double-bloat.
+  - Starts directly at full residency (`256` slots) when `available_bytes >= 18 GiB` and `kernel_pressure < 2` (eliminating redundant zero-init + Turn-1 `resize_experts(128 -> 256)` stalls).
+  - Runs a post-`/health` 1-token Metal shader warmup while idle, promotes expert slots while idle when headroom recovers under `Normal` pressure, and promotes SSD-loaded `system_prefix` hits back into RAM.
+  - **Benchmark under real ~10 GiB competing load:** `STARTUP_1` `6.29s` (`64` slots), `STARTUP_2` `1.77s` (`32` slots); `SESSION_1_COLD` `97.6s` (`recomputed=1725`, `128` slots) -> `SESSION_2_WARM_RAM` **`4.90s`** (`recomputed=17`, **20x faster**); after restart `SESSION_3_WARM_SSD` `15.2s` (`recomputed=16`, `64` slots) -> `SESSION_4_PROMOTED_RAM` **`7.66s`** (`recomputed=18`, `128` slots).
+- **Not tested:** clean non-admin Mac, physical 8 GiB Mac, macOS 14/15/26 runtime, notarization.
