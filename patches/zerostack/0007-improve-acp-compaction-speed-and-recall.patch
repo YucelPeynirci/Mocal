@@ -1,27 +1,107 @@
 diff --git a/src/extras/acp/compaction.rs b/src/extras/acp/compaction.rs
-index 63d62ad..0944ad7 100644
+index 63d62ad..3a8d462 100644
 --- a/src/extras/acp/compaction.rs
 +++ b/src/extras/acp/compaction.rs
-@@ -55,7 +55,7 @@ impl LiveCompaction {
+@@ -12,7 +12,7 @@ use crate::config::Config;
+ use crate::provider::AnyClient;
+ use crate::session::{MessageRole, Session, SessionMessage};
+ 
+-use super::{ACP_COMPACT_INSTRUCTIONS, message_plain_text};
++use super::{ACP_COMPACT_INSTRUCTIONS, ACP_RECAP_HEADER, message_plain_text};
+ 
+ type UsageNotice = (u64, u64, &'static str);
+ 
+@@ -22,6 +22,7 @@ struct Progress {
+     cut: usize,
+     summary: Option<String>,
+     attempted_cut: usize,
++    compacted_this_turn: bool,
+ }
+ 
+ #[derive(Clone)]
+@@ -32,6 +33,7 @@ pub(super) struct LiveCompaction {
+     window: u64,
+     trigger: u64,
+     keep_recent: u64,
++    initial_summary: Option<String>,
+     notices: mpsc::UnboundedSender<UsageNotice>,
+     progress: Arc<Mutex<Progress>>,
+ }
+@@ -42,6 +44,7 @@ impl LiveCompaction {
+         client: AnyClient,
+         model: String,
+         anthropic_native: bool,
++        initial_summary: Option<String>,
+         notices: mpsc::UnboundedSender<UsageNotice>,
+     ) -> Option<Self> {
+         let window = cfg.context_window?;
+@@ -55,7 +58,8 @@ impl LiveCompaction {
              anthropic_native,
              window,
              trigger: (window as f64 * threshold).round() as u64,
 -            keep_recent: cfg.resolve_keep_recent_tokens(),
 +            keep_recent: cfg.resolve_keep_recent_tokens().min(window / 3),
++            initial_summary,
              notices,
              progress: Arc::default(),
          })
-@@ -166,7 +166,7 @@ impl AgentHook for LiveCompaction {
+@@ -63,6 +67,9 @@ impl LiveCompaction {
+ 
+     pub(super) async fn completed_summary(&self) -> Option<(usize, String)> {
+         let progress = self.progress.lock().await;
++        if !progress.compacted_this_turn {
++            return None;
++        }
+         progress
+             .summary
+             .clone()
+@@ -98,6 +105,17 @@ impl AgentHook for LiveCompaction {
+         let mut progress = self.progress.lock().await;
+         if event.turn == 1 {
+             *progress = Progress::default();
++            if let Some(ref prev) = self.initial_summary {
++                if event
++                    .history
++                    .first()
++                    .is_some_and(|m| message_plain_text(m).starts_with(ACP_RECAP_HEADER))
++                {
++                    progress.cut = 1;
++                    progress.attempted_cut = 1;
++                    progress.summary = Some(prev.clone());
++                }
++            }
+         }
+         if progress.input_tokens >= self.trigger && event.history.len() > progress.cut {
+             let mut kept = summarize_message(event.prompt).estimated_tokens;
+@@ -151,6 +169,7 @@ impl AgentHook for LiveCompaction {
+                             );
+                             progress.cut = cut;
+                             progress.summary = Some(summary);
++                            progress.compacted_this_turn = true;
+                             self.notice(estimated, "estimated");
+                         }
+                         _ => self.notice(progress.input_tokens, "measured"),
+@@ -159,6 +178,9 @@ impl AgentHook for LiveCompaction {
+             }
+         }
+ 
++        if !progress.compacted_this_turn {
++            return CompletionCallAction::Continue;
++        }
+         let Some(summary) = &progress.summary else {
+             return CompletionCallAction::Continue;
+         };
+@@ -166,7 +188,7 @@ impl AgentHook for LiveCompaction {
              return CompletionCallAction::Continue;
          };
          let recap = Arc::new(Message::assistant(format!(
 -            "[Summary of the conversation and completed work so far]\n{summary}"
-+            "[Summary of prior work and active plan — trust these facts and file findings; do not re-read unchanged files already summarized here]\n{summary}"
++            "{ACP_RECAP_HEADER}\n{summary}"
          )));
          let history = std::iter::once(recap).chain(suffix.iter().cloned());
          CompletionCallAction::patch(RequestPatch::new().history(history))
 diff --git a/src/extras/acp/mod.rs b/src/extras/acp/mod.rs
-index a11cabf..db92d6b 100644
+index a11cabf..ffa300d 100644
 --- a/src/extras/acp/mod.rs
 +++ b/src/extras/acp/mod.rs
 @@ -124,7 +124,7 @@ impl SessionState {
@@ -38,20 +118,41 @@ index a11cabf..db92d6b 100644
          self.compacted_prefix += cut - usize::from(self.compaction_summary.is_some());
          self.messages.splice(..cut, [Message::assistant(format!(
 -            "[Recap of my prior work in this conversation]\n{summary}"
-+            "[Recap of prior work and active plan — trust these facts and file findings; do not re-read unchanged files already summarized here]\n{summary}"
++            "{ACP_RECAP_HEADER}\n{summary}"
          ))]);
          self.compaction_summary = Some(summary);
          let tokens = acp_effective_tokens(0, 0, &self.messages);
-@@ -1684,7 +1684,7 @@ async fn finish_turn_with_metrics(
+@@ -1185,11 +1185,18 @@ async fn run_prompt(
+     // ACP's default preamble is the concise one, so only an explicit non-off level switches it.
+     let reasoning = state.cfg.resolve_reasoning();
+     let (compaction_tx, mut compaction_rx) = tokio::sync::mpsc::unbounded_channel();
++    let prior_summary = {
++        let sessions = state.sessions.lock().await;
++        sessions
++            .get(&session_id)
++            .and_then(|s| s.compaction_summary.clone())
++    };
+     let compaction = compaction::LiveCompaction::new(
+         &state.cfg,
+         client.clone(),
+         model_str.to_string(),
+         provider_str.as_str() == "anthropic",
++        prior_summary,
+         compaction_tx,
+     );
+     let agent = crate::provider::build_configured_agent(
+@@ -1684,7 +1691,9 @@ async fn finish_turn_with_metrics(
      }
  }
  
 -const ACP_COMPACT_INSTRUCTIONS: &str = "Preserve all initial constraints, unique IDs/constants, user decisions, file paths read or modified, verified test or command outcomes (so completed side effects are never repeated), permission boundaries, and the newest instructions.";
-+const ACP_COMPACT_INSTRUCTIONS: &str = "Produce a dense, concise bullet-point handoff (under ~500 words) preserving: (1) active goal and plan (exact plan IDs, numbered steps, and which steps are done vs remaining), (2) files already read or modified with key paths, symbols, constants, line numbers, and findings so already-inspected files are NOT re-read, (3) exact IDs, ports, commit hashes, numbers, and user decisions, (4) verified test/command outcomes so completed side effects are never repeated, and (5) permission boundaries and newest instructions.";
++pub(super) const ACP_RECAP_HEADER: &str = "[Recap of prior work and active plan — trust these facts and file findings; do not re-read unchanged files already summarized here]";
++
++const ACP_COMPACT_INSTRUCTIONS: &str = "Produce a dense, concise bullet-point handoff (under ~500 words) preserving: (1) active goal and plan (exact plan IDs, numbered steps, and which steps are done vs remaining), (2) files already read or modified with key paths, symbols, constants, line numbers, and findings so already-inspected files are NOT re-read, (3) exact IDs, ports, commit hashes, numbers, and user decisions, (4) verified test/command outcomes so completed side effects are never repeated, and (5) permission boundaries and newest instructions. Carry forward all still-active plans, IDs, constants, and constraints from any previous summary without dropping them.";
  
  fn message_plain_text(msg: &Message) -> String {
      match msg {
-@@ -1817,6 +1817,16 @@ fn select_acp_compaction_cut(messages: &[Message], keep_recent: u64) -> usize {
+@@ -1817,6 +1826,16 @@ fn select_acp_compaction_cut(messages: &[Message], keep_recent: u64) -> usize {
      {
          cut_idx -= 1;
      }
@@ -68,7 +169,7 @@ index a11cabf..db92d6b 100644
      cut_idx
  }
  
-@@ -1842,8 +1852,15 @@ async fn maybe_compact_acp(
+@@ -1842,8 +1861,15 @@ async fn maybe_compact_acp(
      cx: &ConnectionTo<Client>,
  ) {
      let context_window = state.cfg.context_window.unwrap_or(32_768);
@@ -86,6 +187,19 @@ index a11cabf..db92d6b 100644
      let trigger = context_window.saturating_sub(reserve);
  
      let (to_summarize, prev_summary, cut_idx, effective, overhead) = {
+@@ -1888,7 +1914,11 @@ async fn maybe_compact_acp(
+                 return;
+             }
+         }
+-        let session_msgs: Vec<crate::session::SessionMessage> = sess.messages[..cut_idx]
++        let start_idx = usize::from(sess.compaction_summary.is_some());
++        if cut_idx <= start_idx {
++            return;
++        }
++        let session_msgs: Vec<crate::session::SessionMessage> = sess.messages[start_idx..cut_idx]
+             .iter()
+             .map(compaction::summarize_message)
+             .collect();
 diff --git a/src/provider.rs b/src/provider.rs
 index df299ef..dc9d998 100644
 --- a/src/provider.rs
