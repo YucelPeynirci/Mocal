@@ -69,7 +69,7 @@ enum ModelSource {
     static let supportedModelTypes: Set<String> = [
         "qwen4_moe", "qwen4_moe_text",
         "qwen3", "qwen3_moe", "qwen2", "qwen2_moe",
-        "llama", "mistral", "mixtral",
+        "llama", "mistral", "mistral3", "ministral3", "mixtral",
         "gemma2", "gemma3", "gemma3_text",
         "lfm2", "phi3",
     ]
