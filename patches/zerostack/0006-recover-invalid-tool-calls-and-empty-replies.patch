@@ -1,5 +1,5 @@
 diff --git a/src/agent/runner.rs b/src/agent/runner.rs
-index a477b46..6e4e307 100644
+index a477b46..9b1e412 100644
 --- a/src/agent/runner.rs
 +++ b/src/agent/runner.rs
 @@ -79,7 +79,13 @@ async fn start_stream(
@@ -17,7 +17,42 @@ index a477b46..6e4e307 100644
      })
      .await
      .map_err(|e| anyhow::anyhow!("{e}"))
-@@ -490,7 +496,11 @@ pub fn spawn_agent(
+@@ -295,7 +301,7 @@ pub fn spawn_agent(
+         let mut conversation: Vec<Message> = history;
+         let mut current_prompt = prompt.clone();
+         let mut empty_response_count: u32 = 0;
+-        const MAX_EMPTY_RESPONSES: u32 = 3;
++        const MAX_EMPTY_RESPONSES: u32 = 5;
+         #[cfg(feature = "hooks")]
+         let mut stop_hook_active = false;
+         #[cfg(feature = "hooks")]
+@@ -330,6 +336,7 @@ pub fn spawn_agent(
+             // any of their results, so pairing by "most recent call" records
+             // the wrong name against a result.
+             let mut pending_tool_names: HashMap<String, String> = HashMap::new();
++            let mut made_tool_progress = false;
+             let mut response: Option<rig::agent::PromptResponse> = None;
+ 
+             while let Some(item) = stream.next().await {
+@@ -349,6 +356,7 @@ pub fn spawn_agent(
+                         _ => {}
+                     },
+                     Ok(MultiTurnStreamItem::ToolCall { tool_call }) => {
++                        made_tool_progress = true;
+                         let call_id = tool_call.id.to_string();
+                         let tool_name = tool_call.function.name.to_string();
+                         let args = serde_json::Value::Object(tool_call.function.arguments);
+@@ -481,6 +489,9 @@ pub fn spawn_agent(
+                 return;
+             }
+ 
++            if made_tool_progress {
++                empty_response_count = 0;
++            }
+             empty_response_count += 1;
+             if empty_response_count >= MAX_EMPTY_RESPONSES {
+                 tracing::warn!(
+@@ -490,7 +501,11 @@ pub fn spawn_agent(
                      .await;
                  return;
              }
@@ -50,10 +85,53 @@ index 334cf86..a11cabf 100644
          },
      )
      .await;
-@@ -2969,4 +2972,93 @@ mod loop_watch_tests {
+@@ -1529,10 +1532,11 @@ async fn run_prompt(
+                     SessionUpdate::AgentMessageChunk(chunk),
+                 );
+                 let _ = cx.send_notification(notif);
+-                // The turn produced no answer: roll its prompt back before
+-                // answering, so the client's next prompt sees clean history.
++                // Keep the user's prompt and any partial streamed output in
++                // session history so a follow-up "continue" still knows what was asked.
+                 abort.abort();
+-                finish_turn(state, &session_id, turn_id, None).await;
++                let partial = errored_response(&final_response, &err);
++                finish_turn(state, &session_id, turn_id, Some(&partial)).await;
+                 restore_usage_after_abort(state, &cx, &session_id, published_live_tokens).await;
+                 let _ = responder.respond(PromptResponse::new(StopReason::Refusal));
+                 return Ok(());
+@@ -1646,6 +1650,15 @@ fn interrupted_response(partial: &str) -> String {
+     }
+ }
+ 
++fn errored_response(partial: &str, err: &str) -> String {
++    let partial = partial.trim_end();
++    if partial.is_empty() {
++        format!("[My previous reply failed with an error ({err}) before I finished.]")
++    } else {
++        format!("{partial}\n\n[My previous reply failed with an error ({err}) before I finished.]")
++    }
++}
++
+ /// End turn `turn_id` of `session_id`, if the session still exists.
+ async fn finish_turn(
+     state: &AcpState,
+@@ -2969,4 +2982,105 @@ mod loop_watch_tests {
          assert!(w.record("edit", "{}").is_none());
          assert!(w.record("bash", "{\"command\":\"pytest\"}").is_none());
      }
++
++    #[test]
++    fn errored_response_preserves_partial_and_error() {
++        assert_eq!(
++            super::errored_response("", "timeout"),
++            "[My previous reply failed with an error (timeout) before I finished.]"
++        );
++        assert_eq!(
++            super::errored_response("step 1 done", "timeout"),
++            "step 1 done\n\n[My previous reply failed with an error (timeout) before I finished.]"
++        );
++    }
 +
 +    #[test]
 +    fn invalid_tool_recovery_retries_up_to_cap_then_defers() {
