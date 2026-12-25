@@ -156,3 +156,21 @@ microMLX pinned to `914bf13` (24/24 unit tests), ZeroStack patches `0001-0007` (
   - `0007`: disables thinking and bounds `max_tokens` (`1536`) in `run_summarizer`, adds proportional reserve/keep_recent caps and forward-turn cut fallback for limited windows, starts fresh sessions ready for first Auto compaction, enables `mid_turn_compact_threshold = 0.80`, and preserves active plans/IDs/file findings in compaction handoffs.
   - **6-turn Mocal codebase inspection (`32K` limited window, `reasoning=low`):** all 6 turns completed (`0` tool failures), compacted cleanly on Turn 3 (`29,974 -> 7,994` tokens), sped up Turn 5 from `54.5s` (`16.1 tok/s`) to `31.9s` (`22.9 tok/s`), and scored **5/5 recall** without tools (`PLAN-M28`, port `18080`, pin `600c665`, retry cap `3`, macOS `14.0`).
 - **Not tested:** clean non-admin Mac, physical 8 GiB Mac, macOS 14/15/26 runtime, notarization.
+
+## v0.0.29 pre-release evidence
+
+microMLX pinned to `5a411ab` (24/24 unit tests), ZeroStack patches `0001-0007` (42/42 ACP unit tests, `acp_live_context.py`, and `context_e2e.py` pass), Swift tests (62/62, 8 skipped, 0 failures), `audit-app.py` strict passes (`14.0`, no build-machine paths), `Mocal.zip` SHA-256 `2600424457f057cb96441d0f7241b7aa949fe5bbeca3d7d98bee3207ed142213`.
+
+- **Machine & conditions:** `Mac mini` (`Mac18,5`, Apple M6, `32 GiB` RAM), `macOS 27.2.1` (`26B131`), AC power, Low Power Mode **on** (`pmset -g custom` `lowpowermode 1`), `Qwen4-35B-A3B-oQ3e-mtp-95e250a4`, `reasoning=low`.
+- **microMLX (`5a411ab`):**
+  - Preserves the active chat's latest RAM KV prefix under `Soft` pressure (`PrefixCache::trim_ram_to_latest()`); full `evict_ram()` runs only on `Hard` pressure or idle unload, eliminating multi-minute cold re-prefills.
+  - Raised `GROW_RESERVE_BYTES` (`4 GiB`) and added `SOFT_HALVE_SETTLE_MS = 4000` so macOS VM telemetry settles after one expert-slot halving instead of double-dropping `256 -> 128 -> 64`.
+  - Replaced per-sample swap delta with cumulative `swap_base_bytes` tracking (`>= 64 MiB` growth above `SWAP_TRIGGER_BYTES`) to catch gradual multi-step swap creep while ignoring flat historical swap.
+  - Scales partial-residency `prefill_chunk` (`1024`/`2048`/`4096`) and enforces a `reasoning_effort`-scaled thinking token budget (`low: <=1024`, `medium: <=3072`, `high: <=6144`) that gracefully injects `</think>` to prevent empty `finish_reason=length` loops.
+- **ZeroStack (`0007`):**
+  - Unified `ACP_RECAP_HEADER` between mid-turn (`compaction.rs`) and end-of-turn (`mod.rs`) compaction so mid-turn compaction no longer invalidates the next turn's KV prefix cache.
+  - Fixed Compaction #2+ in `maybe_compact_acp` to skip the prior recap message instead of sending it twice, seeded `LiveCompaction` with the existing summary, and added explicit carry-forward instructions for active plans/IDs/constants.
+- **Extended multi-turn benchmarks (Mocal codebase inspection + recall):**
+  - **High-memory 12-turn (`32K` limited, `hog=0 GiB`):** total wall time **`1025.3s`** vs `1931.2s` baseline (**1.88x faster**), steady **`256` expert slots** across all 12 turns (`0` oscillations vs `256 -> 64 -> 186 -> 109 -> 218 -> 256`), decode **`20.8–25.1 tok/s`**, Turn 11 `17.5s` (`0` re-read tool calls), SSD `.kv` `2 files (938 MB)` vs `3 files (1289 MB)`, recall **`4/4`** mid-chat and **`9/9`** final.
+  - **Low-memory 8-turn (`20K` limited, `16 GiB` incompressible competing RAM hog):** **`8/8` turns `stop=end_turn`** (`0` refusals), Turn 1 prefill `235.1s` (vs `357.9s` baseline), Turn 4 `27.2s` (`17.9 tok/s`), `0` re-read tool calls, recall **`4/4`** mid-chat and **`8/8`** final, **`0` SSD `.kv` writes**, peak swap delta reduced by `4.9 GiB` (`+16.8 GiB -> +11.9 GiB`), footprint bounded `6.85–9.17 GiB` under pressure.
+- **Not tested:** clean non-admin Mac, physical 8 GiB Mac, macOS 14/15/26 runtime, notarization.
