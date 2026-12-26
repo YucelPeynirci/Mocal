@@ -136,13 +136,16 @@ final class Engine: ObservableObject {
         guard let end = try? file.seekToEnd(), end > telemetryStart else { return nil }
         if end == telemetryEnd { return lastPerformance }
         let start = max(telemetryStart, end > 65_536 ? end - 65_536 : 0)
+        let readStart = start > telemetryStart ? start - 1 : start
         do {
-            try file.seek(toOffset: start)
-            guard let bytes = try file.read(upToCount: Int(end - start)) else { return nil }
+            try file.seek(toOffset: readStart)
+            guard let bytes = try file.read(upToCount: Int(end - readStart)) else { return nil }
             let lines = bytes.split(separator: 10, omittingEmptySubsequences: false)
-            // Ignore partial records at either end of the bounded read.
+            // Ignore partial records at either end of the bounded read. Reading 1 byte before `start`
+            // keeps a complete record that begins right on a newline boundary while still dropping
+            // genuinely partial mid-line fragments.
             if bytes.last == 10 { telemetryEnd = end }
-            let complete = lines.dropFirst(start > telemetryStart ? 1 : 0).dropLast()
+            let complete = lines.dropFirst(readStart > telemetryStart ? 1 : 0).dropLast()
             for line in complete {
                 if let record = try? JSONDecoder().decode(InferencePerformance.Record.self, from: Data(line)),
                    !record.cancelled {

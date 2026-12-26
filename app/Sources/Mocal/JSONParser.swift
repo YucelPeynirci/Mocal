@@ -183,7 +183,7 @@ enum JSONParser {
             if !isFloat {
                 if let n = Int(text) { return n }
             }
-            if let d = Double(text) { return d }
+            if let d = Double(text), d.isFinite { return d }
             throw failure()
         }
 

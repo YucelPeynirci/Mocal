@@ -28,6 +28,8 @@ final class JSONParserTests: XCTestCase {
         XCTAssertNil(JSONParser.parse(#"{"unterminated": "abc"#.data(using: .utf8)!))
         XCTAssertNil(JSONParser.parse(#"{"bad": "\u12"}"#.data(using: .utf8)!))
         XCTAssertNil(JSONParser.parse(#"{"ok":1} trailing"#.data(using: .utf8)!))
+        XCTAssertNil(JSONParser.parse(#"{"inf": 1e999}"#.data(using: .utf8)!))
+        XCTAssertNil(JSONParser.parse(#"{"ninf": -1e999}"#.data(using: .utf8)!))
     }
 
     func testSplitLinesAcrossChunks() {

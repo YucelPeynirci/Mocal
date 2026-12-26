@@ -263,7 +263,7 @@ final class AppUpdater: ObservableObject {
             .appendingPathComponent("Applications/Mocal.app", isDirectory: true)
     }
 
-    private nonisolated static func runTool(_ path: String, _ args: [String]) throws {
+    nonisolated static func runTool(_ path: String, _ args: [String]) throws {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: path)
         p.arguments = args
@@ -271,9 +271,11 @@ final class AppUpdater: ObservableObject {
         p.standardOutput = FileHandle.nullDevice
         p.standardError = err
         try p.run()
+        try? err.fileHandleForWriting.close()
+        let errData = err.fileHandleForReading.readDataToEndOfFile()
         p.waitUntilExit()
         if p.terminationStatus != 0 {
-            let msg = String(data: err.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+            let msg = String(data: errData, encoding: .utf8)?
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? "exit \(p.terminationStatus)"
             throw UpdateError(msg.isEmpty ? "Command failed (\(p.terminationStatus))" : msg)
         }

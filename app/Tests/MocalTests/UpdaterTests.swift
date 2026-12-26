@@ -69,4 +69,14 @@ final class UpdaterTests: XCTestCase {
         XCTAssertEqual(digest.count, 64)
         XCTAssertEqual(digest, "092a51988df04d01e0c215cb006ce5628d36e10fed5f74c4871992e25447774c")
     }
+
+    func testRunToolDrainsLargeStderrWithoutDeadlock() throws {
+        // Writing >64 KiB to stderr would deadlock if the parent waited before reading the pipe.
+        try AppUpdater.runTool("/bin/sh", ["-c", "head -c 131072 /dev/zero | tr '\\0' 'x' >&2"])
+        XCTAssertThrowsError(
+            try AppUpdater.runTool("/bin/sh", ["-c", "head -c 131072 /dev/zero | tr '\\0' 'e' >&2; exit 7"])
+        ) { err in
+            XCTAssertTrue(err.localizedDescription.hasPrefix("eeee"))
+        }
+    }
 }
