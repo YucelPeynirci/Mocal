@@ -214,3 +214,15 @@ microMLX pinned to `f6faf31` (27/27 unit tests), ZeroStack patches `0001-0007` (
   - Runs a post-`/health` 1-token Metal shader warmup while idle, promotes expert slots while idle when headroom recovers under `Normal` pressure, and promotes SSD-loaded `system_prefix` hits back into RAM.
   - **Benchmark under real ~10 GiB competing load:** `STARTUP_1` `6.29s` (`64` slots), `STARTUP_2` `1.77s` (`32` slots); `SESSION_1_COLD` `97.6s` (`recomputed=1725`, `128` slots) -> `SESSION_2_WARM_RAM` **`4.90s`** (`recomputed=17`, **20x faster**); after restart `SESSION_3_WARM_SSD` `15.2s` (`recomputed=16`, `64` slots) -> `SESSION_4_PROMOTED_RAM` **`7.66s`** (`recomputed=18`, `128` slots).
 - **Not tested:** clean non-admin Mac, physical 8 GiB Mac, macOS 14/15/26 runtime, notarization.
+
+## v0.0.33 pre-release evidence
+
+microMLX pinned to `555783d` (38/38 unit tests), ZeroStack pinned to `fe51d38` with patches `0001-0007`, Swift tests (`MocalTests` 64/64, 8 skipped, 0 failures), `audit-app.py` strict passes (`14.0`, `0` build-machine paths), `codesign --verify --deep --strict` passes, `Mocal.zip` SHA-256 `0047eddcb6ac0027b7330d18d7583f342d5f0efb46f7ec86888557c6e19de9d1`.
+
+- **Machine & conditions (packaged live check):** Apple Silicon Mac (`32 GiB` RAM, `macOS 27.2.1`), AC power, Low Power Mode **on** (`pmset -g custom` `lowpowermode 1`), `Qwen4-35B-A3B-oQ3e-mtp`, `256` expert slots, `MLX 0.33.0`.
+- **microMLX (`555783d`):**
+  - Continuous multi-session batching, general MLX architecture support (`GenericModel` + `Tokenizer`, `mistral3`/`ministral3` in Model Source), native Qwen4/Qwen3.5 XML tool call formatting with hybrid recovery, lazy-loaded 27-layer Qwen4 vision/video tower (`--vision lazy`), 1-layer MTP speculative decoding, `generation_config.json` sampling defaults, `top_k`, GPU-top-K `presence_penalty`, `stop` sequences, and `response_format`.
+  - Adaptive swap-onset headroom learning from kernel `vm_statistics64.swapouts` (no hardcoded `swap_used` floor; disabled idle expert-slot growth).
+  - Non-consecutive n-gram repetition loop breaker with widened thresholds (`32` tokens / `6x` in `1024` for output, `24` tokens / `4x` in `512` for thinking) so repeated file paths inside `<tool_call>` commands never truncate mid-tag.
+- **Packaged live verification:** Bundled `Mocal.app/Contents/Helpers/micromlx` reached `/health` in `11.52s` (`256` expert slots, `mlx=0.33.0`) and completed a 6x repeated-path prompt in `6.18s` (`finish_reason=stop`, `6/6` path occurrences, `LIVE_OK`).
+- **Not tested:** clean non-admin Mac, physical 8 GiB Mac, macOS 14/15/26 runtime, notarization.
