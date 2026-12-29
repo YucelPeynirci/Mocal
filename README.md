@@ -60,7 +60,7 @@ Launch **Mocal** from `~/Applications/Mocal.app` (or run `open ~/Applications/Mo
 
 ## Efficiency & Measured Results
 
-One shared **microMLX + MLX** process (pure Rust + thin C++ MLX FFI bridge) serves independent **ZeroStack** agent sessions across all open tabs, reusing prompt prefixes on SSD and preventing repeated redundant file reads.
+One shared **microMLX + MLX** process (pure Rust + thin C++ MLX FFI bridge) serves independent **ZeroStack** agent sessions across all open tabs, reusing prompt prefixes on SSD. The agent can read the same file again whenever needed.
 
 - **Real-model verification (`Qwen4-35B-A3B-oQ3e-mtp`):** On a 32 GiB `Mac18,5` (macOS 27.2.1, AC power, Low Power Mode on), microMLX starts in ~1.8–2.1 s with live headroom-sized expert slots (`32` slots ≈ 3.0 GiB resident; `64` pinned slots ≈ 6.3–6.5 GiB resident), reuses prompt prefixes across turns from RAM/SSD (`110/175` tokens cached on turn 2), and flushes per-turn `telemetry.jsonl` for Auto context compaction. ([Architecture & benchmarks](docs/MICROMLX.md))
 - **Long-horizon investigations:** In a 225K-line repository study, the updated agent completed the investigation in **3 of 3 runs**, where the baseline stalled in **2 of 2** (generated fixes still missed three upstream edge cases). ([Workload & limits](docs/RELEASE.md#v0011-pre-release-evidence-long-investigation-on-a-large-repository))

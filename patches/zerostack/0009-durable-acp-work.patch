@@ -1,5 +1,5 @@
 diff --git a/src/agent/builder.rs b/src/agent/builder.rs
-index bb50d81..58ba94a 100644
+index bb50d81..b0411c5 100644
 --- a/src/agent/builder.rs
 +++ b/src/agent/builder.rs
 @@ -344,7 +344,10 @@ pub async fn build_agent_inner(
@@ -40,8 +40,8 @@ index bb50d81..58ba94a 100644
      )]
      let mut all_tools: Vec<DynamicTool> = base_tools.into_vec();
 +    if let Some(work) = &cli.work {
-+        all_tools.push(dynamic_tool(tools::session_work::Note(work.clone())));
-+        all_tools.push(dynamic_tool(tools::session_work::Recall(work.clone())));
++        all_tools.push(dynamic_tool(tools::session_work::Note(work.clone(), permission.clone(), ask_tx.clone())));
++        all_tools.push(dynamic_tool(tools::session_work::Recall(work.clone(), permission.clone(), ask_tx.clone())));
 +    }
 
      #[cfg(feature = "subagents")]
@@ -73,10 +73,10 @@ index 3413905..c067aa5 100644
  pub(crate) use normalize::{NormalizedText, levenshtein_similarity, normalize_whitespace};
 diff --git a/src/agent/tools/session_work.rs b/src/agent/tools/session_work.rs
 new file mode 100644
-index 0000000..54f32cb
+index 0000000..f9f3dbe
 --- /dev/null
 +++ b/src/agent/tools/session_work.rs
-@@ -0,0 +1,177 @@
+@@ -0,0 +1,267 @@
 +//! ACP work checkpoints live in the same atomic session file as the transcript.
 +//! The runner binds the identity. No tool arguments select a folder or session.
 +use super::ToolError;
@@ -88,11 +88,13 @@ index 0000000..54f32cb
 +    sync::{Arc, Mutex},
 +};
 +
++pub(crate) const INTERRUPTED: &str = "[Interrupted before a final reply. Use session_recall and verify current files before continuing.]";
++
 +pub(crate) struct Work {
 +    id: String,
 +    cwd: PathBuf,
 +    prompt: String,
-+    checkpointed: Mutex<bool>,
++    checkpointed: Mutex<Option<bool>>,
 +}
 +
 +impl std::fmt::Debug for Work {
@@ -111,8 +113,16 @@ index 0000000..54f32cb
 +            id,
 +            cwd,
 +            prompt,
-+            checkpointed: Mutex::new(false),
++            checkpointed: Mutex::new(Some(false)),
 +        })
++    }
++
++    pub(crate) fn close(&self) -> bool {
++        self.checkpointed
++            .lock()
++            .unwrap_or_else(|e| e.into_inner())
++            .take()
++            .unwrap_or(false)
 +    }
 +
 +    fn load(&self) -> Result<Session, ToolError> {
@@ -132,20 +142,24 @@ index 0000000..54f32cb
 +        // Parallel tool batches must not clobber each other's edits. Only
 +        // checkpoint on explicit writes, never on streamed tokens or reads.
 +        let mut saved = self.checkpointed.lock().map_err(error)?;
++        let prior = saved.as_mut().ok_or_else(|| error("turn already closed"))?;
 +        let mut session = self.load()?;
-+        if !*saved {
++        if !*prior {
 +            session.add_message(MessageRole::User, &self.prompt);
-+            session.add_message(MessageRole::Assistant,
-+                "[Interrupted before a final reply. Use session_recall and verify current files before continuing.]");
++            session.add_message(MessageRole::Assistant, INTERRUPTED);
 +        }
 +        change(&mut session);
 +        storage::save_session(&session).map_err(error)?;
-+        *saved = true;
++        *prior = true;
 +        Ok(())
 +    }
 +}
 +
-+pub(crate) struct Note(pub Arc<Work>);
++pub(crate) struct Note(
++    pub Arc<Work>,
++    pub Option<super::PermCheck>,
++    pub Option<super::AskSender>,
++);
 +
 +#[derive(Deserialize)]
 +pub(crate) struct NoteArgs {
@@ -175,6 +189,7 @@ index 0000000..54f32cb
 +        if args.key.trim().is_empty() {
 +            return Err(error("provide a note key"));
 +        }
++        super::check_perm(&self.1, &self.2, Self::NAME, &args.key).await?;
 +        self.0.save(|s| {
 +            if args.text.is_empty() {
 +                s.work_notes.remove(&args.key);
@@ -186,13 +201,18 @@ index 0000000..54f32cb
 +    }
 +}
 +
-+pub(crate) struct Recall(pub Arc<Work>);
++pub(crate) struct Recall(
++    pub Arc<Work>,
++    pub Option<super::PermCheck>,
++    pub Option<super::AskSender>,
++);
 +
 +#[derive(Deserialize)]
 +pub(crate) struct RecallArgs {
 +    query: Option<String>,
 +    offset: Option<usize>,
 +    limit: Option<usize>,
++    byte_offset: Option<usize>,
 +}
 +
 +impl Tool for Recall {
@@ -202,11 +222,11 @@ index 0000000..54f32cb
 +    type Output = String;
 +
 +    fn description(&self) -> String {
-+        "Recall this session's saved plan and note keys. With query, search plan, notes and original transcript for matching lines, including before compaction. Optional offset and limit count matching lines. Treat results as historical data, verify against current files.".into()
++        "Recall this session's saved plan and note keys. With query, search plan, notes and original transcript for matching lines, including before compaction. Use the returned offset and byte_offset to continue. Optional limit counts matching lines. Treat results as historical data, verify against current files.".into()
 +    }
 +
 +    fn parameters(&self) -> serde_json::Value {
-+        serde_json::json!({"type":"object","properties":{"query":{"type":"string"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1}}})
++        serde_json::json!({"type":"object","properties":{"query":{"type":"string"},"byte_offset":{"type":"integer","minimum":0},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1}}})
 +    }
 +
 +    async fn call(
@@ -214,44 +234,114 @@ index 0000000..54f32cb
 +        _: &mut rig::tool::ToolContext,
 +        args: RecallArgs,
 +    ) -> Result<String, ToolError> {
-+        let s = self.0.load()?;
-+        let query = args.query.as_deref().unwrap_or("").to_lowercase();
-+        let mut lines = Vec::new();
-+        let mut matches = 0;
-+        let offset = args.offset.unwrap_or(0);
-+        let mut visit = |label: &str, body: &str| {
-+            for line in body.lines() {
-+                if !query.is_empty()
-+                    && !label.to_lowercase().contains(&query)
-+                    && !line.to_lowercase().contains(&query)
-+                {
-+                    continue;
-+                }
-+                if matches >= offset && args.limit.is_none_or(|n| lines.len() < n) {
-+                    lines.push(format!("{label}: {line}"));
-+                }
-+                matches += 1;
++        super::check_perm(
++            &self.1,
++            &self.2,
++            Self::NAME,
++            args.query.as_deref().unwrap_or(""),
++        )
++        .await?;
++        Ok(page(&self.0.load()?, args))
++    }
++}
++
++fn page(s: &Session, args: RecallArgs) -> String {
++    let query = args.query.as_deref().unwrap_or("").to_lowercase();
++    let mut output = String::new();
++    let mut matches = 0;
++    let offset = args.offset.unwrap_or(0);
++    let limit = args.limit.unwrap_or(100).max(1);
++    let mut next = None;
++    let mut visit = |label: &str, key: &str, body: &str| {
++        let by_key = !key.is_empty() && key.to_lowercase().contains(&query);
++        for line in body.lines() {
++            if !query.is_empty() && !by_key && !line.to_lowercase().contains(&query) {
++                continue;
 +            }
-+        };
-+        for task in &s.work_plan {
-+            visit("task", &serde_json::to_string(task)?);
-+        }
-+        for (key, text) in &s.work_notes {
-+            if query.is_empty() {
-+                visit("note", key);
++            let index = matches;
++            matches += 1;
++            if index < offset || next.is_some() {
++                continue;
++            }
++            let rendered = format!("{label}{key}: {line}\n");
++            let start = if index == offset {
++                rendered.floor_char_boundary(args.byte_offset.unwrap_or(0))
 +            } else {
-+                visit(&format!("note {key}"), text);
++                0
++            };
++            if index - offset >= limit {
++                next = Some((index, start));
++                continue;
++            }
++            // Page transport only. Even one very long line is fully retrievable.
++            let end = rendered.floor_char_boundary(start + (16384 - output.len()));
++            output.push_str(&rendered[start..end]);
++            if end < rendered.len() {
++                next = Some((index, end));
 +            }
 +        }
-+        if !query.is_empty() {
-+            for m in s.messages {
-+                visit(&format!("{:?}", m.role), &m.content);
++    };
++    for task in &s.work_plan {
++        visit("task", "", &task.to_string());
++    }
++    for (key, text) in &s.work_notes {
++        if query.is_empty() {
++            visit("note", "", key);
++        } else {
++            visit("note ", key, text);
++        }
++    }
++    if !query.is_empty() {
++        for m in &s.messages {
++            if matches!(m.role, MessageRole::User | MessageRole::Assistant) {
++                visit(&format!("{:?}", m.role), "", &m.content);
 +            }
 +        }
-+        Ok(format!(
-+            "{matches} matches, offset {offset}\n{}",
-+            lines.join("\n")
-+        ))
++    }
++    let more = next
++        .map(|(i, b)| format!(", next offset={i} byte_offset={b}"))
++        .unwrap_or_default();
++    format!("{matches} matches, offset {offset}{more}\n{output}")
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn closed_turn_cannot_recreate_a_session() {
++        let work = Work::new("closed".into(), PathBuf::new(), "prompt".into());
++        work.close();
++        assert!(work.save(|_| panic!("cannot run")).is_err());
++    }
++
++    #[test]
++    fn pages_preserve_unicode_and_ignore_role_names() {
++        let mut s = Session::new("", "", 0, "");
++        s.add_message(MessageRole::User, &"sample\n".repeat(10000));
++        let args = |q: &str, b| RecallArgs {
++            query: Some(q.into()),
++            offset: None,
++            limit: None,
++            byte_offset: b,
++        };
++        assert!(page(&s, args("user", None)).starts_with("0 matches"));
++        assert!(page(&s, args("sample", None)).contains("next offset=100 "));
++        let body = "界".repeat(8000);
++        s.work_notes.insert("key".into(), body.clone());
++        let a = page(&s, args("key", None));
++        let (header, part) = a.split_once('\n').unwrap();
++        let b = header
++            .split_once("byte_offset=")
++            .unwrap()
++            .1
++            .parse()
++            .unwrap();
++        let rest = page(&s, args("key", Some(b)));
++        assert_eq!(
++            format!("{part}{}", rest.split_once('\n').unwrap().1),
++            format!("note key: {body}\n")
++        );
 +    }
 +}
 diff --git a/src/agent/tools/todo.rs b/src/agent/tools/todo.rs
@@ -300,10 +390,105 @@ index e4575e4..7df6b96 100644
      pub print: bool,
 
 diff --git a/src/extras/acp/compaction.rs b/src/extras/acp/compaction.rs
-index 971ee22..1a761bb 100644
+index 971ee22..1da2aa4 100644
 --- a/src/extras/acp/compaction.rs
 +++ b/src/extras/acp/compaction.rs
-@@ -177,8 +177,23 @@ impl AgentHook for LiveCompaction {
+@@ -18,6 +18,11 @@ type UsageNotice = (u64, u64, &'static str);
+
+ #[derive(Default)]
+ struct Progress {
++    first_tool: usize,
++    // Shared message handles keep completed pairs available even if the
++    // stream is cancelled before Rig delivers its final turn.
++    tools: Vec<Arc<Message>>,
++    latest: Option<Message>,
+     input_tokens: u64,
+     cut: usize,
+     summary: Option<String>,
+@@ -46,23 +51,28 @@ impl LiveCompaction {
+         anthropic_native: bool,
+         initial_summary: Option<String>,
+         notices: mpsc::UnboundedSender<UsageNotice>,
+-    ) -> Option<Self> {
+-        let window = cfg.context_window?;
+-        let threshold = cfg.resolve_mid_turn_compact_threshold()?;
+-        if !cfg.resolve_compact_enabled() {
+-            return None;
+-        }
+-        Some(Self {
++    ) -> Self {
++        let window = cfg.context_window.unwrap_or(0);
++        let threshold = cfg.resolve_mid_turn_compact_threshold()
++            .filter(|_| window > 0 && cfg.resolve_compact_enabled());
++        Self {
+             client,
+             model,
+             anthropic_native,
+             window,
+-            trigger: (window as f64 * threshold).round() as u64,
++            trigger: threshold.map_or(u64::MAX, |t| (window as f64 * t).round() as u64),
+             keep_recent: cfg.resolve_keep_recent_tokens().min(window / 3),
+             initial_summary,
+             notices,
+             progress: Arc::default(),
+-        })
++        }
++    }
++
++    pub(super) async fn retained_tools(&self) -> Vec<Message> {
++        let progress = self.progress.lock().await;
++        let skip = progress.cut.saturating_sub(progress.first_tool);
++        progress.tools.iter().skip(skip).map(|m| (**m).clone())
++            .chain(progress.latest.iter().cloned()).collect()
+     }
+
+     pub(super) async fn completed_summary(&self) -> Option<(usize, String)> {
+@@ -104,7 +114,7 @@ impl AgentHook for LiveCompaction {
+     ) -> CompletionCallAction {
+         let mut progress = self.progress.lock().await;
+         if event.turn == 1 {
+-            *progress = Progress::default();
++            *progress = Progress { first_tool: event.history.len() + 1, ..Default::default() };
+             if let Some(ref prev) = self.initial_summary
+                 && event
+                     .history
+@@ -116,6 +126,13 @@ impl AgentHook for LiveCompaction {
+                 progress.summary = Some(prev.clone());
+             }
+         }
++        if is_tool_result(event.prompt) {
++            let start = progress.first_tool + progress.tools.len();
++            if let Some(new) = event.history.get(start..) {
++                progress.tools.extend_from_slice(new);
++                progress.latest = Some(event.prompt.clone());
++            }
++        }
+         if progress.input_tokens >= self.trigger && event.history.len() > progress.cut {
+             let mut kept = summarize_message(event.prompt).estimated_tokens;
+             let mut cut = event.history.len();
+@@ -138,6 +155,7 @@ impl AgentHook for LiveCompaction {
+                 if removed >= self.keep_recent / 2 {
+                     progress.attempted_cut = cut;
+                     self.notice(progress.input_tokens, "compacting");
++                    let previous = progress.summary.as_deref().map_or(0, Session::estimate_tokens);
+                     match self
+                         .client
+                         .compress_messages(
+@@ -150,12 +168,8 @@ impl AgentHook for LiveCompaction {
+                     {
+                         Ok(summary)
+                             if !summary.trim().is_empty()
+-                                && Session::estimate_tokens(&summary) < removed =>
++                                && shrinks(previous, removed, Session::estimate_tokens(&summary)) =>
+                         {
+-                            let previous = progress
+-                                .summary
+-                                .as_deref()
+-                                .map_or(0, Session::estimate_tokens);
+                             let estimated = progress
+                                 .input_tokens
+                                 .saturating_sub(removed.saturating_add(previous))
+@@ -177,8 +191,23 @@ impl AgentHook for LiveCompaction {
              }
          }
 
@@ -328,7 +513,7 @@ index 971ee22..1a761bb 100644
          }
          let Some(summary) = &progress.summary else {
              return CompletionCallAction::Continue;
-@@ -190,7 +205,7 @@ impl AgentHook for LiveCompaction {
+@@ -190,7 +219,7 @@ impl AgentHook for LiveCompaction {
              "{ACP_RECAP_HEADER}\n{summary}"
          )));
          let history = std::iter::once(recap).chain(suffix.iter().cloned());
@@ -337,11 +522,61 @@ index 971ee22..1a761bb 100644
      }
  }
 
+@@ -248,3 +277,14 @@ pub(super) fn summarize_message(message: &Message) -> SessionMessage {
+         media: Vec::new(),
+     }
+ }
++
++fn shrinks(previous: u64, removed: u64, replacement: u64) -> bool {
++    replacement < previous.saturating_add(removed)
++}
++
++#[cfg(test)]
++#[test]
++fn rolling_merge_accounts_for_previous_recap() {
++    assert!(shrinks(8000, 4000, 9000));
++    assert!(!shrinks(8000, 4000, 12000));
++}
 diff --git a/src/extras/acp/mod.rs b/src/extras/acp/mod.rs
-index 4980cd4..2c0f2bb 100644
+index 4980cd4..4018e94 100644
 --- a/src/extras/acp/mod.rs
 +++ b/src/extras/acp/mod.rs
-@@ -1048,6 +1048,7 @@ async fn handle_prompt(
+@@ -74,7 +74,10 @@ struct TurnStart {
+     cancel_rx: oneshot::Receiver<()>,
+ }
+
++use crate::agent::tools::session_work::{Work, INTERRUPTED};
++
+ struct SessionState {
++    work: Option<Arc<Work>>,
+     messages: Vec<Message>,
+     transcript: Vec<TranscriptEntry>,
+     cwd: PathBuf,
+@@ -122,6 +125,7 @@ impl SessionState {
+             permission: None,
+             calibrated_tokens: 0,
+             calibrated_msg_count: 0,
++            work: None,
+             last_compaction_tokens: 0,
+             slow_prefills: 0,
+             turns_since_compaction: EARLY_COOLDOWN_TURNS,
+@@ -204,6 +208,7 @@ impl SessionState {
+         if pending.id != turn_id {
+             return;
+         }
++        if let Some(work) = self.work.take() { work.close(); }
+         self.pending = None;
+         self.cancel_tx = None;
+         match response.filter(|r| !r.is_empty()) {
+@@ -243,6 +248,7 @@ impl SessionState {
+     /// Ask the in-flight turn to stop. Returns whether one was running: a
+     /// finished turn's receiver is gone, so `send` fails and nothing happens.
+     fn cancel(&mut self) -> bool {
++        if let Some(work) = &self.work { work.close(); }
+         self.cancel_tx.take().is_some_and(|tx| tx.send(()).is_ok())
+     }
+
+@@ -1048,6 +1054,7 @@ async fn handle_prompt(
              ));
          }
      };
@@ -349,7 +584,7 @@ index 4980cd4..2c0f2bb 100644
      let permission = sess.permission_checker(|| build_acp_checker(&state));
      #[cfg(feature = "mcp")]
      let mcp_manager = sess.mcp_manager.clone();
-@@ -1062,6 +1063,7 @@ async fn handle_prompt(
+@@ -1062,6 +1069,7 @@ async fn handle_prompt(
              run_prompt(
                  &state,
                  &prompt_text,
@@ -357,7 +592,7 @@ index 4980cd4..2c0f2bb 100644
                  history,
                  session_id,
                  turn_id,
-@@ -1126,6 +1128,7 @@ impl LoopWatch {
+@@ -1126,6 +1134,7 @@ impl LoopWatch {
  async fn run_prompt(
      state: &AcpState,
      prompt_text: &str,
@@ -365,7 +600,7 @@ index 4980cd4..2c0f2bb 100644
      history: Vec<Message>,
      session_id: SessionId,
      turn_id: u64,
-@@ -1180,9 +1183,12 @@ async fn run_prompt(
+@@ -1180,9 +1189,22 @@ async fn run_prompt(
      let temperature = crate::config::resolve_temperature(&state.cli, &state.cfg, &model_str);
      let extra_body = crate::config::resolve_extra_body(&state.cfg, &model_str);
      #[cfg(feature = "mcp")]
@@ -374,13 +609,50 @@ index 4980cd4..2c0f2bb 100644
      #[cfg(not(feature = "mcp"))]
 -    let turn_cli = state.cli.clone();
 +    let mut turn_cli = state.cli.clone();
-+    turn_cli.work = Some(crate::agent::tools::session_work::Work::new(
-+        session_id.to_string(), cwd, prompt_text.to_owned(),
-+    ));
++    let work = Work::new(session_id.to_string(), cwd, prompt_text.to_owned());
++    turn_cli.work = Some(work.clone());
++    {
++        let mut sessions = state.sessions.lock().await;
++        if let Some(sess) = sessions.get_mut(&session_id)
++            && sess.pending.is_some_and(|p| p.id == turn_id)
++            && sess.cancel_tx.is_some()
++        {
++            sess.work = Some(work.clone());
++        } else {
++            work.close();
++        }
++    }
      // ACP's default preamble is the concise one, so only an explicit non-off level switches it.
      let reasoning = state.cfg.resolve_reasoning();
      let (compaction_tx, mut compaction_rx) = tokio::sync::mpsc::unbounded_channel();
-@@ -1368,7 +1374,9 @@ async fn run_prompt(
+@@ -1218,10 +1240,7 @@ async fn run_prompt(
+         },
+         |builder| {
+             let builder = builder.add_hook(InvalidToolRecovery::new());
+-            match compaction.clone() {
+-                Some(hook) => builder.add_hook(hook),
+-                None => builder,
+-            }
++            builder.add_hook(compaction.clone())
+         },
+     )
+     .await;
+@@ -1270,12 +1289,13 @@ async fn run_prompt(
+     // must not be polled again.
+     let mut cancel_closed = false;
+
++    let mut failed = false;
+     let mut compaction_open = true;
+     loop {
+         let event = tokio::select! {
+             // `session/cancel` from the client (or the session being closed).
+             // Per the protocol the turn ends with the `cancelled` stop reason,
+-            // and the partial response is not recorded in the history. Only an
++            // and completed tool pairs stay in the history. Only an
+             // explicit `Ok(())` cancels: a dropped sender is not a request.
+             res = &mut cancel_rx, if !cancel_closed => {
+                 match res {
+@@ -1368,7 +1388,9 @@ async fn run_prompt(
                  // A model stuck repeating one call burns its turn limit and loses the
                  // whole turn. Stop it and continue once or twice with a short map of
                  // what it already examined, in a context without the loop.
@@ -391,7 +663,74 @@ index 4980cd4..2c0f2bb 100644
                      && restarts < 2
                  {
                      restarts += 1;
-@@ -1702,9 +1710,9 @@ async fn finish_turn_with_metrics(
+@@ -1540,36 +1562,27 @@ async fn run_prompt(
+                 // Keep the user's prompt and any partial streamed output in
+                 // session history so a follow-up "continue" still knows what was asked.
+                 abort.abort();
+-                let partial = errored_response(&final_response, &err);
+-                finish_turn(state, &session_id, turn_id, Some(&partial)).await;
+-                restore_usage_after_abort(state, &cx, &session_id, published_live_tokens).await;
+-                let _ = responder.respond(PromptResponse::new(StopReason::Refusal));
+-                return Ok(());
++                final_response = errored_response(&final_response, &err);
++                failed = true;
++                break;
+             }
+         }
+     }
+
++    let saved = work.close();
+     if cancelled {
+-        // The user stopped the turn, not the conversation: keep the prompt and
+-        // whatever was already streamed, marked as interrupted, so the next
+-        // message still sees what was asked.
+-        let partial = interrupted_response(&final_response);
+-        finish_turn(state, &session_id, turn_id, Some(&partial)).await;
+-        restore_usage_after_abort(state, &cx, &session_id, published_live_tokens).await;
+-        let _ = responder.respond(PromptResponse::new(StopReason::Cancelled));
+-        return Ok(());
+-    }
+-
+-    let completed_summary = match compaction {
+-        Some(hook) => hook.completed_summary().await,
+-        None => None,
+-    };
+-    // Record the answer (or roll the prompt back if there was none) before
+-    // responding, so a follow-up prompt never races the bookkeeping.
+-    // A turn that compacted mid-run is already summarised: its tool output stays out.
+-    if completed_summary.is_none()
+-        && let Some(sess) = state.sessions.lock().await.get_mut(&session_id)
+-    {
++        final_response = interrupted_response(&final_response);
++        final_response.push_str(" Consult session_recall and verify changes before resuming.");
++    } else if final_response.trim().is_empty() && saved {
++        final_response = INTERRUPTED.to_owned();
++        failed = true;
++    }
++    let completed_summary = compaction.completed_summary().await;
++    if cancelled || failed { last_input_tokens = 0; }
++    if cancelled || failed || completed_summary.is_some() {
++        turn_messages = compaction.retained_tools().await;
++    }
++    if let Some(sess) = state.sessions.lock().await.get_mut(&session_id) {
+         sess.record_turn(turn_id, turn_messages);
+     }
+     finish_turn_with_metrics(
+@@ -1582,6 +1595,13 @@ async fn run_prompt(
+     )
+     .await;
+
++    if cancelled || failed {
++        restore_usage_after_abort(state, &cx, &session_id, published_live_tokens).await;
++        let reason = if cancelled { StopReason::Cancelled } else { StopReason::Refusal };
++        let _ = responder.respond(PromptResponse::new(reason));
++        return Ok(());
++    }
++
+     if last_input_tokens > 0 {
+         let mut sessions = state.sessions.lock().await;
+         if let Some(sess) = sessions.get_mut(&session_id) {
+@@ -1702,9 +1722,9 @@ async fn finish_turn_with_metrics(
      }
  }
 
@@ -403,7 +742,7 @@ index 4980cd4..2c0f2bb 100644
 
  fn message_plain_text(msg: &Message) -> String {
      match msg {
-@@ -1956,7 +1964,9 @@ async fn maybe_compact_acp(
+@@ -1956,7 +1976,9 @@ async fn maybe_compact_acp(
          )
          .await
      {
@@ -414,7 +753,7 @@ index 4980cd4..2c0f2bb 100644
          Ok(_) => {
              send_usage(cx, session_id, effective, context_window, "measured");
              return;
-@@ -2009,12 +2019,18 @@ fn persist_session(state: &AcpState, session_id: &SessionId, sess: &SessionState
+@@ -2009,12 +2031,18 @@ fn persist_session(state: &AcpState, session_id: &SessionId, sess: &SessionState
      );
      stored.id = id.as_str().into();
      stored.working_dir = sess.cwd.to_string_lossy().as_ref().into();
@@ -425,7 +764,7 @@ index 4980cd4..2c0f2bb 100644
 -        stored.created_at = prev.created_at;
 -        stored.name = prev.name;
 +    match crate::session::storage::load_exact(&id) {
-+        Ok(Some(prev)) if prev.working_dir == stored.working_dir => {
++        Ok(Some(prev)) if std::path::Path::new(prev.working_dir.as_str()) == sess.cwd => {
 +            stored.created_at = prev.created_at;
 +            stored.name = prev.name;
 +            stored.work_plan = prev.work_plan;
@@ -439,7 +778,34 @@ index 4980cd4..2c0f2bb 100644
      }
      if stored.name.is_empty()
          && let Some((_, first)) = sess.transcript.iter().find(|(r, _)| *r == MessageRole::User)
-@@ -2244,14 +2260,17 @@ async fn handle_load_session(
+@@ -2054,7 +2082,7 @@ fn persist_session(state: &AcpState, session_id: &SessionId, sess: &SessionState
+
+ /// The saved model-side history of `id`, only when it still matches the
+ /// stored transcript of `turns` entries (otherwise the text history is used).
+-fn load_run_state(id: &str, turns: usize) -> Option<Vec<Message>> {
++fn load_run_state(id: &str, transcript: &[TranscriptEntry]) -> Option<Vec<Message>> {
+     #[derive(serde::Deserialize)]
+     struct RunState {
+         turns: usize,
+@@ -2062,7 +2090,16 @@ fn load_run_state(id: &str, turns: usize) -> Option<Vec<Message>> {
+     }
+     let path = crate::session::storage::run_state_path(id).ok()?;
+     let state: RunState = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+-    (state.turns == turns).then_some(state.messages)
++    let tail = transcript.get(state.turns..)?;
++    let mut messages = state.messages;
++    // Explicit checkpoints can outlive the process. Replay only complete
++    // provisional pairs after the last committed model history.
++    for pair in tail.chunks(2) {
++        let [(MessageRole::User, prompt), (MessageRole::Assistant, marker)] = pair else { return None };
++        if marker != INTERRUPTED { return None; }
++        messages.extend([Message::user(prompt.clone()), Message::assistant(marker.clone())]);
++    }
++    Some(messages)
+ }
+
+ // --- Permission ---
+@@ -2244,14 +2281,17 @@ async fn handle_load_session(
      {
          let sessions = state.sessions.lock().await;
          if let Some(sess) = sessions.get(&session_id) {
@@ -459,7 +825,7 @@ index 4980cd4..2c0f2bb 100644
          Err(e) => {
              return responder.respond_with_error(agent_client_protocol::Error::new(
                  -32603,
-@@ -2263,6 +2282,9 @@ async fn handle_load_session(
+@@ -2263,6 +2303,9 @@ async fn handle_load_session(
          return responder.respond_with_error(session_not_found(&session_id));
      };
 
@@ -469,8 +835,48 @@ index 4980cd4..2c0f2bb 100644
      let transcript = transcript_from_session(&stored);
      replay_transcript(&cx, &session_id, &transcript);
 
+@@ -2271,7 +2314,7 @@ async fn handle_load_session(
+
+     #[cfg(feature = "mcp")]
+     let mut session_state = SessionState::new(
+-        load_run_state(&id, transcript.len())
++        load_run_state(&id, &transcript)
+             .unwrap_or_else(|| crate::agent::runner::convert_history(&stored)),
+         transcript,
+         req.cwd.clone(),
+@@ -2283,7 +2326,7 @@ async fn handle_load_session(
+     }
+     #[cfg(not(feature = "mcp"))]
+     let mut session_state = SessionState::new(
+-        load_run_state(&id, transcript.len())
++        load_run_state(&id, &transcript)
+             .unwrap_or_else(|| crate::agent::runner::convert_history(&stored)),
+         transcript,
+         req.cwd.clone(),
+@@ -2571,7 +2614,7 @@ mod tests {
+         let history = vec![Message::user("fix it"), Message::assistant("Fixed.")];
+         let json = serde_json::to_string(&history).unwrap();
+         assert_eq!(serde_json::from_str::<Vec<Message>>(&json).unwrap(), history);
+-        assert!(load_run_state("no-such-session-id", 0).is_none());
++        assert!(load_run_state("no-such-session-id", &[]).is_none());
+     }
+
+     #[test]
+diff --git a/src/permission/checker.rs b/src/permission/checker.rs
+index 87f8ada..bb9f78b 100644
+--- a/src/permission/checker.rs
++++ b/src/permission/checker.rs
+@@ -236,7 +236,7 @@ impl PermissionChecker {
+     }
+
+     fn is_read_tool(&self, tool: &str) -> bool {
+-        matches!(tool, "read" | "grep" | "find_files" | "list_dir" | "task")
++        matches!(tool, "read" | "grep" | "find_files" | "list_dir" | "task" | "session_recall")
+     }
+
+     fn resolve_check_action(&self, tool: &str, matched: &SmallVec<[Action; 4]>) -> Action {
 diff --git a/src/provider.rs b/src/provider.rs
-index d32dbc6..c8eaa29 100644
+index d32dbc6..9e5138c 100644
 --- a/src/provider.rs
 +++ b/src/provider.rs
 @@ -770,7 +770,6 @@ async fn run_summarizer(model: DynModel<Completion>, prompt: String) -> anyhow::
@@ -481,6 +887,16 @@ index d32dbc6..c8eaa29 100644
          .reasoning(crate::config::types::ReasoningLevel::Off.to_rig())
          .on_unsupported(rig::completion::OnUnsupported::Ignore)
          .build();
+@@ -798,6 +797,9 @@ async fn run_summarizer(model: DynModel<Completion>, prompt: String) -> anyhow::
+                 StreamEvent::Text { text, .. },
+             ))) => response.push_str(&text),
+             Ok(rig::agent::MultiTurnStreamItem::FinalResponse(res)) => {
++                if res.completion_calls.iter().any(|c| c.finish_reason == Some(rig::completion::FinishReason::Length)) {
++                    anyhow::bail!("Incomplete summary: provider output exhausted");
++                }
+                 response = res.output().to_string();
+                 break;
+             }
 diff --git a/src/session/mod.rs b/src/session/mod.rs
 index e6b7225..9b72c3f 100644
 --- a/src/session/mod.rs

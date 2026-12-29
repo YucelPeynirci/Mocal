@@ -151,7 +151,7 @@ api_style = "completions"
                 process.terminate()
                 process.wait(timeout=5)
 
-        if compact and not cancel:
+        if compact:
             with subprocess.Popen(
                 [binary, "--acp", "--guarded"], cwd=root / "project", env=env,
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
@@ -170,6 +170,7 @@ api_style = "completions"
                     assert replies.get(timeout=8)["result"]["stopReason"] == "end_turn"
                     request = json.dumps(calls.get(timeout=2)[2])
                     assert "Verified older file" in request and "Read the fixture." in request
+                    assert "RECENT_FILE_EVIDENCE" in request
                     assert "OLDER_FILE_EVIDENCE" not in request
                     print("reloaded compacted history with original request")
                 finally:

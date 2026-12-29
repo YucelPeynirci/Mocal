@@ -22,9 +22,17 @@ class Provider(BaseHTTPRequestHandler):
             guidance.set()
         delta = {"role": "assistant"}
         stop = "stop"
+        if not summary and messages[-1]["role"] == "user" and "Resume" in str(messages[-1]):
+            resumed.extend(messages)
+        if not summary and truncated.is_set():
+            recovery[:] = messages
         if summary:
             summaries.append((req.get("max_tokens"), req.get("max_completion_tokens")))
-            delta["content"] = "Recovered work. Use session_recall."
+            if truncated.is_set():
+                stop = "length"
+                delta["content"] = "INVALID_RECAP"
+            else:
+                delta["content"] = "Recovered work. Use session_recall."
         else:
             if messages[-1]["role"] == "tool":
                 results.append(str(messages[-1]["content"]))
@@ -65,7 +73,13 @@ class Agent:
     def read(self):
         for line in self.p.stdout:
             msg = json.loads(line)
-            if "id" in msg:
+            if msg.get("method") == "session/request_permission":
+                assert "session_note" in str(msg["params"]), msg
+                pick = next(o for o in msg["params"]["options"] if o["kind"] == "allow_once")
+                outcome = {"outcome": "selected", "optionId": pick["optionId"]}
+                self.p.stdin.write(json.dumps(dict(jsonrpc="2.0", id=msg["id"], result={"outcome": outcome})) + "\n")
+                self.p.stdin.flush()
+            elif "id" in msg:
                 self.replies.put(msg)
 
     def call(self, method, params, wait=True, error=False):
@@ -82,7 +96,7 @@ class Agent:
         if sid:
             self.call("session/load", dict(params, sessionId=sid), error=error)
             return sid
-        return self.call("session/new", params)["sessionId"]
+        return self.call("session/new", dict(params, cwd=str(self.cwd) + "/"))["sessionId"]
 
     def prompt(self, sid, text, steps):
         actions[:] = steps
@@ -99,6 +113,8 @@ class Agent:
         self.p.wait(timeout=5)
 
 
+resumed, recovery = [], []
+truncated = threading.Event()
 guidance = threading.Event()
 binary = str(Path(sys.argv[1]).resolve())
 count = int(sys.argv[2]) if len(sys.argv) > 2 else 12
@@ -134,6 +150,7 @@ api_style = "completions"
     agent = Agent(folder)
     try:
         sid = agent.session()
+        agent.prompt(sid, "Inspect", [("read", {"path": "sample"})])
         crash.set()
         agent.prompt(sid, "ORIGINAL-GOAL", [plan, note])
         assert checkpoint.wait(12), results
@@ -147,8 +164,17 @@ api_style = "completions"
         agent.session(sid)
         out = agent.prompt(sid, "Resume", [recall, ("session_recall", {"query": "build"})])
         assert "PHASE-CHECK" in out[0] and "VERIFIED-TEST-42" in out[1], out
+        assert any(m.get("tool_calls") for m in resumed), "missing tool call after crash"
+        assert any(m["role"] == "tool" and "REPEATED_CONTENT" in str(m) for m in resumed)
         other = agent.session()
         assert "0 matches" in agent.prompt(other, "New conversation", [recall])[0]
+        truncated.set()
+        before = len(summaries)
+        agent.prompt(other, "Check summary failure", [("read", {"path": "sample"})] * 3)
+        assert len(summaries) > before and "INVALID_RECAP" not in str(recovery)
+        assert len([m for m in recovery if m["role"] == "tool" and "REPEATED_CONTENT" in str(m)]) == 3
+        truncated.clear()
+        guidance.clear()
         out = agent.prompt(sid, "Recheck", [("read", {"path": "sample"})] * count + [recall])
         assert all("REPEATED_CONTENT" in result for result in out[:-1]), out[:2]
         assert "PHASE-CHECK" in out[-1], out[-1]
