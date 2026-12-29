@@ -24,6 +24,21 @@ final class MarkdownTests: XCTestCase {
         XCTAssertEqual(b[0].rows.map { $0.map { String($0.characters) } }, [["a", "b"], ["1", "2"]])
     }
 
+    func testEmptyTableCellsAndRows() {
+        let source = "|  | b |  |\n|---|---|---|\n| | | |\n| 1 | | 3 |\n| | x | |\n| | | |"
+        let rows = Markdown.parse(source).first?.rows.map { $0.map { String($0.characters) } }
+        XCTAssertEqual(rows, [["", "b", ""], ["", "", ""], ["1", "", "3"], ["", "x", ""], ["", "", ""]])
+        XCTAssertEqual(Markdown.attributed(source).string, "\tb\t\n\t\t\n1\t\t3\n\tx\t\n\t\t")
+        XCTAssertEqual(Markdown.parse("| | |\n|---|---|\n| | |").first?.rows.count, 2)
+        XCTAssertEqual(Markdown.parse("| | |\n|---|---|\n|1|2|").first?.rows.count, 2)
+    }
+
+    func testEmptyRowSyntaxOutsideTablesIsPreserved() {
+        XCTAssertEqual(plain(Markdown.parse("```\n| | |\n```")[0]), "| | |")
+        XCTAssertEqual(plain(Markdown.parse("| | |")[0]), "| | |")
+        XCTAssertEqual(plain(Markdown.parse("\u{e000}")[0]), "\u{e000}")
+    }
+
     func testHalfWrittenMarkupStaysStableWhileStreaming() {
         let full = "Intro **bold text** then `code` and\n\n```py\nprint(1)\nprint(2)\n```\n\n- a\n- b"
         for n in 0...full.count {                                  // every prefix of the stream parses

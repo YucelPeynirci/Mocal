@@ -32,11 +32,18 @@ enum Markdown {
     }
 
     static func parse(_ source: String) -> [MDBlock] {
-        guard var text = try? AttributedString(markdown: source, options: .init(
+        // Foundation emits no runs for a completely empty row, including a
+        // final row with no following row index. Give pipe-only lines one run.
+        let marker = source.contains("\u{e000}") ? UUID().uuidString : "\u{e000}"
+        let input = source.contains("|") ? source.replacingOccurrences(
+            of: #"(?m)^([ \t]*\|)(?=[ \t|]*\|[ \t]*\r?$)"#,
+            with: "$1" + marker, options: .regularExpression) : source
+        guard var text = try? AttributedString(markdown: input, options: .init(
             allowsExtendedAttributes: false, interpretedSyntax: .full,
             failurePolicy: .returnPartiallyParsedIfPossible))
         else { return [MDBlock(id: 0, kind: .paragraph, text: AttributedString(source))] }
         sanitize(&text)
+        let marked = input != source
 
         var blocks: [MDBlock] = []
         var seenItems = Set<Int>()
@@ -46,23 +53,33 @@ enum Markdown {
             blocks.append(MDBlock(id: blocks.count, kind: kind, text: piece))
             currentKey = key
         }
-        var tableID: Int?, rowID: Int?
+        var tableID: Int?
         for run in text.runs {
-            let piece = AttributedString(text[run.range])
+            var piece = AttributedString(text[run.range])
+            if marked {
+                let plain = String(piece.characters).replacingOccurrences(of: marker, with: "")
+                piece = AttributedString(plain, attributes: run.attributes)
+            }
             let comps = run.presentationIntent?.components ?? []
             guard let inner = comps.first else { append(.paragraph, key: -1, piece); continue }
-            if case .tableCell(let column) = inner.kind, let table = comps.last, comps.count >= 3 {
-                let row = comps[1].identity
-                if tableID != table.identity {
-                    blocks.append(MDBlock(id: blocks.count, kind: .table)); tableID = table.identity; rowID = nil
+            if case .tableCell(let column) = inner.kind, comps.count >= 3,
+               case .table(let columns) = comps[2].kind, columns.indices.contains(column) {
+                let table = comps[2].identity
+                if tableID != table {
+                    blocks.append(MDBlock(id: blocks.count, kind: .table))
+                    tableID = table
                 }
-                if rowID != row { blocks[blocks.count - 1].rows.append([]); rowID = row }
+                let row: Int
+                switch comps[1].kind {
+                case .tableHeaderRow: row = 0
+                case .tableRow(let index): row = index
+                default: continue
+                }
                 let block = blocks.count - 1
-                let index = blocks[block].rows.count - 1
-                while blocks[block].rows[index].count <= column {
-                    blocks[block].rows[index].append(AttributedString())
+                while blocks[block].rows.count <= row {
+                    blocks[block].rows.append(Array(repeating: AttributedString(), count: columns.count))
                 }
-                blocks[block].rows[index][column] += piece
+                blocks[block].rows[row][column] += piece
                 currentKey = -2
                 continue
             }
