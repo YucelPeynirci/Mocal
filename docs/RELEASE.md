@@ -234,3 +234,15 @@ microMLX pinned to `555783d` (38/38 unit tests), ZeroStack pinned to `fe51d38` w
   - Non-consecutive n-gram repetition loop breaker with widened thresholds (`32` tokens / `6x` in `1024` for output, `24` tokens / `4x` in `512` for thinking) so repeated file paths inside `<tool_call>` commands never truncate mid-tag.
 - **Packaged live verification:** Bundled `Mocal.app/Contents/Helpers/micromlx` reached `/health` in `11.52s` (`256` expert slots, `mlx=0.33.0`) and completed a 6x repeated-path prompt in `6.18s` (`finish_reason=stop`, `6/6` path occurrences, `LIVE_OK`).
 - **Not tested:** clean non-admin Mac, physical 8 GiB Mac, macOS 14/15/26 runtime, notarization.
+
+## v0.0.34 pre-release evidence
+
+microMLX pinned to `555783d` with patches `0001-0003` (40/40 unit tests), ZeroStack pinned to `fe51d38` with patches `0001-0013` (scripted ACP tests `context_e2e.py`, `acp_live_context.py`, `acp_work.py`, `acp_keepalive.py` pass), Swift tests (76 run, 9 skipped, 0 failures), `audit-app.py` strict passes (`14.0`), no build-machine path in the binaries, `codesign --verify --deep --strict` passes, `Mocal.zip` SHA-256 `4ad2887d53c399a6c9fa547915a08c13fb89bbfc5d32cab5fed7834deb4c3f54`. The detached update signature verifies with the bundled key. Install and reinstall pass in an empty home folder with the stock PATH.
+
+- **Machine & conditions:** `Mac18,5` (Apple M6, 32 GiB), macOS 27.2.1, AC power, Low Power Mode **on**, live desktop session, `Qwen4-35B-A3B-oQ3e-mtp`, model on the internal SSD. Expert slots no longer exist.
+- **Engine:** experts are read in place from the model file and kept by the macOS file cache. The first start rewrites the model files once. Measurements are in [microMLX](MICROMLX.md).
+- **Long coding session:** not finished at release time. The six-stage session with the packaged binaries was still in stage 1 when this version was published. An earlier attempt with the same sources passed the stage 1 checks after about 20 minutes, with a footprint of about 4–4.7 GiB, no swap growth and normal memory pressure, and was stopped by hand in stage 2.
+- **Known behavior:** reasoning levels are guidance, not token limits. In one long-test turn at Low the model thought for more than six minutes about a small script before acting. The text was varied, so the repetition breaker did not apply. Removing ZeroStack's "think step-by-step" line from the system prompt did not help: with a 2,500-token test limit, 1 of 7 replies reached the limit with the line and 1 of 7 without it, so the line stays.
+- **First signed release:** v0.0.33 and older have no update key, so they need the install command once.
+- **After going back to an older version,** that version downloads the model again, because the rewritten files differ from its manifest.
+- **Not tested:** clean non-admin Mac, Macs with less than 32 GiB, macOS 14/15/26 runtime, notarization, an in-app update from one signed release to the next.

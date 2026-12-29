@@ -21,10 +21,12 @@
 curl -fsSL --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/YucelPeynirci/Mocal/main/install-latest.sh | /bin/sh
 ```
 
-Launch **Mocal** from `~/Applications/Mocal.app` (or run `open ~/Applications/Mocal.app`). Mocal checks for updates in-app. In-app installation requires a trusted signing key in the installed build and a signed update. You can also close Mocal and rerun the command above to update.
+Launch **Mocal** from `~/Applications/Mocal.app` (or run `open ~/Applications/Mocal.app`).
+
+**Updating:** v0.0.34 is the first release that can install signed updates from inside the app. If you have v0.0.33 or older, close Mocal and run the command above once; later updates install from the app.
 
 - **Self-contained & non-admin:** Uses only built-in macOS tools, verifies the archive SHA-256 and bundle signature, and installs into your home directory. All runtime dependencies are bundled.
-- **Disk & platform notes:** ~29 GiB free disk space is needed for the default model. Current pre-releases use ad-hoc signing without Apple notarization; runtime testing covers macOS 27.2.1. See [Releases](https://github.com/YucelPeynirci/Mocal/releases) and [Verification Notes](docs/RELEASE.md).
+- **Disk & platform notes:** The default model is a 28.7 GiB download. Keep about 35 GiB free: on the first start Mocal rewrites the model files one at a time so the GPU can read them directly, which needs about 6 GiB of temporary space. Current pre-releases use ad-hoc signing without Apple notarization; runtime testing covers macOS 27.2.1. See [Releases](https://github.com/YucelPeynirci/Mocal/releases) and [Verification Notes](docs/RELEASE.md).
 
 ---
 
@@ -43,8 +45,8 @@ Launch **Mocal** from `~/Applications/Mocal.app` (or run `open ~/Applications/Mo
 - **Background downloads & per-chat models:** Download optional models in the background while you keep working, then pick any downloaded model per chat from the composer. Mocal checks memory readiness and switches the shared engine automatically on send.
 
 ### Adaptive memory, context & SSD cache
-- **Live memory adaptation:** Instead of fixed RAM tiers or silently downgrading quantization, **microMLX** on MLX responds to live macOS memory pressure and available headroom—model experts are read in place from the model file, so macOS keeps them in otherwise unused RAM and takes that RAM back when other apps need it.
-- **Auto context compaction:** Context defaults to **Auto** (with `32K`–`512K` and `Maximum` options). Auto compacts early only when context growth itself slows repeated uncached prefills, without false triggers when other apps use your GPU or memory.
+- **Live memory adaptation:** Instead of fixed RAM tiers or silently downgrading quantization, **microMLX** on MLX reads the model's experts directly from the model file. macOS keeps recently used experts in otherwise unused RAM and takes that RAM back when other apps need it, without writing them to swap.
+- **Auto context compaction:** Context defaults to **Auto** (with `32K`–`512K` and `Maximum` options). Auto shortens the history early only when rereading it has cost more time than compacting would.
 - **Configurable SSD KV cache:** Reusable prompt prefixes are cached on SSD so long chats stay responsive. Adjust the cache limit (default **20 GiB**), inspect live usage, or clear the cache in **Settings → Cache & Storage**.
 
 ---
@@ -62,7 +64,9 @@ Launch **Mocal** from `~/Applications/Mocal.app` (or run `open ~/Applications/Mo
 
 One shared **microMLX + MLX** process (pure Rust + thin C++ MLX FFI bridge) serves independent **ZeroStack** agent sessions across all open tabs, reusing prompt prefixes on SSD. The agent can read the same file again whenever needed.
 
-- **Real-model verification (`Qwen4-35B-A3B-oQ3e-mtp`):** On a 32 GiB `Mac18,5` (macOS 27.2.1, AC power, Low Power Mode on), microMLX starts in ~0.6–1.8 s with a 3.1–3.3 GiB footprint (experts stay in reclaimable file cache), reuses prompt prefixes across turns from RAM/SSD (`110/175` tokens cached on turn 2), and flushes per-turn `telemetry.jsonl` for Auto context compaction. ([Architecture & benchmarks](docs/MICROMLX.md))
+- **Memory:** On a 32 GiB `Mac18,5` (macOS 27.2.1, AC power, Low Power Mode on), microMLX itself used 3.1–3.3 GiB in short requests and about 4–4.7 GiB in a 20-minute coding session. The experts, up to 13.4 GiB, stay in file cache that macOS can reclaim.
+- **Speed:** On the same Mac, prompts of about 3,400 tokens were read at 402–482 tokens/s and answered at 20–25 tokens/s with the model in file cache. With another app holding 12 GiB, that was 279–294 and 13–14 tokens/s. These are single runs. ([Architecture and measurements](docs/MICROMLX.md))
+- **Auto compaction:** In one session that grew to 32,000 tokens, compaction ran once, cut the history to about 8,000 tokens and kept both facts it was checked for. A turn that had to reread the whole history then took 20.5 s instead of 83.4 s.
 - **Long-horizon investigations:** In a 225K-line repository study, the updated agent completed the investigation in **3 of 3 runs**, where the baseline stalled in **2 of 2** (generated fixes still missed three upstream edge cases). ([Workload & limits](docs/RELEASE.md#v0011-pre-release-evidence-long-investigation-on-a-large-repository))
 
 ---
