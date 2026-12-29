@@ -1,0 +1,105 @@
+diff --git a/src/server.rs b/src/server.rs
+index 42a9ff0..5a27eb0 100644
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -237,6 +237,8 @@ pub struct ChatCompletionRequest {
+
+ #[derive(Serialize)]
+ struct TelemetryRecord {
++    thinking_tokens: usize,
++    longest_decode_step_ms: u64,
+     recomputed_tokens: usize,
+     prefill_ms: f64,
+     decode_tok_s: f64,
+@@ -1317,6 +1319,8 @@ fn handle_job(
+                 flush_telemetry(
+                     telemetry_path,
+                     &TelemetryRecord {
++                        thinking_tokens: 0,
++                        longest_decode_step_ms: 0,
+                         recomputed_tokens: processed,
+                         prefill_ms: prefill_start.elapsed().as_secs_f64() * 1000.0,
+                         decode_tok_s: 0.0,
+@@ -1455,6 +1459,8 @@ fn handle_job(
+
+     let decode_start = Instant::now();
+     let mut last_pressure_check = decode_start;
++    let mut last_step = decode_start;
++    let mut longest_decode_step_ms = 0;
+     let mut completion_tokens = 0usize;
+     let mut in_think = enable_thinking;
+     let mut think_tokens = 0usize;
+@@ -1504,6 +1510,9 @@ fn handle_job(
+             next_id = tokenizer.think_end_id as i32;
+             think_closed_by_loop = true;
+         }
++        let now = Instant::now();
++        longest_decode_step_ms = longest_decode_step_ms.max(now.duration_since(last_step).as_millis() as u64);
++        last_step = now;
+         completion_tokens += 1;
+
+         let next_u32 = next_id as u32;
+@@ -1592,6 +1601,8 @@ fn handle_job(
+                 flush_telemetry(
+                     telemetry_path,
+                     &TelemetryRecord {
++                        thinking_tokens: think_tokens,
++                        longest_decode_step_ms,
+                         recomputed_tokens,
+                         prefill_ms,
+                         decode_tok_s: 0.0,
+@@ -1696,6 +1707,8 @@ fn handle_job(
+     flush_telemetry(
+         telemetry_path,
+         &TelemetryRecord {
++            thinking_tokens: think_tokens,
++            longest_decode_step_ms,
+             recomputed_tokens,
+             prefill_ms,
+             decode_tok_s,
+@@ -1764,6 +1777,8 @@ struct ActiveSlot {
+     recomputed_tokens: usize,
+     prefill_ms: f64,
+     decode_start: Instant,
++    last_step: Instant,
++    longest_decode_step_ms: u64,
+     max_new: usize,
+     temperature: f32,
+     top_p: f32,
+@@ -1885,6 +1900,8 @@ fn admit_generic_slot(
+                 flush_telemetry(
+                     telemetry_path,
+                     &TelemetryRecord {
++                        thinking_tokens: 0,
++                        longest_decode_step_ms: 0,
+                         recomputed_tokens: processed,
+                         prefill_ms: prefill_start.elapsed().as_secs_f64() * 1000.0,
+                         decode_tok_s: 0.0,
+@@ -1931,6 +1948,8 @@ fn admit_generic_slot(
+         recomputed_tokens,
+         prefill_ms: prefill_start.elapsed().as_secs_f64() * 1000.0,
+         decode_start: Instant::now(),
++        last_step: Instant::now(),
++        longest_decode_step_ms: 0,
+         max_new,
+         temperature,
+         top_p,
+@@ -2017,6 +2036,8 @@ fn finish_generic_slot(
+     flush_telemetry(
+         telemetry_path,
+         &TelemetryRecord {
++            thinking_tokens: slot.think_tokens,
++            longest_decode_step_ms: slot.longest_decode_step_ms,
+             recomputed_tokens: slot.recomputed_tokens,
+             prefill_ms: slot.prefill_ms,
+             decode_tok_s,
+@@ -2127,6 +2148,9 @@ fn handle_generic_batch(
+                 next_id = tokenizer.think_end_id as i32;
+                 slot.think_closed_by_loop = true;
+             }
++            let now = Instant::now();
++            slot.longest_decode_step_ms = slot.longest_decode_step_ms.max(now.duration_since(slot.last_step).as_millis() as u64);
++            slot.last_step = now;
+             slot.completion_tokens += 1;
+
+             let next_u32 = next_id as u32;

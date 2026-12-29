@@ -10,7 +10,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
-def check(binary, cancel, compact=False):
+def check(binary, cancel, compact=False, auto=False):
     next_call = threading.Event()
     release = threading.Event()
     calls = Queue()
@@ -48,15 +48,26 @@ def check(binary, cancel, compact=False):
                     "function": {"name": "read", "arguments": json.dumps({"path": path})},
                 }]
             prompt_tokens = (12_000 if compact else 82_000) if finished else 81_000
+            if auto and not finished and not summary:
+                # Model a slow first token, followed by a tool call, well below 80%.
+                prompt_tokens = 12_000
+                release.wait(15.1)
             self.send_response(200)
             self.send_header("content-type", "text/event-stream")
             self.end_headers()
+            if auto and not finished and not summary:
+                frame = {"id": "fixture", "object": "chat.completion.chunk", "model": "stub",
+                         "choices": [{"index": 0, "delta": {"role": "assistant", "content": "Looking."},
+                                      "finish_reason": None}]}
+                self.wfile.write(("data: " + json.dumps(frame) + "\n\n").encode())
             for payload, stop in ((delta, None), ({}, "stop" if finished or summary else "tool_calls")):
                 frame = {"id": "fixture", "object": "chat.completion.chunk", "model": "stub",
                          "choices": [{"index": 0, "delta": payload, "finish_reason": stop}]}
                 if stop:
                     frame["usage"] = {"prompt_tokens": prompt_tokens, "completion_tokens": 12,
                                       "total_tokens": prompt_tokens + 12}
+                    if auto:
+                        frame["usage"]["prompt_tokens_details"] = {"cached_tokens": 7000}
                 try:
                     self.wfile.write(("data: " + json.dumps(frame) + "\n\n").encode())
                 except (BrokenPipeError, ConnectionResetError):
@@ -71,7 +82,7 @@ def check(binary, cancel, compact=False):
         root = Path(tmp)
         for name in ("project", "config", "data"):
             (root / name).mkdir()
-        (root / "project/fixture.txt").write_text("OLDER_FILE_EVIDENCE " * (300 if compact else 1))
+        (root / "project/fixture.txt").write_text("OLDER_FILE_EVIDENCE " * (1500 if auto else 300 if compact else 1))
         (root / "project/recent.txt").write_text("RECENT_FILE_EVIDENCE " * 100)
         live_config = "mid_turn_compact_threshold = 0.8\nkeep_recent_tokens = 128" if compact else ""
         (root / "config/config.toml").write_text(
@@ -80,6 +91,7 @@ model = "stub"
 context_window = 98304
 reserve_tokens = 20304
 compact_enabled = true
+compact_on_slowdown = {str(auto).lower()}
 {live_config}
 enable-exa-mcp = false
 [custom_providers.local]
@@ -123,7 +135,7 @@ api_style = "completions"
                 send(id=3, method="session/prompt", params={
                     "sessionId": sid, "prompt": [{"type": "text", "text": "Read the fixture."}],
                 })
-                assert next_call.wait(8), "next provider request never started"
+                assert next_call.wait(45 if auto else 8), "next provider request never started"
                 assert live.wait(2)
                 if compact:
                     sequence = [calls.get(timeout=2) for _ in range(4)]
@@ -134,6 +146,7 @@ api_style = "completions"
                     continued = json.dumps(sequence[3][2])
                     assert "Verified older file" in continued and "RECENT_FILE_EVIDENCE" in continued
                     assert "OLDER_FILE_EVIDENCE" not in continued
+                    assert continued.count("Read the fixture.") == 1
                 else:
                     assert usage == [81_000], usage
                 if cancel:
@@ -184,3 +197,6 @@ if __name__ == "__main__":
     for cancel_prompt in (False, True):
         check(str(Path(sys.argv[1]).resolve()), cancel_prompt)
         check(str(Path(sys.argv[1]).resolve()), cancel_prompt, compact=True)
+
+    if "--auto" in sys.argv:
+        check(str(Path(sys.argv[1]).resolve()), False, compact=True, auto=True)

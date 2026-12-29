@@ -438,6 +438,11 @@ final class LongHorizonConfigTests: XCTestCase {
         let cfgDir = dataDir.appendingPathComponent("config-low-auto")
         let toml = try String(contentsOf: cfgDir.appendingPathComponent("config.toml"), encoding: .utf8)
         let prompt = try String(contentsOf: cfgDir.appendingPathComponent("mocal.md"), encoding: .utf8)
+        XCTAssertTrue(prompt.contains(ReasoningLevel.low.guidance))
+        XCTAssertEqual(Set(ReasoningLevel.allCases.map(\.guidance)).count, ReasoningLevel.allCases.count)
+        XCTAssertFalse(prompt.contains("blocks repeated reads"))
+        XCTAssertTrue(toml.contains("compact_on_slowdown = true"))
+        XCTAssertTrue(toml.contains("mid_turn_compact_threshold = 0.80"))
         XCTAssertTrue(toml.contains("max_agent_turns = 0"), toml)
         XCTAssertTrue(toml.contains("deny_repeated_reads = false"), toml)
         for tool in ["todo_write", "session_note", "session_recall"] {

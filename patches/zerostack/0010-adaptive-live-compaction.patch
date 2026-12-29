@@ -1,0 +1,280 @@
+diff --git a/src/extras/acp/auto.rs b/src/extras/acp/auto.rs
+new file mode 100644
+index 0000000..1f36685
+--- /dev/null
++++ b/src/extras/acp/auto.rs
+@@ -0,0 +1,86 @@
++use super::{EARLY_MIN_TTFT_MS, EARLY_SLOW_CALLS, LOAD_SPEED_FRACTION_PCT, prefill_rate_tps};
++
++/// Per-run, measured work. A long decode alone is never evidence of an
++/// expensive history. A simultaneous drop in both rates suggests contention.
++#[derive(Default)]
++pub(super) struct AutoCost {
++    pub(super) peak_prefill: f64,
++    peak_decode: f64,
++    slow_calls: u8,
++    processed: u64,
++}
++
++impl AutoCost {
++    pub(super) fn observe(&mut self, fresh: u64, prefill_ms: u64, output: u64, decode_ms: u64) {
++        let decode = (decode_ms >= 1000 && output > 1)
++            .then(|| (output - 1) as f64 * 1000.0 / decode_ms as f64);
++        let fraction = LOAD_SPEED_FRACTION_PCT / 100.0;
++        let stalled = decode.is_some_and(|rate| rate < self.peak_decode * fraction);
++        self.peak_decode = self.peak_decode.max(decode.unwrap_or_default());
++        if stalled {
++            self.reset();
++            return;
++        }
++        let Some(rate) = prefill_rate_tps(fresh, prefill_ms) else {
++            return;
++        };
++        self.peak_prefill = self.peak_prefill.max(rate);
++        if rate < self.peak_prefill * fraction
++            && !decode.is_some_and(|r| r >= self.peak_decode * fraction && self.peak_decode > 0.0)
++        {
++            self.reset();
++            return;
++        }
++        if prefill_ms >= EARLY_MIN_TTFT_MS {
++            self.slow_calls = self.slow_calls.saturating_add(1);
++            self.processed = self.processed.saturating_add(fresh);
++        }
++    }
++
++    pub(super) fn due(&self, keep_recent: u64) -> bool {
++        self.slow_calls >= EARLY_SLOW_CALLS && self.processed >= keep_recent
++    }
++
++    pub(super) fn reset(&mut self) {
++        self.processed = 0;
++        self.slow_calls = 0;
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn cumulative_prefill_in_a_warm_tool_chain() {
++        let mut cost = AutoCost::default();
++        // Measured sequence, including cached prefix hits and long generations.
++        cost.observe(318, 5000, 246, 14000);
++        cost.observe(2907, 25000, 193, 11000);
++        cost.observe(2230, 31000, 1051, 55000);
++        assert!(!cost.due(10000));
++        cost.observe(7766, 91039, 302, 18500);
++        assert!(cost.due(10000));
++        cost.reset();
++        assert!(!cost.due(10000));
++    }
++
++    #[test]
++    fn output_length_load_and_single_stall_do_not_trigger() {
++        let mut cost = AutoCost::default();
++        for _ in 0..10 {
++            cost.observe(34, 1477, 1427, 78000);
++        }
++        cost.observe(202, 5225, 392, 467000);
++        assert!(!cost.due(10000));
++        cost.observe(5000, 5000, 200, 10000);
++        for _ in 0..4 {
++            cost.observe(6000, 60000, 200, 90000);
++        }
++        assert!(!cost.due(10000));
++        for _ in 0..4 {
++            cost.observe(6000, 60000, 0, 0);
++        }
++        assert!(!cost.due(10000));
++    }
++}
+diff --git a/src/extras/acp/compaction.rs b/src/extras/acp/compaction.rs
+index 1da2aa4..5a944d6 100644
+--- a/src/extras/acp/compaction.rs
++++ b/src/extras/acp/compaction.rs
+@@ -37,6 +37,7 @@ pub(super) struct LiveCompaction {
+     anthropic_native: bool,
+     window: u64,
+     trigger: u64,
++    auto: Option<Arc<std::sync::Mutex<super::auto::AutoCost>>>,
+     keep_recent: u64,
+     initial_summary: Option<String>,
+     notices: mpsc::UnboundedSender<UsageNotice>,
+@@ -61,6 +62,11 @@ impl LiveCompaction {
+             anthropic_native,
+             window,
+             trigger: threshold.map_or(u64::MAX, |t| (window as f64 * t).round() as u64),
++            auto: (threshold.is_some() && cfg.resolve_compact_on_slowdown()).then(|| {
++                let mut cost = super::auto::AutoCost::default();
++                cost.peak_prefill = cfg.prefill_baseline_tps.unwrap_or_default();
++                Arc::new(std::sync::Mutex::new(cost))
++            }),
+             keep_recent: cfg.resolve_keep_recent_tokens().min(window / 3),
+             initial_summary,
+             notices,
+@@ -68,6 +74,12 @@ impl LiveCompaction {
+         }
+     }
+
++    pub(super) fn observe(&self, fresh: u64, prefill_ms: u64, output: u64, decode_ms: u64) {
++        if let Some(auto) = &self.auto {
++            auto.lock().unwrap_or_else(|e| e.into_inner()).observe(fresh, prefill_ms, output, decode_ms);
++        }
++    }
++
+     pub(super) async fn retained_tools(&self) -> Vec<Message> {
+         let progress = self.progress.lock().await;
+         let skip = progress.cut.saturating_sub(progress.first_tool);
+@@ -133,7 +145,11 @@ impl AgentHook for LiveCompaction {
+                 progress.latest = Some(event.prompt.clone());
+             }
+         }
+-        if progress.input_tokens >= self.trigger && event.history.len() > progress.cut {
++        let near_limit = progress.input_tokens >= self.trigger;
++        let early = self.auto.as_ref().is_some_and(|auto| {
++            auto.lock().unwrap_or_else(|e| e.into_inner()).due(self.keep_recent)
++        });
++        if (near_limit || early) && event.history.len() > progress.cut {
+             let mut kept = summarize_message(event.prompt).estimated_tokens;
+             let mut cut = event.history.len();
+             while cut > progress.cut && kept < self.keep_recent {
+@@ -147,12 +163,26 @@ impl AgentHook for LiveCompaction {
+                 cut -= 1;
+             }
+             if cut > progress.attempted_cut && cut > progress.cut {
++                // Keep the active user request verbatim, even across multiple
++                // rolling summaries. Count only context that will be removed.
++                let request = progress.first_tool - 1;
+                 let messages: Vec<_> = event.history[progress.cut..cut]
+                     .iter()
+-                    .map(|msg| summarize_message(msg))
++                    .enumerate()
++                    .filter(|(i, _)| progress.cut + i != request)
++                    .map(|(_, msg)| summarize_message(msg))
+                     .collect();
+                 let removed = messages.iter().map(|msg| msg.estimated_tokens).sum::<u64>();
+-                if removed >= self.keep_recent / 2 {
++                // Reserve room for the replacement and require a material gain.
++                // A failed early attempt needs fresh evidence before another try.
++                let minimum = progress.input_tokens.saturating_mul(super::EARLY_MIN_GAIN_PCT);
++                let worthwhile = |gain: u64| gain.saturating_mul(100) >= minimum;
++                if removed >= self.keep_recent / 2
++                    && (near_limit || worthwhile(removed.saturating_sub(1000)))
++                {
++                    if let Some(auto) = &self.auto {
++                        auto.lock().unwrap_or_else(|e| e.into_inner()).reset();
++                    }
+                     progress.attempted_cut = cut;
+                     self.notice(progress.input_tokens, "compacting");
+                     let previous = progress.summary.as_deref().map_or(0, Session::estimate_tokens);
+@@ -168,7 +198,9 @@ impl AgentHook for LiveCompaction {
+                     {
+                         Ok(summary)
+                             if !summary.trim().is_empty()
+-                                && shrinks(previous, removed, Session::estimate_tokens(&summary)) =>
++                                && shrinks(previous, removed, Session::estimate_tokens(&summary))
++                                && (near_limit || worthwhile(previous.saturating_add(removed)
++                                    .saturating_sub(Session::estimate_tokens(&summary)))) =>
+                         {
+                             let estimated = progress
+                                 .input_tokens
+@@ -218,7 +250,9 @@ impl AgentHook for LiveCompaction {
+         let recap = Arc::new(Message::assistant(format!(
+             "{ACP_RECAP_HEADER}\n{summary}"
+         )));
+-        let history = std::iter::once(recap).chain(suffix.iter().cloned());
++        let request = (progress.cut >= progress.first_tool)
++            .then(|| event.history[progress.first_tool - 1].clone());
++        let history = std::iter::once(recap).chain(request).chain(suffix.iter().cloned());
+         CompletionCallAction::patch(patch.history(history))
+     }
+ }
+diff --git a/src/extras/acp/mod.rs b/src/extras/acp/mod.rs
+index 4018e94..ec321fc 100644
+--- a/src/extras/acp/mod.rs
++++ b/src/extras/acp/mod.rs
+@@ -1,4 +1,5 @@
+ pub mod config;
++mod auto;
+ mod compaction;
+
+ use std::collections::HashMap;
+@@ -1279,6 +1280,7 @@ async fn run_prompt(
+     let mut call_started = std::time::Instant::now();
+     let mut awaiting_first = true;
+     let mut last_ttft_ms: u64 = 0;
++    let mut streamed = false;
+     let mut final_response = String::new();
+     // The run's real messages (tool calls and results included), so later
+     // turns see that the assistant used tools instead of answering from text.
+@@ -1315,6 +1317,9 @@ async fn run_prompt(
+                     send_usage(&cx, &session_id, used, window, phase);
+                     if phase == "estimated" {
+                         published_live_tokens = used;
++                    }
++                    if phase != "compacting" {
++                        // A rejected summary also consumed time outside the next call.
+                         call_started = std::time::Instant::now();
+                         awaiting_first = true;
+                     }
+@@ -1335,6 +1340,7 @@ async fn run_prompt(
+             )
+         {
+             awaiting_first = false;
++            streamed = !matches!(event, AgentEvent::ToolCall { .. });
+             last_ttft_ms = call_started.elapsed().as_millis() as u64;
+         }
+         match event {
+@@ -1507,15 +1513,26 @@ async fn run_prompt(
+             AgentEvent::CompletionCall {
+                 input_tokens,
+                 cached_input_tokens,
++                output_tokens,
+                 ..
+             } => {
+                 if input_tokens > 0 {
+                     last_input_tokens = input_tokens;
+                     if !awaiting_first {
+-                        call_samples.push((
+-                            input_tokens.saturating_sub(cached_input_tokens),
+-                            last_ttft_ms,
+-                        ));
++                        // Buffered tool calls arrive only after generation.
++                        // Their wall time cannot be attributed to prefill.
++                        if streamed {
++                            compaction.observe(
++                                input_tokens.saturating_sub(cached_input_tokens),
++                                last_ttft_ms,
++                                output_tokens,
++                                (call_started.elapsed().as_millis() as u64).saturating_sub(last_ttft_ms),
++                            );
++                            call_samples.push((
++                                input_tokens.saturating_sub(cached_input_tokens),
++                                last_ttft_ms,
++                            ));
++                        }
+                     }
+                     if let Some(window) = state.cfg.context_window
+                         && input_tokens != published_live_tokens
+@@ -1534,7 +1551,7 @@ async fn run_prompt(
+             } => {
+                 if last_call.input_tokens > 0 {
+                     last_input_tokens = last_call.input_tokens;
+-                    if call_samples.is_empty() && !awaiting_first {
++                    if call_samples.is_empty() && !awaiting_first && streamed {
+                         call_samples.push((
+                             last_call
+                                 .input_tokens
+@@ -1578,6 +1595,10 @@ async fn run_prompt(
+         failed = true;
+     }
+     let completed_summary = compaction.completed_summary().await;
++    if completed_summary.is_some() {
++        // Never charge the already compacted prefix again after this turn.
++        call_samples.clear();
++    }
+     if cancelled || failed { last_input_tokens = 0; }
+     if cancelled || failed || completed_summary.is_some() {
+         turn_messages = compaction.retained_tools().await;

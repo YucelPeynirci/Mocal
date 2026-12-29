@@ -4,6 +4,10 @@ Mocal reserves a kernel-selected loopback listener for the lifetime of its engin
 
 `microMLX` (MIT, https://github.com/YucelPeynirci/microMLX) is Mocal's lean Rust inference engine built directly on top of the bundled macOS 14.0 `libmlx.dylib` (v0.33.0). It implements the `mlx-lm` `qwen4_moe` architecture without Python, Homebrew, or external runtime dependencies, and is pinned by commit in `scripts/build-micromlx.sh`.
 
+Patch 0002 adds aggregate `thinking_tokens` and `longest_decode_step_ms` fields to local inference telemetry. The latter measures wall time between generated tokens including scheduling, backpressure and initial sampling. It cannot identify the cause of a pause by itself. No prompt or response text is recorded by these counters.
+
+The pinned engine switches thinking on or off. Low, High and Extra high additionally receive distinct effort guidance in the app prompt. The levels do not impose token budgets or guarantee a duration.
+
 ## Architecture
 
 - **MLX FFI bridge (`csrc/mlx_bridge.{h,cpp}`, `src/mlx.rs`):** Thin C ABI wrapping `mlx::core::array`, `quantized_matmul`, `gather_qmm`, `dequantize`, `conv1d`, `fast::rms_norm`, `fast::rope`, `fast::scaled_dot_product_attention`, `fast::gated_delta_update`, in-place unified-memory slot writes, and Metal cache control.
