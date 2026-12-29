@@ -1,0 +1,254 @@
+--- a/src/experts.rs	2026-12-29 23:32:56
++++ b/src/experts.rs	2026-12-29 23:32:56
+@@ -2,7 +2,11 @@
+ //!
+ //! microMLX keeps no expert pool of its own: macOS holds the experts that fit in otherwise unused
+ //! RAM and drops them, without writing swap, when another application needs it.
+-//! The GPU is given only the experts the current tokens use, so nothing else has to be in RAM.
++//! There are two ways to use them:
++//! - By default the GPU is given only the experts the current tokens use, so nothing else has to be
++//!   in RAM. The CPU must wait for the GPU in every layer to learn which ones those are.
++//! - While RAM has room for all experts, generation passes each layer as one tensor. The CPU does
++//!   not wait, but the GPU then keeps the whole layer in RAM (`Qwen4Model::tune_experts`).
+ //!
+ //! `align::align_model` prepares the file. Experts in an unaligned file are copied for each use.
+ 
+@@ -37,9 +41,14 @@
+     }
+ }
+ 
++/// Token-expert pairs from which running expert by expert is faster than one gathered step.
++const GATHER_MAX_PAIRS: i32 = 64;
++
+ pub struct LayerExperts {
+     // The arrays point into the store's mapping, so they are declared (and dropped) before it.
+     experts: Vec<Option<Expert>>,
++    /// The same nine arrays for all experts at once. Set only while RAM has room for them.
++    whole: Option<Expert>,
+     spec: ExpertLayerSpec,
+     store: Arc<SafetensorsStore>,
+     bytes: u64,
+@@ -54,7 +63,7 @@
+                 io::Error::new(io::ErrorKind::InvalidData, format!("missing or misshapen {name}"))
+             })?.nbytes as u64;
+         }
+-        Ok(Self { experts: vec![None; spec.num_experts], spec, store, bytes })
++        Ok(Self { experts: vec![None; spec.num_experts], whole: None, spec, store, bytes })
+     }
+ 
+     /// Size of all experts of this layer in the file.
+@@ -73,8 +82,39 @@
+         move || store.read_missing((0..spec.num_experts).flat_map(|e| spec.names().map(move |n| (n, e))))
+     }
+ 
++    /// Switch between one tensor per layer and separate experts. The file must be in RAM for `true`.
++    /// Only one kind of view exists at a time, because MLX counts the mapped bytes of both.
++    pub fn set_whole(&mut self, on: bool) -> io::Result<()> {
++        if on == self.whole.is_some() {
++            return Ok(());
++        }
++        self.whole = None;
++        if on {
++            let parts = self.spec.names().map(|n| self.store.view_all(n)).collect::<io::Result<Option<Expert>>>()?;
++            if parts.is_some() {
++                self.experts.fill(None);
++            }
++            self.whole = parts;
++        }
++        Ok(())
++    }
++
++    fn forward_whole(&self, w: &Expert, x: &Array, indices: &Array) -> Array {
++        let x = x.reshape(&[x.dim(0), x.dim(1), 1, 1, x.dim(2)]);
++        let project = |x: &Array, i: usize, keys: &ExpertProjKeys| {
++            Array::gather_qmm(x, &w[i], &w[i + 1], Some(&w[i + 2]), None, Some(indices), true, keys.group_size, keys.bits, false)
++        };
++        let hidden = project(&x, 0, &self.spec.gate).silu().mul(&project(&x, 3, &self.spec.up));
++        project(&hidden, 6, &self.spec.down).squeeze(-2)
++    }
++
+     /// (the expert's arrays, whether all of them are mapped in place rather than copied)
+     fn view(&self, expert: usize) -> io::Result<(Expert, bool)> {
++        if let Some(whole) = &self.whole {
++            let e = expert as i32;
++            let row = |a: &Array| a.slice(&[e, 0, 0], &[e + 1, a.dim(1), a.dim(2)]).squeeze(0);
++            return Ok((whole.iter().map(row).collect(), false));
++        }
+         let mut parts = Vec::with_capacity(9);
+         let mut in_place = true;
+         for name in self.spec.names() {
+@@ -88,6 +128,9 @@
+     /// Run SwitchGLU (`down(silu(gate(x)) * up(x))`) for `x: [B, S, D]` and `indices: [B, S, K]`.
+     pub fn forward(&mut self, x: &Array, indices: &Array) -> io::Result<Array> {
+         let (b, s, d, k) = (x.dim(0), x.dim(1), x.dim(2), indices.dim(2));
++        if let Some(w) = self.whole.as_ref().filter(|_| b * s * k < GATHER_MAX_PAIRS) {
++            return Ok(self.forward_whole(w, x, indices));
++        }
+         let routed = indices.to_vec_i32();
+         let mut uses: Vec<Vec<usize>> = vec![Vec::new(); self.spec.num_experts];
+         for (pos, &e) in routed.iter().enumerate() {
+@@ -271,6 +314,20 @@
+         };
+         close(layer.forward(&x, &idx).unwrap());
+         assert_eq!(layer.experts.iter().all(Option::is_some), aligned, "only mapped experts are kept");
++        close(layer.forward(&x, &idx).unwrap());
++        layer.set_whole(true).unwrap();
++        assert_eq!(layer.whole.is_some(), aligned, "only a mapped layer is used as one tensor");
++        close(layer.forward(&x, &idx).unwrap());
++        let whole = layer.whole.take();
++        if let Some(w) = &whole {
++            // Long inputs take single experts out of the whole layer.
++            close(layer.forward_whole(w, &x, &idx));
++            layer.whole = whole;
++            let many = Array::concatenate(&[&x; 8], 1);
++            let routes = Array::concatenate(&[&idx; 8], 1);
++            close(layer.forward(&many, &routes).unwrap().slice(&[0, 0, 0, 0], &[1, 5, 2, 64]));
++        }
++        layer.set_whole(false).unwrap();
+         close(layer.forward(&x, &idx).unwrap());
+         assert!(layer.resident_bytes() > 0 && layer.bytes() > 0);
+         let _ = std::fs::remove_dir_all(&dir);
+--- a/src/qwen4.rs
++++ b/src/qwen4.rs
+@@ -13,7 +13,9 @@
+ use std::collections::HashMap;
+ use std::io;
+ use std::path::{Path, PathBuf};
++use std::sync::atomic::{AtomicUsize, Ordering};
+ use std::sync::Arc;
++use std::time::{Duration, Instant};
+ 
+ use crate::vision::{Qwen4VisionTower, VisionConfig};
+ 
+@@ -1410,8 +1412,15 @@
+     pub last_hidden: Option<Array>,
+     layer_is_full: Vec<bool>,
+     expert_bytes: u64,
++    /// How many layers have their experts in RAM and may use them as one tensor. `None` while
++    /// there is no room for all experts.
++    whole_ready: Option<Arc<AtomicUsize>>,
++    next_whole_try: Instant,
+ }
+ 
++/// Wait between attempts to keep all experts in RAM.
++const WHOLE_RETRY: Duration = Duration::from_secs(30);
++
+ impl Qwen4Model {
+     pub fn load(model_dir: &Path) -> io::Result<Self> {
+         let cfg_text = std::fs::read_to_string(model_dir.join("config.json"))?;
+@@ -1556,6 +1565,8 @@
+             last_hidden: None,
+             layer_is_full,
+             expert_bytes,
++            whole_ready: None,
++            next_whole_try: Instant::now(),
+         })
+     }
+ 
+@@ -1595,6 +1606,34 @@
+     fn experts_mut(&mut self) -> impl Iterator<Item = &mut LayerExperts> {
+         let mtp = self.mtp.iter_mut().map(|m| &mut m.mlp.experts);
+         self.layers.iter_mut().map(|l| &mut l.mlp.experts).chain(mtp)
++    }
++
++    /// Keep all experts in RAM while `available` leaves `reserve` free, and give them back to macOS
++    /// as soon as there is pressure. Cheap enough for every memory check.
++    pub fn tune_experts(&mut self, pressure: bool, available: u64, reserve: u64) -> io::Result<()> {
++        let now = Instant::now();
++        if pressure {
++            self.next_whole_try = now + WHOLE_RETRY;
++            self.whole_ready = None;
++        } else if self.whole_ready.is_none() && now >= self.next_whole_try {
++            self.next_whole_try = now + WHOLE_RETRY;
++            let missing = self.expert_bytes.saturating_sub(self.resident_expert_bytes());
++            if available >= reserve.saturating_add(missing) {
++                let ready = Arc::new(AtomicUsize::new(0));
++                self.whole_ready = Some(Arc::clone(&ready));
++                let readers: Vec<_> = self.experts_mut().map(|e| e.reader()).collect();
++                std::thread::spawn(move || {
++                    for read in readers {
++                        // The model gave up on it: stop reading.
++                        if Arc::strong_count(&ready) == 1 { return; }
++                        read();
++                        ready.fetch_add(1, Ordering::Release);
++                    }
++                });
++            }
++        }
++        let ready = self.whole_ready.as_ref().map_or(0, |r| r.load(Ordering::Acquire));
++        self.experts_mut().enumerate().try_for_each(|(i, e)| e.set_whole(i < ready))
+     }
+ 
+     pub fn resident_expert_bytes(&mut self) -> u64 {
+--- a/src/safetensors.rs	2026-12-29 23:32:56
++++ b/src/safetensors.rs	2026-12-29 23:32:56
+@@ -293,6 +293,17 @@
+         Ok((Array::from_bytes(unsafe { std::slice::from_raw_parts(ptr, n) }, shape, dtype), false))
+     }
+ 
++    /// Array over a whole tensor in place, or `None` if the file is not aligned for that.
++    /// It must not outlive this store.
++    pub fn view_all(&self, name: &str) -> io::Result<Option<Array>> {
++        let (ptr, n, shape) = self.mapped_range(name, None)?;
++        // MLX sizes are 32-bit.
++        if ptr as usize % 16 != 0 || n > i32::MAX as usize - 2 * PAGE {
++            return Ok(None);
++        }
++        Ok(unsafe { Array::from_mapped(ptr, n, shape, self.tensors[name].dtype) })
++    }
++
+     /// Bring rows of tensors into the file cache before the GPU needs them. Page faults would
+     /// fetch the missing parts one after another; this reads them in large pieces in parallel.
+     pub fn read_missing<'a>(&self, rows: impl Iterator<Item = (&'a String, usize)>) {
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -756,6 +756,15 @@
+         }
+     }
+ 
++    fn tune_experts(&mut self, level: PressureLevel, sample: MemorySample, monitor: &MemoryMonitor) {
++        if let Self::Qwen4(m) = self {
++            let pressure = level != PressureLevel::Normal;
++            if let Err(e) = m.tune_experts(pressure, sample.available_bytes, monitor.grow_reserve_bytes()) {
++                eprintln!("microMLX: cannot map the experts: {e}");
++            }
++        }
++    }
++
+     fn make_cache(&self) -> ModelCache {
+         match self {
+             Self::Qwen4(m) => m.make_cache(),
+@@ -875,6 +884,9 @@
+                             monitor.learned_swap_onset_bytes().unwrap_or(0),
+                             Ordering::Relaxed,
+                         );
++                        if let Some(m) = model.as_mut().filter(|_| level != PressureLevel::Normal) {
++                            m.tune_experts(level, sample, &monitor);
++                        }
+                         if level == PressureLevel::Normal {
+                             idle_ladder.reset();
+                         } else if model.is_some() {
+@@ -1041,6 +1053,7 @@
+     if job.tx.blocking_send(StreamItem::Admitted).is_err() {
+         return;
+     }
++    model.tune_experts(level, sample, monitor);
+ 
+     let enable_thinking = tokenizer.prompt_uses_think && should_enable_thinking(&job.req);
+     let chat_format = tokenizer.chat_format(model.model_type());
+@@ -1306,6 +1319,7 @@
+             // Mid-prefill live pressure check.
+             let s = MemorySample::sample_macos();
+             let lvl = monitor.evaluate(s, Instant::now());
++            model.tune_experts(lvl, s, monitor);
+             if apply_relief(&mut ladder, lvl, prefix_cache) {
+                 drop(cache);
+                 mlx::clear_cache();
+@@ -1529,6 +1543,7 @@
+             last_pressure_check = Instant::now();
+             let s = MemorySample::sample_macos();
+             let lvl = monitor.evaluate(s, last_pressure_check);
++            model.tune_experts(lvl, s, monitor);
+             if apply_relief(&mut ladder, lvl, prefix_cache) {
+                 drop(cache);
+                 mlx::clear_cache();

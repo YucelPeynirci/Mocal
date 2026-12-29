@@ -241,8 +241,18 @@ microMLX pinned to `555783d` with patches `0001-0003` (40/40 unit tests), ZeroSt
 
 - **Machine & conditions:** `Mac18,5` (Apple M6, 32 GiB), macOS 27.2.1, AC power, Low Power Mode **on**, live desktop session, `Qwen4-35B-A3B-oQ3e-mtp`, model on the internal SSD. Expert slots no longer exist.
 - **Engine:** experts are read in place from the model file and kept by the macOS file cache. The first start rewrites the model files once. Measurements are in [microMLX](MICROMLX.md).
-- **Long coding session:** not finished at release time. The six-stage session with the packaged binaries was still in stage 1 when this version was published. An earlier attempt with the same sources passed the stage 1 checks after about 20 minutes, with a footprint of about 4–4.7 GiB, no swap growth and normal memory pressure, and was stopped by hand in stage 2.
+- **Long coding session:** not finished at release time. The six-stage session with the packaged binaries was still in stage 1 when this version was published. An earlier attempt with the same sources passed the stage 1 checks after about 20 minutes, with a footprint of about 4–4.7 GiB, no swap growth and normal memory pressure, and was stopped by hand in stage 2. The later run was also stopped by hand, still in stage 1, to fix the speed problem below.
 - **Known behavior:** reasoning levels are guidance, not token limits. In one long-test turn at Low the model thought for more than six minutes about a small script before acting. The text was varied, so the repetition breaker did not apply. Removing ZeroStack's "think step-by-step" line from the system prompt did not help: with a 2,500-token test limit, 1 of 7 replies reached the limit with the line and 1 of 7 without it, so the line stays.
 - **First signed release:** v0.0.33 and older have no update key, so they need the install command once.
 - **After going back to an older version,** that version downloads the model again, because the rewritten files differ from its manifest.
 - **Not tested:** clean non-admin Mac, Macs with less than 32 GiB, macOS 14/15/26 runtime, notarization, an in-app update from one signed release to the next.
+
+## v0.0.35 pre-release evidence
+
+Fixes slow generation in v0.0.34. On a Mac with an M5 Pro and 48 GB, a user saw generation fall from about 50 to about 20 tokens/s with free RAM, no disk reads and about 125% CPU. v0.0.34 made the CPU wait for the GPU in every layer even when all experts were in RAM. Patch `0004` removes that wait while RAM has room for them.
+
+microMLX pinned to `555783d` with patches `0001-0004` (40/40 unit tests). ZeroStack and MLX are the same builds as in v0.0.34. Swift tests: 76 run, 9 skipped, 0 failures. `audit-app.py` strict passes (`14.0`), `codesign --verify --deep --strict` passes, the update signature verifies with the bundled key, and install and reinstall pass in an empty home folder. `Mocal.zip` SHA-256 `768f5cc38ceca1e33e4d96ee0e1a9d2cc6c1e7fbfe66042a9ab968b1344d86f8`.
+
+- **Machine & conditions:** `Mac18,5` (Apple M6, 32 GiB), macOS 27.2.1, AC power, Low Power Mode **on**, live desktop session, model on the internal SSD. Expert slots do not apply.
+- **Speed and memory pressure:** 34-39 tokens/s instead of 22-26. Details are in [microMLX](MICROMLX.md).
+- **Not tested:** the fix on the M5 Pro where the problem was seen, a full long coding session, and everything listed as not tested for v0.0.34.

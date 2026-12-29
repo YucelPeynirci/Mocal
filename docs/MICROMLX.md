@@ -8,6 +8,8 @@ Patch 0002 adds aggregate `thinking_tokens` and `longest_decode_step_ms` fields 
 
 Patch 0003 replaces microMLX's own expert pool with experts read in place from the model file (see "Experts in the macOS file cache"). Telemetry reports `expert_resident_bytes` out of `expert_bytes`, the experts macOS held in RAM when the request ended.
 
+Patch 0004 gives the GPU each layer's experts as one tensor while RAM has room for all of them (see "Two ways to run the experts").
+
 The model sometimes calls a tool and stops without closing its thinking. Complete calls at the very end of such thinking run instead of being lost and repeated. A call quoted earlier in the thinking, for example from a file, never runs.
 
 The pinned engine switches thinking on or off. Low, High and Extra high additionally receive distinct effort guidance in the app prompt. The levels do not impose token budgets or guarantee a duration.
@@ -22,6 +24,7 @@ The pinned engine switches thinking on or off. Low, High and Extra high addition
   - Routed SwitchMLP (`256` experts, `top-8`) + shared expert
 - **Experts in the macOS file cache (`src/experts.rs`, `src/align.rs`):** microMLX has no expert pool and no residency policy. The model file is mapped read-only and the GPU receives no-copy Metal buffers for just the experts the current tokens use. macOS keeps recently used experts in otherwise unused RAM and drops them when another application needs it; these pages are never written to swap. Missing pages are read by parallel threads into the file cache before the GPU starts, joined up to 1 MiB. Prefill chunks of 512 tokens or more also read the next layer's experts while the GPU works on the current one.
   - A Metal buffer must start on a 16 KiB page, so on the first start `align_model` rewrites each SafeTensors shard with its tensors ordered by size alignment and the header padded to a page. The result is still a valid SafeTensors file, at most about 16 KiB larger. The new shard is synced, read back and compared before it replaces the original, one shard at a time; an interrupted run continues at the next start. This needs free disk space for one shard (about 5 GB) plus 1 GiB. Without it, or for a linked file, the original stays and experts are copied on use.
+- **Two ways to run the experts:** With only the needed experts mapped, the CPU waits for the GPU in every layer to learn which ones the token uses. That costs more the faster the GPU is. While available RAM covers the missing experts plus the memory reserve, a background thread reads them all and generation then uses each layer as one mapped tensor without waiting. Long prompts still run expert by expert, which was faster in earlier measurements. Any memory pressure returns to separate experts at the next check, and the engine tries again after 30 s.
 - **Live Memory & Pressure Adaptation (`src/memory.rs`):**
   - Samples live macOS available headroom (`host_statistics64`), kernel VM pressure (`kern.memorystatus_vm_pressure_level`), and swap usage (`vm.swapusage`) with no installed-RAM tiers.
   - Admission check releases non-active caches before refusing with retryable HTTP `503` (`Retry-After: 5`) if `Hard` pressure persists.
@@ -51,6 +54,15 @@ MLX_DIR=/path/to/mlx-install MACOSX_DEPLOYMENT_TARGET=14.0 \
 | Model evicted from the file cache | 325 / 453 | 23.0 / 20.1 | 16.6 / 13.8 | 13.4 GiB | 3.2-3.3 GiB | 0 |
 | Model in the file cache | 402 / 482 | 24.8 / 19.8 | 14.1 / 13.6 | 13.4 GiB | 3.1-3.3 GiB | 0 |
 | 12 GiB competing memory load | 279 / 294 | 13.0 / 14.1 | 23.1 / 20.4 | 11.0-11.4 GiB | 3.2 GiB | 2.3 / 1.7 GiB (whole system) |
+
+The table was measured with v0.0.34. Patch 0004, same Mac and conditions, 220 output tokens, prompts of 23, 3,181 and 26 tokens, single runs of the packaged engines:
+
+| Engine | Decode tok/s | Engine CPU (one core = 100%) |
+|---|---|---|
+| v0.0.34 | 22.4 / 24.2 / 26.1 | 76 / 69 / 73% |
+| v0.0.35 | 34.4 / 34.1 / 38.5 | 53 / 43 / 39% |
+
+When another process took 12 GiB and then 20 GiB during generation, the engine returned to separate experts and kept answering without errors, briefly at 6-7 tokens/s. System swap grew by up to 7 GiB under the 20 GiB load. In a separate run, full speed came back about 30 s after 12 GiB was freed.
 
 - **Answers:** 28 of 32 exact-answer questions matched, including all 8 lookups in a long text. Three misses were wording or spelling; one was a wrong answer (a sorted list without its first number, correct with thinking on).
 - **Conversion:** a `kill -9` in the middle recovered at the next start.
