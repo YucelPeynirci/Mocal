@@ -14,4 +14,4 @@ for p in "$ROOT"/patches/zerostack/*.patch; do git -C "$WORK/src" apply "$p"; do
 export CARGO_PROFILE_RELEASE_STRIP=none
 export RUSTFLAGS="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$WORK=/build --remap-path-prefix=$HOME=/home"
 (cd "$WORK/src" && cargo build --release --locked --no-default-features --features acp,mcp,multimodal)
-echo "$WORK/src/target/release/zerostack"
+echo "${CARGO_TARGET_DIR:-$WORK/src/target}/release/zerostack"

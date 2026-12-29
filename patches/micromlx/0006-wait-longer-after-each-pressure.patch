@@ -1,0 +1,38 @@
+--- a/src/qwen4.rs
++++ b/src/qwen4.rs
+@@ -1416,10 +1416,13 @@
+     /// there is no room for all experts.
+     whole_ready: Option<Arc<AtomicUsize>>,
+     next_whole_try: Instant,
++    whole_wait: Duration,
+ }
+ 
+-/// Wait between attempts to keep all experts in RAM.
++/// Wait between attempts to keep all experts in RAM. It doubles each time pressure ends one, up
++/// to the maximum, so a Mac that is just too full does not keep switching.
+ const WHOLE_RETRY: Duration = Duration::from_secs(30);
++const WHOLE_RETRY_MAX: Duration = Duration::from_secs(240);
+ 
+ impl Qwen4Model {
+     pub fn load(model_dir: &Path) -> io::Result<Self> {
+@@ -1567,6 +1570,7 @@
+             expert_bytes,
+             whole_ready: None,
+             next_whole_try: Instant::now(),
++            whole_wait: WHOLE_RETRY,
+         })
+     }
+ 
+@@ -1613,8 +1617,10 @@
+     pub fn tune_experts(&mut self, pressure: bool, available: u64, reserve: u64) -> io::Result<()> {
+         let now = Instant::now();
+         if pressure {
+-            self.next_whole_try = now + WHOLE_RETRY;
+-            self.whole_ready = None;
++            if self.whole_ready.take().is_some() {
++                self.whole_wait = (self.whole_wait * 2).min(WHOLE_RETRY_MAX);
++            }
++            self.next_whole_try = now + self.whole_wait;
+         } else if self.whole_ready.is_none() && now >= self.next_whole_try {
+             self.next_whole_try = now + WHOLE_RETRY;
+             let missing = self.expert_bytes.saturating_sub(self.resident_expert_bytes());

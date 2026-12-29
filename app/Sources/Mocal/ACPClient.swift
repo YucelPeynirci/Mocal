@@ -14,13 +14,31 @@ final class ACPClient: @unchecked Sendable {
         /// Replay of a stored user message while a conversation is loaded.
         case userMessage(String)
         case thought(String)
-        case toolStarted(id: String, title: String)
+        case toolStarted(id: String, title: String, change: FileChange? = nil)
         case toolUpdated(id: String, status: String, output: String)
         case permission(PermissionRequest)
         /// Native `usage_update`: tokens in context, window size, and whether the
         /// figure is `measured`, `estimated` or a `compacting` run is in progress.
         case usage(used: UInt64, size: UInt64, phase: String)
         case exited
+    }
+
+    /// What a write or edit call is about to put in a file, shown before the user allows it.
+    struct FileChange: Equatable {
+        let path: String
+        let text: String
+
+        init?(_ input: [String: Any]?) {
+            guard let input, let path = input["path"] as? String else { return nil }
+            let edits = (input["edits"] as? [[String: Any]])?.map { edit in
+                "At \(edit["line"] as? String ?? "?"):\n\(edit["lines"] as? String ?? "(delete)")"
+            }.joined(separator: "\n\n")
+            guard let text = input["content"] as? String ?? input["block"] as? String ?? edits else { return nil }
+            self.path = (path as NSString).expandingTildeInPath
+            let limit = 20_000
+            self.text = text.count > limit
+                ? "\(text.prefix(limit))\n[\(text.count - limit) more characters not shown]" : text
+        }
     }
 
     struct PermissionRequest {
@@ -219,7 +237,8 @@ final class ACPClient: @unchecked Sendable {
         case "agent_thought_chunk":
             if let t = (update["content"] as? [String: Any])?["text"] as? String { onEvent?(.thought(t)) }
         case "tool_call":
-            onEvent?(.toolStarted(id: update["toolCallId"] as? String ?? "", title: update["title"] as? String ?? "tool"))
+            onEvent?(.toolStarted(id: update["toolCallId"] as? String ?? "", title: update["title"] as? String ?? "tool",
+                                  change: FileChange(update["rawInput"] as? [String: Any])))
         case "tool_call_update":
             let text = (update["content"] as? [[String: Any]])?.compactMap {
                 (($0["content"] as? [String: Any])?["text"]) as? String

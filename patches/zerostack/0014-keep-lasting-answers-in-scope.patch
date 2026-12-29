@@ -1,0 +1,471 @@
+diff --git a/src/agent/tools/bash.rs b/src/agent/tools/bash.rs
+index 951f06a..05430cc 100644
+--- a/src/agent/tools/bash.rs
++++ b/src/agent/tools/bash.rs
+@@ -1043,7 +1043,7 @@ impl BashTool {
+ }
+ 
+ impl BashTool {
+-    /// Runs `command` in the sandbox, or bare once the user let this session leave it.
++    /// Runs `command` in the sandbox, or bare when the user let this command leave it.
+     async fn run_shell(&self, command: &str, left_sandbox: bool) -> std::io::Result<std::process::Output> {
+         if left_sandbox {
+             self.sandbox.output_command_unsandboxed(command).await
+@@ -1093,22 +1093,17 @@ impl Tool for BashTool {
+             args.timeout,
+             checks.len(),
+         );
+-        let mut left_sandbox = self
+-            .permission
+-            .as_ref()
+-            .is_some_and(|p| p.lock().unwrap_or_else(|e| e.into_inner()).left_sandbox());
+-        // The user just approved this exact command with its reason, which
+-        // covers the usual permission prompts too.
+-        let mut approved_now = false;
+-        if args.outside_sandbox {
+-            approved_now = ask_outside_sandbox(
++        // The user approved this exact command, which covers the usual permission
++        // prompts too. A command that does not ask to leave stays sandboxed.
++        let left_sandbox = args.outside_sandbox;
++        if left_sandbox {
++            ask_outside_sandbox(
+                 &self.permission,
+                 &self.ask_tx,
+                 &args.command,
+                 args.reason.as_deref(),
+             )
+             .await?;
+-            left_sandbox = true;
+         }
+         // Refuse before asking: a required sandbox with no backend fails every
+         // command, so prompting the user for approval first is wasted.
+@@ -1118,14 +1113,14 @@ impl Tool for BashTool {
+         }
+ 
+         let mut coaching: Option<String> = None;
+-        for check in checks.iter().filter(|_| !approved_now) {
++        for check in checks.iter().filter(|_| !left_sandbox) {
+             if let Some(msg) = check_perm_bash(
+                 &self.permission,
+                 &self.ask_tx,
+                 &check.key,
+                 check.force,
+                 &check.write_targets,
+-                !left_sandbox && self.sandbox.is_enabled(),
++                self.sandbox.is_enabled(),
+             )
+             .await?
+             {
+diff --git a/src/agent/tools/mod.rs b/src/agent/tools/mod.rs
+index c067aa5..1bff2c6 100644
+--- a/src/agent/tools/mod.rs
++++ b/src/agent/tools/mod.rs
+@@ -242,6 +242,8 @@ async fn handle_ask_inner(
+             let mut guard = permission.lock().unwrap_or_else(|e| e.into_inner());
+             if sandboxed_bash {
+                 guard.allow_all_sandboxed_bash();
++            } else if guard.is_path_tool(tool) {
++                guard.allow_path_for_session(tool, input);
+             } else {
+                 guard.add_session_allowlist(tool.to_string(), &pattern);
+             }
+@@ -252,19 +254,18 @@ async fn handle_ask_inner(
+ }
+ 
+ /// Ask the user to let a command run outside the sandbox, showing why.
+-/// "Allow once" covers this call; "allow always" is offered as "Allow for this
+-/// session" and lets the rest of the session leave the sandbox without asking.
+-/// Returns whether the user was asked just now.
++/// "Allow once" covers this call; "allow always" is offered as "Allow this exact
++/// command this session". Every other command stays in the sandbox or asks again.
+ pub async fn ask_outside_sandbox(
+     permission: &Option<PermCheck>,
+     ask_tx: &Option<AskSender>,
+     command: &str,
+     reason: Option<&str>,
+-) -> Result<bool, ToolError> {
++) -> Result<(), ToolError> {
+     if let Some(perm) = permission
+-        && perm.lock().unwrap_or_else(|e| e.into_inner()).left_sandbox()
++        && perm.lock().unwrap_or_else(|e| e.into_inner()).may_leave_sandbox(command)
+     {
+-        return Ok(false);
++        return Ok(());
+     }
+     let reason = reason.map(str::trim).filter(|r| !r.is_empty()).ok_or_else(|| {
+         ToolError::Msg("outside_sandbox needs a short `reason` the user can read.".to_string())
+@@ -284,10 +285,10 @@ pub async fn ask_outside_sandbox(
+     .await
+     .map_err(|_| ToolError::Msg("Permission system unavailable".to_string()))?;
+     match reply_rx.await {
+-        Ok(UserDecision::AllowOnce) => Ok(true),
++        Ok(UserDecision::AllowOnce) => Ok(()),
+         Ok(UserDecision::AllowAlways(_)) => {
+-            perm.lock().unwrap_or_else(|e| e.into_inner()).set_left_sandbox(true);
+-            Ok(true)
++            perm.lock().unwrap_or_else(|e| e.into_inner()).allow_outside_sandbox(command);
++            Ok(())
+         }
+         _ => Err(ToolError::Msg("Permission denied by user".to_string())),
+     }
+diff --git a/src/extras/acp/mod.rs b/src/extras/acp/mod.rs
+index 0765f93..1ed92ff 100644
+--- a/src/extras/acp/mod.rs
++++ b/src/extras/acp/mod.rs
+@@ -1184,9 +1184,9 @@ async fn run_prompt(
+ 
+     let model = client.completion_model(model_str.to_string());
+ 
+-    let ask_tx = permission
+-        .as_ref()
+-        .map(|_| spawn_acp_asker(&cx, &session_id, state.cli.resolve_sandbox(&state.cfg)));
++    let ask_tx = permission.as_ref().map(|checker| {
++        spawn_acp_asker(&cx, &session_id, checker, state.cli.resolve_sandbox(&state.cfg))
++    });
+     // Warnings are dropped here on purpose: handle_new_session already logged
+     // them once for this session.
+     let sandbox = sandbox_setup(state).sandbox;
+@@ -2159,6 +2159,7 @@ async fn request_client_permission(
+     cx: &ConnectionTo<Client>,
+     session_id: &SessionId,
+     req: &AskRequest,
++    checker: &PermCheck,
+     sandboxed: bool,
+ ) -> UserDecision {
+     let mut options = vec![
+@@ -2174,11 +2175,26 @@ async fn request_client_permission(
+         ),
+         PermissionOption::new(OPTION_REJECT, "Reject", PermissionOptionKind::RejectOnce),
+     ];
+-    // For leaving the sandbox, "always" means the rest of this session, and
+-    // for a sandboxed shell it covers every command of the session.
++    // The label says what "always" covers. All of it ends with the session.
+     let always = match req.tool.as_str() {
+-        "outside the sandbox" => Some("Allow for this session"),
+-        "bash" if sandboxed => Some("Allow all commands this session"),
++        "outside the sandbox" => Some("Allow this exact command this session".to_string()),
++        "bash" if sandboxed => Some("Allow all commands this session".to_string()),
++        "read" | "write" | "edit" | "list_dir" => {
++            let verb = match req.tool.as_str() {
++                "write" => "new files",
++                "edit" => "edits",
++                _ => "reading",
++            };
++            let scope = checker
++                .lock()
++                .unwrap_or_else(|e| e.into_inner())
++                .session_path_scope(&req.input);
++            Some(match scope.as_deref() {
++                Some("**") => format!("Allow {verb} in this project this session"),
++                Some(dir) => format!("Allow {verb} in {} this session", dir.trim_end_matches("/**")),
++                None => "Allow this exact path this session".to_string(),
++            })
++        }
+         _ => None,
+     };
+     if let Some(label) = always {
+@@ -2240,6 +2256,7 @@ fn build_acp_checker(state: &AcpState) -> Option<PermCheck> {
+ fn spawn_acp_asker(
+     cx: &ConnectionTo<Client>,
+     session_id: &SessionId,
++    checker: &PermCheck,
+     sandboxed: bool,
+ ) -> AskSender {
+     let (ask_tx, mut ask_rx) = tokio::sync::mpsc::channel::<AskRequest>(64);
+@@ -2247,9 +2264,10 @@ fn spawn_acp_asker(
+     // user, over `session/request_permission`.
+     let cx = cx.clone();
+     let session_id = session_id.clone();
++    let checker = checker.clone();
+     tokio::spawn(async move {
+         while let Some(req) = ask_rx.recv().await {
+-            let decision = request_client_permission(&cx, &session_id, &req, sandboxed).await;
++            let decision = request_client_permission(&cx, &session_id, &req, &checker, sandboxed).await;
+             tracing::debug!("ACP permission for {} resolved to {:?}", req.tool, decision);
+             if req.reply.send(decision).is_err() {
+                 // The tool stopped waiting: its turn was cancelled or aborted.
+diff --git a/src/permission/checker.rs b/src/permission/checker.rs
+index bb9f78b..a8d8158 100644
+--- a/src/permission/checker.rs
++++ b/src/permission/checker.rs
+@@ -39,8 +39,11 @@ pub struct PermissionChecker {
+     user_mode: SecurityMode,
+     permission_modes: Vec<SecurityMode>,
+     allow_all_mcp_calls: bool,
+-    /// The user let this session leave the sandbox (asked once, covers every later shell command).
+-    left_sandbox: bool,
++    /// Files outside the project (or inside `.git`) the user allowed for the session, as
++    /// (tool, resolved path). Each covers that one path only.
++    session_paths: Vec<(String, PathBuf)>,
++    /// Exact commands the user lets run outside the sandbox for the session.
++    outside_commands: Vec<String>,
+     /// "Allow always" on a sandboxed shell command covers the whole session.
+     all_sandboxed_bash: bool,
+     /// One-shot: the next `check`/`check_path` call for this tool is forced
+@@ -206,7 +209,8 @@ impl PermissionChecker {
+             user_mode: mode,
+             permission_modes: resolved_modes,
+             allow_all_mcp_calls: false,
+-            left_sandbox: false,
++            session_paths: Vec::new(),
++            outside_commands: Vec::new(),
+             all_sandboxed_bash: false,
+             #[cfg(feature = "hooks")]
+             pending_forced_ask: None,
+@@ -438,14 +442,15 @@ impl PermissionChecker {
+         let abs_path = resolve_absolute(&expanded, &self.working_dir);
+ 
+         // Deny rules first — security baseline, cannot be bypassed.
+-        if self.matches_deny_rule(tool, &[&abs_path, &expanded]) {
++        let real = real_path(Path::new(&abs_path), 0);
++        if self.matches_deny_rule(tool, &[&abs_path, &expanded, &real.to_string_lossy()]) {
+             return CheckResult::Denied("Blocked by deny rule".to_string());
+         }
+         #[cfg(feature = "hooks")]
+         if let Some(result) = self.take_pending_one_shot(tool) {
+             return result;
+         }
+-        if self.is_session_allowed(tool, &expanded) || self.is_session_allowed(tool, &abs_path) {
++        if self.is_session_path_allowed(tool, &real) {
+             return CheckResult::Allowed;
+         }
+ 
+@@ -490,6 +495,49 @@ impl PermissionChecker {
+         false
+     }
+ 
++    /// The resolved path relative to the project, or `None` when a session pattern must not
++    /// cover it: outside the project, or Git's own files, which can make Git run code.
++    fn project_relative(&self, real: &Path) -> Option<PathBuf> {
++        let cwd = real_path(Path::new(&self.working_dir), 0);
++        let rel = real.strip_prefix(cwd).ok()?;
++        let git = rel.iter().any(|c| c.eq_ignore_ascii_case(".git"));
++        (!git).then(|| rel.to_path_buf())
++    }
++
++    fn is_session_path_allowed(&self, tool: &str, real: &Path) -> bool {
++        match self.project_relative(real) {
++            Some(rel) => {
++                let abs = Path::new(&self.working_dir).join(&rel);
++                self.is_session_allowed(tool, &rel.to_string_lossy())
++                    || self.is_session_allowed(tool, &abs.to_string_lossy())
++            }
++            None => self.session_paths.iter().any(|(t, p)| t == tool && p == real),
++        }
++    }
++
++    /// What "allow always" on `path` covers: the folder pattern inside the project, or `None`
++    /// for that single path.
++    pub fn session_path_scope(&self, path: &str) -> Option<String> {
++        let abs = resolve_absolute(path, &self.working_dir);
++        let rel = self.project_relative(&real_path(Path::new(&abs), 0))?;
++        Some(match rel.parent().map(|p| p.to_string_lossy()) {
++            Some(dir) if !dir.is_empty() => format!("{dir}/**"),
++            _ => "**".to_string(),
++        })
++    }
++
++    /// "Allow always" for a path tool. Decided from the resolved path, so a pattern can never
++    /// reach outside the project through `..` or a symlink.
++    pub fn allow_path_for_session(&mut self, tool: &str, path: &str) {
++        match self.session_path_scope(path) {
++            Some(pattern) => self.session_allowlist.push((tool.to_string(), Pattern::new(&pattern))),
++            None => {
++                let abs = resolve_absolute(path, &self.working_dir);
++                self.session_paths.push((tool.to_string(), real_path(Path::new(&abs), 0)));
++            }
++        }
++    }
++
+     pub fn add_session_allowlist(&mut self, tool: String, pattern_str: &str) {
+         let pattern = Pattern::new(pattern_str);
+         self.session_allowlist.push((tool.clone(), pattern));
+@@ -535,13 +583,12 @@ impl PermissionChecker {
+         self.mode
+     }
+ 
+-    #[cfg(feature = "mcp")]
+-    pub fn left_sandbox(&self) -> bool {
+-        self.left_sandbox
++    pub fn may_leave_sandbox(&self, command: &str) -> bool {
++        self.outside_commands.iter().any(|c| c == command)
+     }
+ 
+-    pub fn set_left_sandbox(&mut self, left: bool) {
+-        self.left_sandbox = left;
++    pub fn allow_outside_sandbox(&mut self, command: &str) {
++        self.outside_commands.push(command.to_string());
+     }
+ 
+     pub fn all_sandboxed_bash(&self) -> bool {
+@@ -556,7 +603,7 @@ impl PermissionChecker {
+         self.allow_all_mcp_calls = allow;
+     }
+ 
+-    fn is_path_tool(&self, tool: &str) -> bool {
++    pub(crate) fn is_path_tool(&self, tool: &str) -> bool {
+         matches!(tool, "read" | "write" | "edit" | "list_dir")
+     }
+ 
+@@ -568,12 +615,7 @@ impl PermissionChecker {
+             Path::new(&self.working_dir).join(p)
+         };
+         let cwd = Path::new(&self.working_dir);
+-        // Canonicalize to resolve symlinks before checking. If canonicalization
+-        // fails (e.g. path doesn't exist yet), fall back to syntactic normalize
+-        // so we still catch `..` traversal.
+-        let normalized = p.canonicalize().unwrap_or_else(|_| normalize_path(&p));
+-        let normalized_cwd = cwd.canonicalize().unwrap_or_else(|_| normalize_path(cwd));
+-        !normalized.starts_with(&normalized_cwd)
++        !real_path(&p, 0).starts_with(real_path(cwd, 0))
+     }
+ 
+     fn match_ext_dir(&self, path_str: &str) -> Option<Action> {
+@@ -625,7 +667,10 @@ fn resolve_absolute(path: &str, working_dir: &str) -> String {
+     }
+ }
+ 
+-fn normalize_path(path: &Path) -> PathBuf {
++/// Where a path really leads, also when it (or part of it) does not exist yet: every symlink in
++/// it is followed, including one whose target is missing, and `..` is applied after that, as
++/// the kernel does.
++fn real_path(path: &Path, depth: u8) -> PathBuf {
+     let mut result = PathBuf::new();
+     for component in path.components() {
+         match component {
+@@ -635,6 +680,14 @@ fn normalize_path(path: &Path) -> PathBuf {
+             std::path::Component::CurDir => {}
+             other => {
+                 result.push(other);
++                if let Ok(real) = result.canonicalize() {
++                    result = real;
++                } else if depth < 40
++                    && let Ok(target) = result.read_link()
++                {
++                    result.pop();
++                    result = real_path(&result.join(target), depth + 1);
++                }
+             }
+         }
+     }
+diff --git a/src/sandbox.rs b/src/sandbox.rs
+index dbf5622..573c3f6 100644
+--- a/src/sandbox.rs
++++ b/src/sandbox.rs
+@@ -534,6 +534,12 @@ impl Sandbox {
+ (allow file-write* (subpath (param "PROJECT")) (subpath (param "TMPD")) (literal "/dev/null"))
+ ; Protect Git control files, including nested repositories on case-insensitive volumes.
+ (deny file-write* (regex #"/[.][gG][iI][tT](/[cC][oO][nN][fF][iI][gG]([.][wW][oO][rR][kK][tT][rR][eE][eE])?|/[hH][oO][oO][kK][sS](/.*)?)?$"))
++; The same files of submodules and worktrees, and `commondir`, which points Git at another
++; config. Their folders cannot be moved away, edited and moved back.
++(deny file-write* (regex #"/[.][gG][iI][tT]/(.*/)?[cC][oO][mM][mM][oO][nN][dD][iI][rR]$")
++    (regex #"/[.][gG][iI][tT]/([mM][oO][dD][uU][lL][eE][sS]|[wW][oO][rR][kK][tT][rR][eE][eE][sS])/(.*/)?([cC][oO][nN][fF][iI][gG]([.][wW][oO][rR][kK][tT][rR][eE][eE])?|[hH][oO][oO][kK][sS](/.*)?)$"))
++(deny file-write-unlink (require-all (vnode-type DIRECTORY)
++    (regex #"/[.][gG][iI][tT]/([mM][oO][dD][uU][lL][eE][sS]|[wW][oO][rR][kK][tT][rR][eE][eE][sS])(/.*)?$")))
+ "#;
+         let cwd = std::env::current_dir()?.canonicalize()?;
+         if cwd.parent().is_none() || dirs::home_dir()
+diff --git a/src/tests/bash_tests.rs b/src/tests/bash_tests.rs
+index 801c61c..526d8bb 100644
+--- a/src/tests/bash_tests.rs
++++ b/src/tests/bash_tests.rs
+@@ -750,7 +750,7 @@ async fn outside_sandbox_without_a_way_to_ask_is_refused_and_does_not_run() {
+ }
+ 
+ #[tokio::test]
+-async fn allowing_the_session_asks_once_and_later_calls_need_no_answer() {
++async fn allowing_a_command_outside_the_sandbox_covers_only_that_command() {
+     let permission: PermCheck = Arc::new(Mutex::new(checker(SecurityMode::Guarded)));
+     let (tx, mut rx) = tokio::sync::mpsc::channel::<crate::permission::ask::AskRequest>(4);
+     let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+@@ -774,11 +774,16 @@ async fn allowing_the_session_asks_once_and_later_calls_need_no_answer() {
+         #[cfg(feature = "rtk")]
+         None,
+     );
+-    for reason in [Some("needs its own cache".to_string()), None] {
++    let reason = || Some("needs its own cache".to_string());
++    for (command, reason, prompts) in [
++        ("true", reason(), 1),
++        ("true", None, 1),
++        ("true ", reason(), 2),
++    ] {
+         tool.call(
+             &mut rig::tool::ToolContext::new(),
+             BashArgs {
+-                command: "true".to_string(),
++                command: command.to_string(),
+                 timeout: None,
+                 outside_sandbox: true,
+                 reason,
+@@ -786,9 +791,9 @@ async fn allowing_the_session_asks_once_and_later_calls_need_no_answer() {
+         )
+         .await
+         .unwrap();
++        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), prompts);
+     }
+-    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+-    assert!(permission.lock().unwrap().left_sandbox());
++    assert!(!permission.lock().unwrap().may_leave_sandbox("ls"));
+ }
+ 
+ #[tokio::test]
+diff --git a/src/tests/checker_tests.rs b/src/tests/checker_tests.rs
+index ad6a27b..dd4d858 100644
+--- a/src/tests/checker_tests.rs
++++ b/src/tests/checker_tests.rs
+@@ -2186,3 +2186,55 @@ fn explicit_allow_rule_does_not_bypass_project_scope() {
+         CheckResult::Ask
+     ));
+ }
++
++// --- "Allow always" for files ---
++
++#[cfg(unix)]
++#[test]
++fn allowing_project_files_never_reaches_outside_the_project_or_into_git() {
++    let root = std::env::temp_dir().join(format!("zs-scope-{}", std::process::id()));
++    let _ = std::fs::remove_dir_all(&root);
++    let project = root.join("project");
++    std::fs::create_dir_all(project.join("src")).unwrap();
++    std::fs::create_dir_all(project.join(".git")).unwrap();
++    std::fs::create_dir_all(root.join("other")).unwrap();
++    std::os::unix::fs::symlink(root.join("other"), project.join("src/link")).unwrap();
++    std::os::unix::fs::symlink(root.join("missing"), project.join("src/dangling")).unwrap();
++    let checker = || {
++        PermissionChecker::new(
++            &PermissionConfigs::default(),
++            SecurityMode::Guarded,
++            Some(project.clone()),
++            default_modes(),
++        )
++    };
++    let full = |p: &str| project.join(p).to_string_lossy().to_string();
++
++    let mut c = checker();
++    c.allow_path_for_session("write", "README.md");
++    for path in ["README.md", "./a.txt", "src/deep/new.rs", "src/../b.txt", &full("c.txt")] {
++        assert_eq!(c.check_path("write", path), CheckResult::Allowed, "{path}");
++    }
++    let outside = [
++        "/etc/x", "../x", "~/.zshrc", "src/../../x", "src/link/new.txt", "src/dangling",
++        "src/dangling/x", ".git/config", "src/.GIT/hooks/pre-commit",
++    ];
++    for path in outside.iter().map(|p| p.to_string()).chain([full("../x")]) {
++        assert_eq!(c.check_path("write", &path), CheckResult::Ask, "{path}");
++    }
++    assert_eq!(c.check_path("edit", "README.md"), CheckResult::Ask);
++
++    let mut c = checker();
++    c.allow_path_for_session("write", "src/a.rs");
++    assert_eq!(c.session_path_scope("src/a.rs").as_deref(), Some("src/**"));
++    assert_eq!(c.check_path("write", "src/b.rs"), CheckResult::Allowed);
++    assert_eq!(c.check_path("write", "b.rs"), CheckResult::Ask);
++    assert_eq!(c.check_path("write", "src/../../x"), CheckResult::Ask);
++
++    let mut c = checker();
++    c.allow_path_for_session("read", "../other/a.txt");
++    assert_eq!(c.session_path_scope("../other/a.txt"), None);
++    assert_eq!(c.check_path("read", "src/link/a.txt"), CheckResult::Allowed);
++    assert_eq!(c.check_path("read", "../other/b.txt"), CheckResult::Ask);
++    let _ = std::fs::remove_dir_all(&root);
++}

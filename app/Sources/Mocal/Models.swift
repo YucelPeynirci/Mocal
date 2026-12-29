@@ -6,6 +6,8 @@ struct ToolActivity: Identifiable, Equatable {
     var title: String
     var status: String
     var output: String = ""
+    /// Kept only until the call has finished.
+    var change: ACPClient.FileChange? = nil
 }
 
 struct ChatItem: Identifiable, Equatable {
@@ -398,7 +400,14 @@ final class ProjectTab: ObservableObject, Identifiable {
             try await fresh.initialize()
             var id = current
             do { try await fresh.loadSession(id: current, cwd: folder.path) }
-            catch { id = try await fresh.newSession(cwd: folder.path) }   // nothing stored yet
+            catch {
+                id = try await fresh.newSession(cwd: folder.path)
+                // Without an answer yet, nothing was stored and nothing is lost.
+                if client === old, items.contains(where: { $0.kind == .assistant }) {
+                    items.append(.init(kind: .notice, text: "This chat could not be reloaded. The assistant no longer sees the messages above."))
+                    invalidate()
+                }
+            }
             guard client === old else { fresh.terminate(); return }
             old.onEvent = nil
             client = fresh
@@ -575,6 +584,16 @@ final class ProjectTab: ObservableObject, Identifiable {
         context = nil
     }
 
+    /// The new text of the file a write or edit request is about.
+    func change(for request: ACPClient.PermissionRequest) -> ACPClient.FileChange? {
+        guard let tool = ["write: ", "edit: "].first(where: request.title.hasPrefix) else { return nil }
+        let path = (String(request.title.dropFirst(tool.count)) as NSString).expandingTildeInPath
+        for item in items.reversed() {
+            if case .tool(let activity) = item.kind, let change = activity.change, change.path == path { return change }
+        }
+        return nil
+    }
+
     func handle(_ event: ACPClient.Event) {
         switch event {
         case .message(let t): stream(.message, t); return
@@ -586,14 +605,15 @@ final class ProjectTab: ObservableObject, Identifiable {
         switch event {
         case .message, .userMessage, .thought:
             break
-        case .toolStarted(let id, let title):
-            items.append(.init(kind: .tool(.init(id: id, title: title, status: "running"))))
+        case .toolStarted(let id, let title, let change):
+            items.append(.init(kind: .tool(.init(id: id, title: title, status: "running", change: change))))
             invalidate()
         case .toolUpdated(let id, let status, let output):
             if let i = items.lastIndex(where: { if case .tool(let a) = $0.kind { return a.id == id } else { return false } }),
                case .tool(var a) = items[i].kind {
                 if !status.isEmpty { a.status = status }
                 if !output.isEmpty { a.output = output }
+                if status == "completed" || status == "failed" { a.change = nil }
                 items[i].kind = .tool(a)
                 invalidate()
             }

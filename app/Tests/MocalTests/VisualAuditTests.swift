@@ -165,5 +165,18 @@ final class VisualAuditTests: XCTestCase {
         ])
         try render(chatScreen, size: NSSize(width: 640, height: 440), dark: false,
                    to: outDir.appendingPathComponent("permission-long.png"))
+
+        // 6. A new file: its text is shown before the user allows it.
+        tab.handle(.toolStarted(id: "w", title: "write notes.txt", change: .init(["path": "notes.txt", "content": "First line\nSecond line\nThird line"])))
+        tab.permission = .init(rpcID: 1, title: "write: notes.txt", options: [
+            .init(id: "once", name: "Allow once", kind: "allow_once"),
+            .init(id: "always", name: "Allow new files in this project this session", kind: "allow_always"),
+            .init(id: "no", name: "Reject", kind: "reject_once"),
+        ])
+        XCTAssertEqual(tab.change(for: tab.permission!)?.text, "First line\nSecond line\nThird line")
+        try render(chatScreen, size: NSSize(width: 640, height: 440), dark: false,
+                   to: outDir.appendingPathComponent("permission-write.png"))
+        tab.handle(.toolUpdated(id: "w", status: "completed", output: "ok"))
+        XCTAssertNil(tab.change(for: tab.permission!))
     }
 }

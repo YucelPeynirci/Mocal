@@ -268,7 +268,16 @@ final class AppUpdater: ObservableObject {
         let lock = directory.appendingPathComponent(".Mocal.install-lock")
         let backup = directory.appendingPathComponent(".Mocal.previous")
         guard canReplace() else { throw UpdateError("Wait for running tasks to finish before updating.") }
-        try fm.createSymbolicLink(atPath: lock.path, withDestinationPath: String(getpid()))
+        // A lock whose owner is gone was left by an update that was killed.
+        if let owner = try? fm.destinationOfSymbolicLink(atPath: lock.path), let pid = pid_t(owner), pid > 0,
+           kill(pid, 0) != 0, errno == ESRCH {
+            try fm.removeItem(at: lock)
+        }
+        do {
+            try fm.createSymbolicLink(atPath: lock.path, withDestinationPath: String(getpid()))
+        } catch CocoaError.fileWriteFileExists {
+            throw UpdateError("Another Mocal update is running. Try again when it has finished.")
+        }
         defer { try? fm.removeItem(at: lock) }
         guard !fm.fileExists(atPath: backup.path),
               (try? fm.destinationOfSymbolicLink(atPath: backup.path)) == nil,

@@ -281,6 +281,12 @@ struct ChatView: View {
     static let columnWidth: CGFloat = 780
     static let horizontalPadding: CGFloat = 20
 
+    private var waitingText: String {
+        store.tabs.contains { $0.id != tab.id && $0.busy }
+            ? "Preparing a reply… Another chat is also working, so this can take longer."
+            : "Preparing a reply…"
+    }
+
     private var waitingForReply: Bool {
         guard tab.busy, tab.permission == nil else { return false }
         if case .user = tab.items.last?.kind { return true }
@@ -352,7 +358,7 @@ struct ChatView: View {
                             let elapsed = Int(max(0, context.date.timeIntervalSince(started)))
                             HStack(spacing: 8) {
                                 ProgressView().controlSize(.small).accessibilityHidden(true)
-                                Text(elapsed >= 5 ? "Preparing a reply… (\(elapsed)s)" : "Preparing a reply…")
+                                Text(waitingText + (elapsed >= 5 ? " (\(elapsed)s)" : ""))
                                     .monospacedDigit()
                             }
                             .font(.callout).foregroundStyle(.secondary)
@@ -360,7 +366,7 @@ struct ChatView: View {
                     } else {
                         HStack(spacing: 8) {
                             ProgressView().controlSize(.small).accessibilityHidden(true)
-                            Text("Preparing a reply…")
+                            Text(waitingText)
                         }
                         .font(.callout).foregroundStyle(.secondary)
                     }
@@ -693,6 +699,15 @@ struct PermissionBar: View {
                 Text("Long request: scroll to read all of it before you allow it.").font(.caption).foregroundStyle(.secondary)
             } else {
                 command
+            }
+            if let change = tab.change(for: request), !change.text.isEmpty {
+                ScrollView {
+                    Text(change.text).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading).padding(6)
+                }
+                .frame(height: min(150, CGFloat(change.text.filter(\.isNewline).count + 2) * 15 + 12))
+                .background(.background.secondary, in: RoundedRectangle(cornerRadius: 6))
+                .accessibilityLabel("Proposed text")
             }
             ViewThatFits(in: .horizontal) {
                 HStack { options }

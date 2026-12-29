@@ -53,7 +53,7 @@ final class RepairTests: XCTestCase {
         tab.busy = true
         for busy in [true, false] {
             tab.busy = busy
-            if !busy { try fm.createSymbolicLink(atPath: lock.path, withDestinationPath: "123") }
+            if !busy { try fm.createSymbolicLink(atPath: lock.path, withDestinationPath: "1") }
             do {
                 try await AppUpdater.replace(staged, at: target, canReplace: allowed) { XCTFail() }
                 XCTFail()
@@ -61,8 +61,10 @@ final class RepairTests: XCTestCase {
             XCTAssertTrue(has(target, "old"))
             XCTAssertTrue(has(staged, "new"))
         }
-        XCTAssertEqual(try fm.destinationOfSymbolicLink(atPath: lock.path), "123")
+        XCTAssertEqual(try fm.destinationOfSymbolicLink(atPath: lock.path), "1")
         try fm.removeItem(at: lock)
+        // Left by an update that was killed: no process has this number.
+        try fm.createSymbolicLink(atPath: lock.path, withDestinationPath: "2147483646")
         enum Failure: Error { case launch }
         do {
             try await AppUpdater.replace(staged, at: target, canReplace: allowed) {
