@@ -4,6 +4,11 @@ import Foundation
 /// One process serves one project folder: ZeroStack runs tools in its launch
 /// directory, so isolation between projects is process-level.
 final class ACPClient: @unchecked Sendable {
+    static func tokenCount(_ value: Any?) -> UInt64? {
+        guard let value, type(of: value) == Int.self, let n = value as? Int else { return nil }
+        return UInt64(exactly: n)
+    }
+
     enum Event {
         case message(String)
         /// Replay of a stored user message while a conversation is loaded.
@@ -221,8 +226,8 @@ final class ACPClient: @unchecked Sendable {
             }.joined(separator: "\n") ?? ""
             onEvent?(.toolUpdated(id: update["toolCallId"] as? String ?? "", status: update["status"] as? String ?? "", output: text))
         case "usage_update":
-            guard let used = (update["used"] as? NSNumber)?.uint64Value,
-                  let size = (update["size"] as? NSNumber)?.uint64Value else { return }
+            guard let used = Self.tokenCount(update["used"]),
+                  let size = Self.tokenCount(update["size"]), size > 0 else { return }
             let phase = (update["_meta"] as? [String: Any])?["phase"] as? String ?? "measured"
             onEvent?(.usage(used: used, size: size, phase: phase))
         default: break

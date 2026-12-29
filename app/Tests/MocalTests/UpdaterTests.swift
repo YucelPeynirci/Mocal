@@ -27,6 +27,7 @@ final class UpdaterTests: XCTestCase {
             "prerelease": true,
             "html_url": "https://github.com/YucelPeynirci/Mocal/releases/tag/v0.0.3",
             "assets": [
+              {"name": "Mocal.zip.sig", "browser_download_url": "https://example.com/Mocal.zip.sig"},
               {"name": "install.sh", "browser_download_url": "https://github.com/YucelPeynirci/Mocal/releases/download/v0.0.3/install.sh"},
               {"name": "Mocal.zip", "browser_download_url": "https://github.com/YucelPeynirci/Mocal/releases/download/v0.0.3/Mocal.zip", "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
             ]
@@ -45,6 +46,7 @@ final class UpdaterTests: XCTestCase {
         let update = try UpdaterLogic.latestUpdate(from: json, current: SemVer("0.0.2")!)
         XCTAssertEqual(update?.version, SemVer("0.0.3"))
         XCTAssertEqual(update?.expectedSHA256, String(repeating: "a", count: 64))
+        XCTAssertEqual(update?.signatureURL?.lastPathComponent, "Mocal.zip.sig")
         XCTAssertEqual(update?.installerURL?.lastPathComponent, "install.sh")
 
         let none = try UpdaterLogic.latestUpdate(from: json, current: SemVer("0.0.3")!)

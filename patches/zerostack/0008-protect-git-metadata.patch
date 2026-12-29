@@ -1,0 +1,8 @@
+diff --git a/src/sandbox.rs b/src/sandbox.rs
+--- a/src/sandbox.rs
++++ b/src/sandbox.rs
+@@ -534,2 +534,4 @@
+ (allow file-write* (subpath (param "PROJECT")) (subpath (param "TMPD")) (literal "/dev/null"))
++; Protect Git control files, including nested repositories on case-insensitive volumes.
++(deny file-write* (regex #"/[.][gG][iI][tT](/[cC][oO][nN][fF][iI][gG]([.][wW][oO][rR][kK][tT][rR][eE][eE])?|/[hH][oO][oO][kK][sS](/.*)?)?$"))
+ "#;

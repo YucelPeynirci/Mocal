@@ -1,5 +1,7 @@
 # microMLX
 
+Mocal reserves a kernel-selected loopback listener for the lifetime of its engine controller. Patch 0001 accepts the inherited socket on standard input when Mocal sets `MOCAL_INHERIT_LISTENER`. It checks the address before serving. This keeps the same endpoint reserved between model changes without trusting an existing HTTP responder. Standalone launches retain normal TCP binding.
+
 `microMLX` (MIT, https://github.com/YucelPeynirci/microMLX) is Mocal's lean Rust inference engine built directly on top of the bundled macOS 14.0 `libmlx.dylib` (v0.33.0). It implements the `mlx-lm` `qwen4_moe` architecture without Python, Homebrew, or external runtime dependencies, and is pinned by commit in `scripts/build-micromlx.sh`.
 
 ## Architecture

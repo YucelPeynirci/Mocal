@@ -21,7 +21,7 @@
 curl -fsSL --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/YucelPeynirci/Mocal/main/install-latest.sh | /bin/sh
 ```
 
-Launch **Mocal** from `~/Applications/Mocal.app` (or run `open ~/Applications/Mocal.app`). Mocal also checks for updates in-app, or you can close Mocal and rerun the command above to update.
+Launch **Mocal** from `~/Applications/Mocal.app` (or run `open ~/Applications/Mocal.app`). Mocal checks for updates in-app. In-app installation requires a trusted signing key in the installed build and a signed update. You can also close Mocal and rerun the command above to update.
 
 - **Self-contained & non-admin:** Uses only built-in macOS tools, verifies the archive SHA-256 and bundle signature, and installs into your home directory. All runtime dependencies are bundled.
 - **Disk & platform notes:** ~29 GiB free disk space is needed for the default model. Current pre-releases use ad-hoc signing without Apple notarization; runtime testing covers macOS 27.2.1. See [Releases](https://github.com/YucelPeynirci/Mocal/releases) and [Verification Notes](docs/RELEASE.md).

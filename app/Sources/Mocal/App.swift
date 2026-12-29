@@ -123,7 +123,7 @@ struct MocalApp: App {
                     .disabled(store.tabs.count < 2)
             }
         }
-        Settings { MocalSettings().environmentObject(store) }
+        Settings { MocalSettings().environmentObject(store).disabled(store.replacingApp) }
     }
 }
 
@@ -196,6 +196,16 @@ final class Store: ObservableObject {
 
     deinit {
         if let quitObserver { NotificationCenter.default.removeObserver(quitObserver) }
+    }
+
+    @Published var replacingApp = false
+    var canUpdate: Bool {
+        guard !replacingApp, !switchingModel, !optionalDownload.isActive,
+              !tabs.contains(where: { $0.busy || $0.loadingConversation }) else { return false }
+        switch setup {
+        case .checking, .starting, .downloading, .verifying: return false
+        default: return true
+        }
     }
 
     var hasBusyTabs: Bool { tabs.contains(where: \.busy) }
@@ -415,6 +425,7 @@ final class Store: ObservableObject {
     /// Ensures the single shared engine is running the requested model for a chat turn.
     /// Returns `.ready(switched: true)` when the engine switched models and the tab's agent should refresh.
     func ensureModelActive(_ modelID: String?, for tabID: UUID) async -> ModelSwitchOutcome {
+        guard !replacingApp else { return .failed("An update is being installed.") }
         if setup == .external { return .ready(switched: false) }
         guard let target = installedModel(forID: modelID),
               ModelDownloader.isInstalled(target, in: models) else {
@@ -743,7 +754,7 @@ final class Store: ObservableObject {
             return await self.ensureModelActive(modelID, for: tabID)
         })
         // Keep UpdateBanner's canInstall and other Store-driven UI live with tab.busy.
-        busyCancellables[tab.id] = tab.$busy.sink { [weak self] _ in self?.objectWillChange.send() }
+        busyCancellables[tab.id] = tab.$busy.combineLatest(tab.$loadingConversation).sink { [weak self] _ in self?.objectWillChange.send() }
         tabs.append(tab)
         selection = tab.id
         if save {

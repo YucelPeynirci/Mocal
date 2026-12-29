@@ -14,7 +14,7 @@ final class EngineTests: XCTestCase {
     func testImmediateExitAllowsRetry() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: dir) }
-        let engine = Engine(port: 18997)
+        let engine = Engine()
         for _ in 0..<2 {
             await engine.start(executable: URL(fileURLWithPath: "/usr/bin/false"),
                                modelDir: dir, cacheDir: dir)
@@ -35,7 +35,7 @@ final class EngineTests: XCTestCase {
         let script = root.appendingPathComponent("stub-engine.sh")
         try "#!/bin/sh\ntrap '' TERM\nsleep 30\n".write(to: script, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
-        let engine = Engine(port: 18998)
+        let engine = Engine()
         // start() will poll /health and eventually fail, but the process is running.
         // Launch start in a background task, wait briefly, then call stopForModelChange.
         let startTask = Task {
@@ -43,6 +43,7 @@ final class EngineTests: XCTestCase {
         }
         // Give the process a moment to launch.
         try await Task.sleep(for: .milliseconds(500))
+        XCTAssertEqual(engine.state, .starting)
         let result = await engine.stopForModelChange()
         XCTAssertTrue(result, "stopForModelChange must succeed after force-killing a SIGTERM-ignoring process")
         XCTAssertEqual(engine.state, .stopped)
@@ -50,7 +51,8 @@ final class EngineTests: XCTestCase {
     }
 
     func testStopForModelChangeOnStoppedEngineReturnsTrue() async throws {
-        let engine = Engine(port: 18995)
+        let engine = Engine()
+        XCTAssertEqual(engine.state, .starting)
         let result = await engine.stopForModelChange()
         XCTAssertTrue(result, "stopForModelChange on a stopped engine must return true")
         XCTAssertEqual(engine.state, .stopped)
@@ -384,8 +386,19 @@ final class SandboxToolchainTests: XCTestCase {
         let py = try await run(tab, "/usr/bin/python3 -c 'print(6*7)'")
         XCTAssertTrue(py.contains("42"), "system python3 must run in the sandbox: \(py)")
         XCTAssertFalse(py.contains("xcode-select"), py)
-        let git = try await run(tab, "git init -q . && git --version")
+        let git = try await run(tab, "git --version")
         XCTAssertTrue(git.contains("git version"), git)
+
+        let hooks = folder.appendingPathComponent(".git/hooks")
+        try FileManager.default.createDirectory(at: hooks, withIntermediateDirectories: true)
+        for path in [".git/config", ".git/config.worktree", ".git/hooks/test"] {
+            _ = try await run(tab, "echo fixture > " + path)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent(path).path))
+        }
+        _ = try await run(tab, "echo fixture > .git/index.lock")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: folder.appendingPathComponent(".git/index.lock").path))
+        _ = try await run(tab, "echo fixture > ordinary.txt")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: folder.appendingPathComponent("ordinary.txt").path))
 
         // A virtualenv inside the project is found first.
         let venv = folder.appendingPathComponent(".venv/bin")

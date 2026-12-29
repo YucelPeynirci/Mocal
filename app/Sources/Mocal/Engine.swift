@@ -14,14 +14,43 @@ final class Engine: ObservableObject {
     private var telemetryEnd: UInt64 = 0
     private var lastPerformance: InferencePerformance?
     private(set) var bestPrefillTps: Double?
-    let port: Int
+    private(set) var port: Int
+    private var listener: FileHandle?
 
     nonisolated static let defaultSsdCacheLimitGiB = 20
     nonisolated static let ssdCacheLimitOptionsGiB = [5, 10, 20, 40, 80, 0]
 
-    init(port: Int = 18080) { self.port = port }
+    init(port: Int = 0) { self.port = port }
 
     var endpoint: String { "http://127.0.0.1:\(port)/v1" }
+
+    /// Keep the same kernel-owned endpoint across model changes and ACP retries.
+    /// No discovery request or prompt can go to a process that bound the port first.
+    func reserveEndpoint() throws -> FileHandle {
+        if let listener { return listener }
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw POSIXError(.ENFILE) }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        var address = sockaddr_in()
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_addr.s_addr = INADDR_LOOPBACK.bigEndian
+        guard let requested = UInt16(exactly: port) else { throw POSIXError(.EINVAL) }
+        address.sin_port = requested.bigEndian
+        var length = socklen_t(address.sin_len)
+        try withUnsafeMutablePointer(to: &address) { pointer in
+            try pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { addr in
+                guard fcntl(fd, F_SETFD, FD_CLOEXEC) == 0,
+                      bind(fd, addr, length) == 0, listen(fd, SOMAXCONN) == 0,
+                      getsockname(fd, addr, &length) == 0 else {
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+            }
+        }
+        port = Int(UInt16(bigEndian: address.sin_port))
+        listener = handle
+        return handle
+    }
 
     func start(executable: URL, modelDir: URL, cacheDir: URL, ssdMaxGiB: Int = Engine.defaultSsdCacheLimitGiB) async {
         guard process == nil else { return }
@@ -43,6 +72,8 @@ final class Engine: ObservableObject {
             lastPerformance = nil
             bestPrefillTps = nil
             let p = Process()
+            p.standardInput = try reserveEndpoint()
+            p.environment = ProcessInfo.processInfo.environment.merging(["MOCAL_INHERIT_LISTENER": "1"]) { _, new in new }
             p.executableURL = executable
             let args = ["--model-dir", modelDir.path, "--host", "127.0.0.1", "--port", "\(port)",
                         "--ssd-cache-dir", cacheDir.path,
@@ -63,7 +94,10 @@ final class Engine: ObservableObject {
             }
             try p.run()
             process = p
-            for _ in 0..<2000 {                      // model load can take a while
+            // The reserved listener can accept a connection while the model is
+            // loading. Bound elapsed time even when every health request times out.
+            let deadline = ContinuousClock.now + .seconds(300)
+            while ContinuousClock.now < deadline {
                 let responding = await healthy()
                 guard process === p else { return }
                 guard p.isRunning else {

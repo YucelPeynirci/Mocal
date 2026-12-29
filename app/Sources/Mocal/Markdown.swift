@@ -51,13 +51,18 @@ enum Markdown {
             let piece = AttributedString(text[run.range])
             let comps = run.presentationIntent?.components ?? []
             guard let inner = comps.first else { append(.paragraph, key: -1, piece); continue }
-            if case .tableCell = inner.kind, let table = comps.last, comps.count >= 3 {
+            if case .tableCell(let column) = inner.kind, let table = comps.last, comps.count >= 3 {
                 let row = comps[1].identity
                 if tableID != table.identity {
                     blocks.append(MDBlock(id: blocks.count, kind: .table)); tableID = table.identity; rowID = nil
                 }
                 if rowID != row { blocks[blocks.count - 1].rows.append([]); rowID = row }
-                blocks[blocks.count - 1].rows[blocks[blocks.count - 1].rows.count - 1].append(piece)
+                let block = blocks.count - 1
+                let index = blocks[block].rows.count - 1
+                while blocks[block].rows[index].count <= column {
+                    blocks[block].rows[index].append(AttributedString())
+                }
+                blocks[block].rows[index][column] += piece
                 currentKey = -2
                 continue
             }

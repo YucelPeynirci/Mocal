@@ -4,6 +4,14 @@
 
 The prebuilt arm64 ZIP contains the app, ZeroStack, microMLX, `libmlx.dylib`, the Metal libraries and the fixed model manifest. The installer uses only macOS tools and writes under `~/Applications`. The app keeps its model, chat data and cache under `~/Library/Application Support/Mocal`. Opening a project allows approved file changes in that project.
 
+### In-app updates
+
+Set `MOCAL_UPDATE_PUBLIC_KEY` to the path of the offline release signer's raw 32-byte Ed25519 **public** key when packaging. Keep the private key offline. Sign the 64 lowercase ASCII hexadecimal characters of the final ZIP SHA-256, without whitespace or a newline. Publish the raw 64-byte detached signature as `Mocal.zip.sig` alongside `Mocal.zip`. Preserve the trusted public key across builds. Bootstrap the first trusted build through an independently verified installation. Builds without a bundled key and releases without a valid signature cannot perform in-app replacement. Never obtain a replacement key from the release feed.
+
+The updater uses the installer's lock and recovery paths. It checks the bundle identity, version and minimum OS before an atomic exchange on the installation volume. It keeps the old app until Launch Services reports success and swaps it back on failure.
+
+### Command-line installation
+
 Given `install.sh`, a trusted HTTPS archive URL and its expected SHA-256 digest from a trusted source, install or update with one terminal command.
 
 ```sh

@@ -412,39 +412,19 @@ final class ProjectTab: ObservableObject, Identifiable {
     /// Switches to a stored conversation of this folder (replayed as text; tools are not re-run).
     func open(_ summary: ACPClient.SessionSummary) {
         guard let client, !busy, !loadingConversation, summary.id != sessionID else { return }
-        let previousSession = sessionID
-        loadingConversation = true
-        sessionID = nil
-        dropStream()
-        items = []
-        context = nil
-        conversationCount += 1
-        invalidate()
-        Task {
-            defer { loadingConversation = false }
-            guard self.client === client else { return }
-            do {
-                try await client.loadSession(id: summary.id, cwd: folder.path)
-                guard self.client === client else { return }
-                flushStream()
-                markStoppedTurns()
-                sessionID = summary.id
-                selectedModelID = SessionModelStore.shared.modelID(for: summary.id)
-            } catch {
-                guard self.client === client else { return }
-                sessionID = previousSession
-                items.append(.init(kind: .notice, text: Self.friendlyError(error)))
-                invalidate()
-            }
-        }
+        switchConversation(client, to: summary)
     }
 
     func newChat() {
         guard let client, !busy, !loadingConversation else { return }
-        let previousSession = sessionID
+        switchConversation(client, to: nil)
+    }
+
+    private func switchConversation(_ client: ACPClient, to summary: ACPClient.SessionSummary?) {
+        flushStream()
+        let previous = (items, context, sessionID)
         loadingConversation = true
         sessionID = nil
-        dropStream()
         items = []
         context = nil
         conversationCount += 1
@@ -453,13 +433,22 @@ final class ProjectTab: ObservableObject, Identifiable {
             defer { loadingConversation = false }
             guard self.client === client else { return }
             do {
-                let id = try await client.newSession(cwd: folder.path)
+                let id: String
+                if let summary {
+                    try await client.loadSession(id: summary.id, cwd: folder.path)
+                    id = summary.id
+                } else {
+                    id = try await client.newSession(cwd: folder.path)
+                }
                 guard self.client === client else { return }
+                flushStream()
+                markStoppedTurns()
                 sessionID = id
-                selectedModelID = nil
+                selectedModelID = summary == nil ? nil : SessionModelStore.shared.modelID(for: id)
             } catch {
-                guard self.client === client else { return }
-                sessionID = previousSession
+                guard self.client === client || needsReconnect && self.client == nil else { return }
+                dropStream()
+                (items, context, sessionID) = previous
                 items.append(.init(kind: .notice, text: Self.friendlyError(error)))
                 invalidate()
             }

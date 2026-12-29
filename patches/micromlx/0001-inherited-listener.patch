@@ -1,0 +1,19 @@
+diff --git a/src/server.rs b/src/server.rs
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -989,3 +989,14 @@
+     let addr = format!("{}:{}", cfg.host, cfg.port);
+-    let listener = tokio::net::TcpListener::bind(&addr).await?;
++    let listener = if std::env::var_os("MOCAL_INHERIT_LISTENER").is_some() {
++        use std::os::fd::AsFd;
++        let fd = std::io::stdin().as_fd().try_clone_to_owned()?;
++        let socket = std::net::TcpListener::from(fd);
++        if socket.local_addr()?.to_string() != addr {
++            return Err("unexpected inherited listener address".into());
++        }
++        socket.set_nonblocking(true)?;
++        tokio::net::TcpListener::from_std(socket)?
++    } else {
++        tokio::net::TcpListener::bind(&addr).await?
++    };
+     axum::serve(listener, app)

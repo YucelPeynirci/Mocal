@@ -5,12 +5,10 @@ struct ContentView: View {
     @EnvironmentObject var store: Store
     var body: some View {
         VStack(spacing: 0) {
-            UpdateBanner(updater: store.updater, canInstall: !store.hasBusyTabs) {
-                store.tabs.forEach { $0.close() }
-                store.engine.stop()
-            }
+            UpdateBanner(updater: store.updater, canInstall: store.canUpdate, canReplace: { store.canUpdate }, replacing: { store.replacingApp = $0 })
             if store.setup == .ready || store.setup == .external { workspace } else { SetupView() }
         }
+        .disabled(store.replacingApp)
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 SettingsLink { Label("Settings", systemImage: "gearshape") }
@@ -935,7 +933,8 @@ struct SetupView: View {
 struct UpdateBanner: View {
     @ObservedObject var updater: AppUpdater
     var canInstall: Bool = true
-    var beforeReplace: () -> Void
+    var canReplace: () -> Bool
+    var replacing: (Bool) -> Void
 
     var body: some View {
         if !updater.dismissed {
@@ -948,7 +947,7 @@ struct UpdateBanner: View {
                     Text("Mocal v\(release.version.string) is available.")
                         .font(.callout)
                     Spacer()
-                    Button("Update Now") { updater.install(release, beforeReplace: beforeReplace) }
+                    Button("Update Now") { updater.install(release, canReplace: canReplace, replacing: replacing) }
                         .buttonStyle(.borderedProminent).controlSize(.small)
                         .disabled(!canInstall)
                         .help(canInstall ? "Download and install v\(release.version.string)" : "Wait for running tasks to finish before updating")
@@ -972,7 +971,7 @@ struct UpdateBanner: View {
                     Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
                     Text("Update failed: \(message)").font(.callout).lineLimit(1)
                     Spacer()
-                    Button("Retry") { updater.install(release, beforeReplace: beforeReplace) }
+                    Button("Retry") { updater.install(release, canReplace: canReplace, replacing: replacing) }
                         .buttonStyle(.bordered).controlSize(.small)
                         .disabled(!canInstall)
                     Button { updater.dismissed = true } label: { Image(systemName: "xmark") }
