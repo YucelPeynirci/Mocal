@@ -610,8 +610,7 @@ final class ProjectTab: ObservableObject, Identifiable {
                 ready = false
                 busy = false
                 permission = nil
-                client = nil
-                sessionID = nil
+                client = nil      // sessionID stays: Reconnect returns to this chat, not the newest one
                 context = nil
                 needsReconnect = true
             }

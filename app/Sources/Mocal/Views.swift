@@ -686,10 +686,14 @@ struct PermissionBar: View {
         VStack(alignment: .leading, spacing: 6) {
             Label(outsideSandbox ? "Leave the sandbox?" : "Permission required",
                   systemImage: outsideSandbox ? "exclamationmark.shield" : "lock.shield").font(.headline)
-            // The whole command is shown, never cut with "…".
-            Text(request.title).textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
-                .accessibilityLabel(request.title)
+            // The whole command is shown, never cut with "…". A long one scrolls, so the
+            // buttons stay in the window.
+            if request.title.count > 600 || request.title.filter(\.isNewline).count > 7 {
+                ScrollView { command.frame(maxWidth: .infinity, alignment: .leading) }.frame(height: 150)
+                Text("Long request: scroll to read all of it before you allow it.").font(.caption).foregroundStyle(.secondary)
+            } else {
+                command
+            }
             ViewThatFits(in: .horizontal) {
                 HStack { options }
                 VStack(alignment: .leading) { options }
@@ -698,6 +702,12 @@ struct PermissionBar: View {
         .padding(12).frame(maxWidth: .infinity, alignment: .leading)
         .background(tone.opacity(outsideSandbox ? 0.2 : 0.13), in: RoundedRectangle(cornerRadius: 12))
         .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(tone.opacity(outsideSandbox ? 0.5 : 0.24)))
+    }
+
+    private var command: some View {
+        Text(request.title).textSelection(.enabled)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityLabel(request.title)
     }
 
     @ViewBuilder
@@ -956,6 +966,7 @@ struct UpdateBanner: View {
                         .disabled(!canInstall)
                         .help(canInstall ? "Download and install v\(release.version.string)" : "Wait for running tasks to finish before updating")
                     Button { updater.dismissed = true } label: { Image(systemName: "xmark") }
+                        .accessibilityLabel("Dismiss").help("Dismiss")
                         .buttonStyle(.plain).foregroundStyle(.secondary)
                 }
                 .padding(.horizontal, 12).padding(.vertical, 8)
@@ -973,12 +984,13 @@ struct UpdateBanner: View {
             case .failed(let release, let message):
                 HStack(spacing: 10) {
                     Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-                    Text("Update failed: \(message)").font(.callout).lineLimit(1)
+                    Text("Update failed: \(message)").font(.callout).lineLimit(3).help(message)
                     Spacer()
                     Button("Retry") { updater.install(release, canReplace: canReplace, replacing: replacing) }
                         .buttonStyle(.bordered).controlSize(.small)
                         .disabled(!canInstall)
                     Button { updater.dismissed = true } label: { Image(systemName: "xmark") }
+                        .accessibilityLabel("Dismiss").help("Dismiss")
                         .buttonStyle(.plain).foregroundStyle(.secondary)
                 }
                 .padding(.horizontal, 12).padding(.vertical, 8)

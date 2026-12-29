@@ -208,6 +208,7 @@ struct ModelsSettingsTab: View {
     @State private var searchError: String?
     @State private var actionStatus: String?
     @State private var switching = false
+    @State private var deleting: Manifest.Model?
 
     init(query: String = "", results: [ModelSource.SearchResult] = [], candidate: Manifest.Model? = nil) {
         _query = State(initialValue: query)
@@ -277,17 +278,14 @@ struct ModelsSettingsTab: View {
                                     .disabled(switching || !store.canSelectModel || store.hasBusyTabs)
                             }
                             Button(role: .destructive) {
-                                if !store.removeOptionalModel(model) {
-                                    actionStatus = "Switch away from this model and finish active chats before deleting it."
-                                } else {
-                                    actionStatus = "Removed \(model.name)."
-                                }
+                                deleting = model
                             } label: {
                                 Image(systemName: "trash")
                             }
                             .buttonStyle(.borderless)
                             .disabled(isActive || store.hasBusyTabs)
                             .help(isActive ? "Active model cannot be deleted" : "Delete downloaded model")
+                            .accessibilityLabel("Delete \(model.name)")
                         }
                     }
                 }
@@ -377,6 +375,15 @@ struct ModelsSettingsTab: View {
             }
         }
         .formStyle(.grouped)
+        .confirmationDialog("Delete \(deleting?.name ?? "model")?", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
+                            presenting: deleting) { model in
+            Button("Delete", role: .destructive) {
+                actionStatus = store.removeOptionalModel(model) ? "Removed \(model.name)."
+                    : "Switch away from this model and finish active chats before deleting it."
+            }
+        } message: { model in
+            Text("This frees \(sizeString(model.totalBytes)). To use the model again, you must download it again.")
+        }
     }
 
     @ViewBuilder

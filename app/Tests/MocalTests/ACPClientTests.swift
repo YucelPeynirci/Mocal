@@ -86,6 +86,41 @@ final class ProjectTabTests: XCTestCase {
         XCTAssertEqual(tab.draft, "Keep this unsent message")
     }
 
+    func testReconnectReturnsToTheOpenChatNotTheNewest() async throws {
+        guard let exe = ProcessInfo.processInfo.environment["MOCAL_ZEROSTACK"] else {
+            throw XCTSkip("MOCAL_ZEROSTACK not set")
+        }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let folder = root.appendingPathComponent("two-chats")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let settings = AgentSettings(executable: URL(fileURLWithPath: exe), dataDir: root.appendingPathComponent("data"),
+                                     endpoint: "http://127.0.0.1:18999/v1", model: "stub")
+        let tab = ProjectTab(folder: folder, settings: { settings })
+        defer { tab.close() }
+        func idle() async throws {
+            for _ in 0..<100 where tab.busy || tab.loadingConversation { try await Task.sleep(for: .milliseconds(100)) }
+        }
+        await tab.start()
+        tab.send("lang?")
+        try await idle()
+        let older = try XCTUnwrap(tab.currentSessionID)
+        tab.newChat()
+        try await idle()
+        try await Task.sleep(for: .milliseconds(1100))   // stored times have one-second steps
+        tab.send("lang?")
+        try await idle()
+        for _ in 0..<50 where tab.history.count < 2 { try await Task.sleep(for: .milliseconds(100)) }
+        XCTAssertNotEqual(tab.history.first?.id, older)
+        tab.open(try XCTUnwrap(tab.history.first { $0.id == older }))
+        try await idle()
+        tab.handle(.exited)
+        XCTAssertTrue(tab.needsReconnect)
+        await tab.start()
+        XCTAssertTrue(tab.ready)
+        XCTAssertEqual(tab.currentSessionID, older)
+    }
+
     func testTabReportsNativeContextUsage() async throws {
         guard let exe = ProcessInfo.processInfo.environment["MOCAL_ZEROSTACK"] else {
             throw XCTSkip("MOCAL_ZEROSTACK not set")

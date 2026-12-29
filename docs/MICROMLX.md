@@ -10,6 +10,8 @@ Patch 0003 replaces microMLX's own expert pool with experts read in place from t
 
 Patch 0004 gives the GPU each layer's experts as one tensor while RAM has room for all of them (see "Two ways to run the experts").
 
+Patch 0005 refuses requests that come from a web page: any request with an `Origin` header or a host name other than the loopback address gets HTTP 403. Without it, a page could have reached the local engine by pointing its own domain at this Mac (DNS rebinding). It applies only while the engine listens on a loopback address.
+
 The model sometimes calls a tool and stops without closing its thinking. Complete calls at the very end of such thinking run instead of being lost and repeated. A call quoted earlier in the thinking, for example from a file, never runs.
 
 The pinned engine switches thinking on or off. Low, High and Extra high additionally receive distinct effort guidance in the app prompt. The levels do not impose token budgets or guarantee a duration.

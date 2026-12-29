@@ -1,0 +1,67 @@
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -978,6 +978,11 @@
+         .route("/v1/models", get(models_handler))
+         .route("/v1/chat/completions", post(chat_completions_handler))
+         .with_state(state);
++    let app = if is_loopback(&cfg.host) {
++        app.layer(axum::middleware::from_fn(refuse_web_pages))
++    } else {
++        app
++    };
+ 
+     let addr = format!("{}:{}", cfg.host, cfg.port);
+     let listener = if std::env::var_os("MOCAL_INHERIT_LISTENER").is_some() {
+@@ -998,6 +1003,25 @@
+     Ok(())
+ }
+ 
++fn is_loopback(host: &str) -> bool {
++    host == "localhost" || host.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
++}
++
++/// Local programs send neither an `Origin` nor a foreign host name. A web page sends at least one
++/// of them, also when its domain was pointed at this Mac (DNS rebinding).
++fn from_web_page(headers: &axum::http::HeaderMap) -> bool {
++    let host = headers.get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
++    let name = host.rsplit_once(':').filter(|(_, port)| port.parse::<u16>().is_ok()).map_or(host, |(name, _)| name);
++    headers.contains_key(header::ORIGIN) || !is_loopback(name)
++}
++
++async fn refuse_web_pages(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
++    if from_web_page(req.headers()) {
++        return StatusCode::FORBIDDEN.into_response();
++    }
++    next.run(req).await
++}
++
+ async fn shutdown_signal() {
+     let ctrl_c = async {
+         let _ = tokio::signal::ctrl_c().await;
+@@ -2552,6 +2576,26 @@
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++
++    #[test]
++    fn web_pages_cannot_use_the_loopback_server() {
++        let check = |host: &str, origin: Option<&str>| {
++            let mut h = axum::http::HeaderMap::new();
++            h.insert(header::HOST, host.parse().unwrap());
++            if let Some(o) = origin {
++                h.insert(header::ORIGIN, o.parse().unwrap());
++            }
++            from_web_page(&h)
++        };
++        for host in ["127.0.0.1:18080", "localhost:18080", "[::1]:18080", "127.0.0.1"] {
++            assert!(!check(host, None), "{host}");
++        }
++        for host in ["evil.example:18080", "127.0.0.1.evil.example", "localhost.evil.example:80", ""] {
++            assert!(check(host, None), "{host}");
++        }
++        assert!(check("127.0.0.1:18080", Some("https://evil.example")));
++        assert!(check("127.0.0.1:18080", Some("null")));
++    }
+ 
+     #[test]
+     fn tool_call_stream_filter_handles_split_tag_and_false_alarms() {

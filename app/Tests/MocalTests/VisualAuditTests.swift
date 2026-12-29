@@ -156,5 +156,14 @@ final class VisualAuditTests: XCTestCase {
                    to: outDir.appendingPathComponent("chat-light.png"))
         try render(chatScreen, size: NSSize(width: 920, height: 640), dark: true,
                    to: outDir.appendingPathComponent("chat-dark.png"))
+
+        // 5. A very long permission request in the smallest window: the buttons must stay visible.
+        tab.permission = .init(rpcID: 1, title: "bash: " + (1...60).map { "echo step \($0) && ls -la build/output" }.joined(separator: "\n"), options: [
+            .init(id: "once", name: "Allow once", kind: "allow_once"),
+            .init(id: "always", name: "Always allow in this chat", kind: "allow_always"),
+            .init(id: "no", name: "Reject", kind: "reject_once"),
+        ])
+        try render(chatScreen, size: NSSize(width: 640, height: 440), dark: false,
+                   to: outDir.appendingPathComponent("permission-long.png"))
     }
 }
