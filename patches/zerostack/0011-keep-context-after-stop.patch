@@ -1,0 +1,61 @@
+diff --git a/src/extras/acp/mod.rs b/src/extras/acp/mod.rs
+index ec321fc..ce8fba8 100644
+--- a/src/extras/acp/mod.rs
++++ b/src/extras/acp/mod.rs
+@@ -96,6 +96,9 @@ struct SessionState {
+     /// at which it was recorded, for calibrated context-window tracking.
+     calibrated_tokens: u64,
+     calibrated_msg_count: usize,
++    /// Measured prompt tokens that are not messages (system prompt, tool
++    /// definitions). Estimates without a calibration must still count them.
++    overhead_tokens: u64,
+     /// Effective token count after the most recent compaction (hysteresis floor).
+     last_compaction_tokens: u64,
+     /// Consecutive calls whose measured prefill was slow for their context size
+@@ -126,6 +129,7 @@ impl SessionState {
+             permission: None,
+             calibrated_tokens: 0,
+             calibrated_msg_count: 0,
++            overhead_tokens: 0,
+             work: None,
+             last_compaction_tokens: 0,
+             slow_prefills: 0,
+@@ -1246,6 +1250,8 @@ async fn run_prompt(
+     )
+     .await;
+ 
++    let sent_estimate = acp_effective_tokens(0, 0, &history)
++        + compaction::summarize_message(&Message::user(prompt_text.to_string())).estimated_tokens;
+     let runner = agent
+         .clone()
+         .spawn_runner(
+@@ -1517,6 +1523,13 @@ async fn run_prompt(
+                 ..
+             } => {
+                 if input_tokens > 0 {
++                    // Only the turn's first call, before any compaction, sent
++                    // exactly the history and prompt estimated above.
++                    if published_live_tokens == 0
++                        && let Some(sess) = state.sessions.lock().await.get_mut(&session_id)
++                    {
++                        sess.overhead_tokens = input_tokens.saturating_sub(sent_estimate);
++                    }
+                     last_input_tokens = input_tokens;
+                     if !awaiting_first {
+                         // Buffered tool calls arrive only after generation.
+@@ -1681,8 +1694,13 @@ async fn restore_usage_after_abort(
+     };
+     let sessions = state.sessions.lock().await;
+     if let Some(sess) = sessions.get(session_id) {
+-        let used = acp_effective_tokens(sess.calibrated_tokens, sess.calibrated_msg_count, &sess.messages);
+-        send_usage(cx, session_id, used, window, "measured");
++        let mut used = acp_effective_tokens(sess.calibrated_tokens, sess.calibrated_msg_count, &sess.messages);
++        let mut phase = "measured";
++        if sess.calibrated_tokens == 0 {
++            used = used.saturating_add(sess.overhead_tokens);
++            phase = "estimated";
++        }
++        send_usage(cx, session_id, used, window, phase);
+     }
+ }
+ 

@@ -31,8 +31,7 @@ def check(binary, cancel, compact=False, auto=False):
             tool_id = tools[-1]["tool_call_id"] if tools else None
             resumed = any("Resume the saved work." in str(m.get("content", "")) for m in messages)
             finished = resumed or (continued and (not compact or tool_id == "recent"))
-            if compact:
-                calls.put((summary, tool_id, messages))
+            calls.put((summary, tool_id, messages))
             if finished:
                 next_call.set()
                 release.wait(10)
@@ -156,12 +155,26 @@ api_style = "completions"
                 stop = replies.get(timeout=8)["result"]["stopReason"]
                 assert stop == ("cancelled" if cancel else "end_turn"), stop
                 if compact:
-                    assert phases.count("compacting") == phases.count("estimated") == 1, phases
-                    # A stopped turn stays in the history, so the restored estimate is small but not zero.
-                    assert (0 < usage[-1] < 1_000) if cancel else usage[-1] == 12_000, usage
+                    assert phases.count("compacting") == 1 and phases.count("estimated") == 1 + cancel, phases
+                    # Stop must not drop the system prompt and tools from the counter.
+                    assert (81_000 <= usage[-1] < 83_000) if cancel else usage[-1] == 12_000, usage
                 else:
-                    assert (usage[0] == 81_000 and len(usage) == 2 and 0 < usage[1] < 1_000) if cancel else usage == [81_000, 82_000], usage
+                    assert (usage[0] == 81_000 and len(usage) == 2 and 81_000 <= usage[1] < 83_000) if cancel else usage == [81_000, 82_000], usage
                 print(stop, usage)
+                if cancel:
+                    # The next request must still carry what the stopped turn read.
+                    while not calls.empty():
+                        calls.get()
+                    release.set()
+                    send(id=7, method="session/prompt", params={
+                        "sessionId": sid, "prompt": [{"type": "text", "text": "Continue."}],
+                    })
+                    assert replies.get(timeout=8)["result"]["stopReason"] == "end_turn"
+                    after = calls.get(timeout=2)[2]
+                    evidence = "RECENT_FILE_EVIDENCE" if compact else "OLDER_FILE_EVIDENCE"
+                    assert any(m["role"] == "tool" and evidence in str(m["content"]) for m in after), after
+                    assert "Read the fixture." in json.dumps(after)
+                    print("stopped turn evidence kept")
             finally:
                 release.set()
                 process.terminate()
