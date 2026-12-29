@@ -251,10 +251,23 @@ final class ModelDownloader: NSObject, URLSessionDataDelegate, @unchecked Sendab
     static func isComplete(_ file: Manifest.File, in dir: URL) -> Bool {
         let url = dir.appendingPathComponent(file.path)
         guard let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size]) as? Int64 else { return false }
+        if size == file.size { return true }  // completeness is established by the verified rename below
         // The engine rewrites verified weights once so the GPU can read them in place, which only
-        // changes the file header. Completeness is established by the verified rename below.
-        let headerChange: Int64 = url.pathExtension == "safetensors" ? 64 << 10 : 0
-        return abs(size - file.size) <= min(headerChange, file.size / 2)
+        // changes the file header. The data must still end exactly where the header says.
+        guard url.pathExtension == "safetensors", abs(size - file.size) <= 64 << 10 else { return false }
+        return safetensorsSize(url) == size
+    }
+
+    /// File size according to the SafeTensors header.
+    private static func safetensorsSize(_ url: URL) -> Int64? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        guard let prefix = try? handle.read(upToCount: 8), prefix.count == 8 else { return nil }
+        let length = prefix.reversed().reduce(UInt64(0)) { $0 << 8 | UInt64($1) }
+        guard length <= 64 << 20, let header = try? handle.read(upToCount: Int(length)), header.count == Int(length),
+              let entries = try? JSONSerialization.jsonObject(with: header) as? [String: Any] else { return nil }
+        let end = entries.values.compactMap { (($0 as? [String: Any])?["data_offsets"] as? [NSNumber])?.last?.int64Value }.max()
+        return end.map { 8 + Int64(length) + $0 }
     }
 
     private func fetch(_ file: Manifest.File, of model: Manifest.Model, into dir: URL, session: URLSession,

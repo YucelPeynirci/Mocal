@@ -18,10 +18,10 @@ rm -rf "$APP"; mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Helpers" "$APP/Cont
 cp "$ROOT/app/.build/release/Mocal" "$APP/Contents/MacOS/"
 cp "$ROOT/app/Resources/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 # Only the raw public key belongs in the signed bundle. Never package a signing secret.
-if [ -n "${MOCAL_UPDATE_PUBLIC_KEY:-}" ]; then
-  [ "$(wc -c < "$MOCAL_UPDATE_PUBLIC_KEY")" -eq 32 ] || { echo "Expected a 32-byte Ed25519 public key" >&2; exit 1; }
-  cp "$MOCAL_UPDATE_PUBLIC_KEY" "$APP/Contents/Resources/update.pub"
-fi
+# Without it the installed app could never update itself.
+KEY=${MOCAL_UPDATE_PUBLIC_KEY:-$ROOT/release/update.pub}
+[ "$(wc -c < "$KEY")" -eq 32 ] || { echo "Expected a 32-byte Ed25519 public key" >&2; exit 1; }
+cp "$KEY" "$APP/Contents/Resources/update.pub"
 cp "$ZS" "$APP/Contents/Helpers/zerostack"
 cp "$MMLX" "$APP/Contents/Helpers/micromlx"
 cp "$MLX/libmlx.dylib" "$MLX/mlx.metallib" "$MLX/mlx_nax.metallib" "$APP/Contents/Resources/mlx/"

@@ -8,7 +8,7 @@ Patch 0002 adds aggregate `thinking_tokens` and `longest_decode_step_ms` fields 
 
 Patch 0003 replaces microMLX's own expert pool with experts read in place from the model file (see "Experts in the macOS file cache"). Telemetry reports `expert_resident_bytes` out of `expert_bytes`, the experts macOS held in RAM when the request ended.
 
-The model sometimes starts a tool call without closing its thinking. A `<tool_call>` token at the start of a line then ends the thinking, so the call runs instead of being lost as thinking text and repeated.
+The model sometimes calls a tool and stops without closing its thinking. Complete calls at the very end of such thinking run instead of being lost and repeated. A call quoted earlier in the thinking, for example from a file, never runs.
 
 The pinned engine switches thinking on or off. Low, High and Extra high additionally receive distinct effort guidance in the app prompt. The levels do not impose token budgets or guarantee a duration.
 

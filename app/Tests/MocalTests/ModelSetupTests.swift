@@ -53,21 +53,27 @@ final class ReadinessTests: XCTestCase {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let size: Int64 = 1 << 20
-        func installed(_ path: String, bytes: Int64) throws -> Bool {
+        func weights(header: Int, data: Int64) -> Data {
+            var json = Data(#"{"a":{"dtype":"U8","shape":[1],"data_offsets":[0,\#(size - 1024)]}}"#.utf8)
+            json.append(Data(repeating: 32, count: header - 8 - json.count))
+            return withUnsafeBytes(of: UInt64(json.count).littleEndian) { Data($0) } + json + Data(count: Int(data))
+        }
+        func installed(_ path: String, _ content: Data) throws -> Bool {
             let model = Manifest.Model(repo: "r/t", revision: "v", license: nil, min_working_set_gib: 0,
                                        files: [.init(path: path, size: size, sha256: "")])
             let dir = ModelDownloader.directory(of: model, in: root)
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            try Data(count: Int(bytes)).write(to: dir.appendingPathComponent(path))
+            try content.write(to: dir.appendingPathComponent(path))
             let result = ModelDownloader.isInstalled(model, in: root)
             XCTAssertEqual(ModelDownloader.remainingBytes(of: model, in: root), result ? 0 : size)
             return result
         }
-        XCTAssertTrue(try installed("a.safetensors", bytes: size))
-        XCTAssertTrue(try installed("a.safetensors", bytes: size + 16_384))
-        XCTAssertFalse(try installed("a.safetensors", bytes: size + 100_000))
-        XCTAssertFalse(try installed("a.safetensors", bytes: size / 2))
-        XCTAssertFalse(try installed("config.json", bytes: size + 1))
+        XCTAssertTrue(try installed("a.safetensors", weights(header: 1024, data: size - 1024)))
+        XCTAssertTrue(try installed("a.safetensors", weights(header: 16_384, data: size - 1024)))
+        XCTAssertFalse(try installed("a.safetensors", weights(header: 16_384, data: size - 1025)), "truncated")
+        XCTAssertFalse(try installed("a.safetensors", weights(header: 100_000, data: size - 1024)))
+        XCTAssertFalse(try installed("a.safetensors", Data(count: Int(size) + 16_384)), "no header")
+        XCTAssertFalse(try installed("config.json", Data(count: Int(size) + 1)))
     }
 }
 

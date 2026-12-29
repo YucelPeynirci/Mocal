@@ -1188,7 +1188,7 @@ index c9e22b4..6b900ac 100644
 +    }
  }
 diff --git a/src/kv_cache.rs b/src/kv_cache.rs
-index 6bb9db4..56e36cd 100644
+index 6bb9db4..c33567e 100644
 --- a/src/kv_cache.rs
 +++ b/src/kv_cache.rs
 @@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
@@ -1200,7 +1200,24 @@ index 6bb9db4..56e36cd 100644
  
  /// Full-attention KV cache for one layer (plus QSA indexer keys/block_keys).
  #[derive(Clone)]
-@@ -416,11 +418,15 @@ impl PrefixCache {
+@@ -303,6 +305,8 @@ pub struct PrefixCache {
+     /// Shared system-prompt + tools prefixes reused across tabs/sessions (never evicted by
+     /// conversation-level prefix deduplication).
+     system_prefixes: VecDeque<ModelCache>,
++    /// System prompt of the latest request. Chats that share only this are different chats.
++    pub system_tokens: Vec<i32>,
+     max_ram_entries: usize,
+     max_system_entries: usize,
+     ssd_dir: Option<PathBuf>,
+@@ -318,6 +322,7 @@ impl PrefixCache {
+         Self {
+             ram: VecDeque::new(),
+             system_prefixes: VecDeque::new(),
++            system_tokens: Vec::new(),
+             max_ram_entries: 4,
+             max_system_entries: 4,
+             ssd_dir,
+@@ -416,11 +421,15 @@ impl PrefixCache {
          if cache.tokens.is_empty() {
              return;
          }
@@ -1209,9 +1226,9 @@ index 6bb9db4..56e36cd 100644
 +        // Keep one snapshot per chat. An older one is either a prefix of the new one or no longer
 +        // matches (a new user message drops earlier thinking from the prompt). Chats that share
 +        // only the system prompt differ in their first message.
-+        let system = self.system_prefixes.iter()
-+            .filter(|s| cache.tokens.starts_with(&s.tokens))
-+            .map(|s| s.tokens.len()).max().unwrap_or(0);
++        let system = self.system_prefixes.iter().map(|s| &s.tokens).chain([&self.system_tokens])
++            .filter(|s| cache.tokens.starts_with(s))
++            .map(|s| s.len()).max().unwrap_or(0);
          self.ram.retain(|e| {
 -            e.tokens != cache.tokens
 -                && !(cache.tokens.len() > e.tokens.len() && cache.tokens.starts_with(&e.tokens))
@@ -1220,7 +1237,7 @@ index 6bb9db4..56e36cd 100644
          });
          if persist_ssd {
              self.persist_to_ssd(&cache);
-@@ -792,6 +798,22 @@ mod tests {
+@@ -792,6 +801,34 @@ mod tests {
          assert!(pc.lookup(&q2).is_none());
      }
  
@@ -1238,6 +1255,18 @@ index 6bb9db4..56e36cd 100644
 +        pc.insert_with_policy(make_dummy_cache(chat(1000, 6000)), false);
 +        let kept: Vec<_> = pc.ram.iter().map(|c| c.tokens.clone()).collect();
 +        assert_eq!(kept, [chat(1000, 6000), chat(2000, 5000)]);
++    }
++
++    #[test]
++    fn chats_sharing_a_long_system_prompt_keep_their_own_snapshots() {
++        let mut pc = PrefixCache::new(None, 0);
++        let sys: Vec<i32> = (1..=200).collect();
++        let chat = |first: i32| -> Vec<i32> { sys.iter().copied().chain(first..first + 100).collect() };
++        // After a restart the system prompt itself has no snapshot.
++        pc.system_tokens = sys.clone();
++        pc.insert_with_policy(make_dummy_cache(chat(1000)), false);
++        pc.insert_with_policy(make_dummy_cache(chat(2000)), false);
++        assert_eq!(pc.ram.len(), 2);
 +    }
 +
      #[test]
@@ -1936,7 +1965,7 @@ index 4e91119..11aeff8 100644
                  let ple_out = ple.forward(&h, ids, lc, None)?;
                  h = h.add(&ple_out);
 diff --git a/src/safetensors.rs b/src/safetensors.rs
-index 0ab6edf..2321d40 100644
+index 0ab6edf..ebfd6b6 100644
 --- a/src/safetensors.rs
 +++ b/src/safetensors.rs
 @@ -1,6 +1,6 @@
@@ -1985,7 +2014,35 @@ index 0ab6edf..2321d40 100644
                  file.as_raw_fd(),
                  0,
              )
-@@ -241,44 +254,83 @@ impl SafetensorsStore {
+@@ -136,7 +149,11 @@ impl SafetensorsStore {
+             let file = File::open(&path)?;
+             let mut len_buf = [0u8; 8];
+             file.read_exact_at(&mut len_buf, 0)?;
++            let file_len = file.metadata()?.len();
+             let header_len = u64::from_le_bytes(len_buf) as usize;
++            if header_len as u64 > file_len.saturating_sub(8) {
++                return Err(io::Error::new(io::ErrorKind::InvalidData, format!("damaged model file {name}")));
++            }
+             let mut header_buf = vec![0u8; header_len];
+             file.read_exact_at(&mut header_buf, 8)?;
+             let data_base = 8 + header_len as u64;
+@@ -156,8 +173,13 @@ impl SafetensorsStore {
+                         format!("unsupported dtype {} for {key}", entry.dtype),
+                     )
+                 })?;
+-                let start = entry.data_offsets[0];
+-                let end = entry.data_offsets[1];
++                let [start, end] = entry.data_offsets;
++                let bytes = entry.shape.iter().try_fold(dtype.byte_size() as u64, |n, &d| {
++                    i32::try_from(d).ok().and_then(|_| n.checked_mul(d as u64))
++                });
++                if end > file_len - data_base || end.checked_sub(start) != bytes {
++                    return Err(io::Error::new(io::ErrorKind::InvalidData, format!("damaged model file {name}: {key}")));
++                }
+                 let shape: Vec<i32> = entry.shape.into_iter().map(|d| d as i32).collect();
+                 tensors.insert(
+                     key,
+@@ -241,44 +263,108 @@ impl SafetensorsStore {
          Ok(Array::from_bytes(&buf, &meta.shape, meta.dtype))
      }
  
@@ -2102,10 +2159,35 @@ index 0ab6edf..2321d40 100644
 +    pub fn resident_bytes(&self, name: &str) -> u64 {
 +        let Ok((ptr, n, _)) = self.mapped_range(name, None) else { return 0 };
 +        resident(ptr, n) as u64
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn damaged_files_are_refused() {
++        let dir = std::env::temp_dir().join(format!("mmlx_damaged_{}", std::process::id()));
++        std::fs::create_dir_all(&dir).unwrap();
++        let open = |header: &str, data: usize| {
++            let raw = [&(header.len() as u64).to_le_bytes()[..], header.as_bytes(), &vec![0u8; data]].concat();
++            std::fs::write(dir.join("model.safetensors"), raw).unwrap();
++            SafetensorsStore::open(&dir).is_ok()
++        };
++        let entry = |shape: &str, at: &str| format!(r#"{{"a":{{"dtype":"F32","shape":{shape},"data_offsets":{at}}}}}"#);
++        assert!(open(&entry("[2,2]", "[0,16]"), 16));
++        assert!(!open(&entry("[2,2]", "[0,16]"), 15), "truncated");
++        assert!(!open(&entry("[2,2]", "[16,0]"), 16), "reversed");
++        assert!(!open(&entry("[2,3]", "[0,16]"), 16), "shape does not match");
++        assert!(!open(&entry("[4294967296,4294967296]", "[0,0]"), 16), "overflow");
++        std::fs::write(dir.join("model.safetensors"), [0xff; 16]).unwrap();
++        assert!(SafetensorsStore::open(&dir).is_err(), "header length");
++        std::fs::remove_dir_all(&dir).unwrap();
      }
  }
 diff --git a/src/server.rs b/src/server.rs
-index 5a27eb0..83ff916 100644
+index 5a27eb0..370dc5f 100644
 --- a/src/server.rs
 +++ b/src/server.rs
 @@ -1,12 +1,12 @@
@@ -2142,21 +2224,29 @@ index 5a27eb0..83ff916 100644
  const TOOL_CALL_OPEN_TAG: &str = "<tool_call>";
  
  #[cfg(target_os = "macos")]
-@@ -106,6 +108,13 @@ impl Drop for CancelOnDrop {
+@@ -106,6 +108,21 @@ impl Drop for CancelOnDrop {
      }
  }
  
-+/// The model sometimes calls a tool without closing `<think>` first. A `<tool_call>` token at the
-+/// start of a line then ends the thinking; otherwise the call is lost and the turn repeated.
-+fn starts_tool_call(tokenizer: &Tokenizer, thinking: &[i32], next: u32) -> bool {
-+    tokenizer.decode_token_bytes(next) == TOOL_CALL_OPEN_TAG.as_bytes()
-+        && thinking.last().is_none_or(|&t| tokenizer.decode_token_bytes(t as u32).ends_with(b"\n"))
++/// The model sometimes calls a tool and stops without closing `<think>`. Returns the complete calls
++/// that end such thinking, each starting on its own line. Calls quoted earlier in the thinking do
++/// not count, and neither does a call that contains another one.
++fn unclosed_thinking_calls(thinking: &str) -> &str {
++    const CLOSE: &str = "</tool_call>";
++    let end = thinking.trim_end().len();
++    let mut start = end;
++    while let Some(body) = thinking[..start].trim_end().strip_suffix(CLOSE) {
++        let Some(open) = body.rfind(TOOL_CALL_OPEN_TAG) else { break };
++        if body[open..].contains(CLOSE) || !(open == 0 || body[..open].ends_with('\n')) { return ""; }
++        start = open;
++    }
++    &thinking[start..end]
 +}
 +
  static PRNG_STATE: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
  
  /// Incremental filter that suppresses `<tool_call>...` from streamed assistant text
-@@ -175,7 +184,6 @@ pub struct EngineConfig {
+@@ -175,7 +192,6 @@ pub struct EngineConfig {
      pub port: u16,
      pub ssd_cache_dir: Option<PathBuf>,
      pub ssd_max_gb: u64,
@@ -2164,7 +2254,7 @@ index 5a27eb0..83ff916 100644
      pub idle_unload_secs: u64,
      pub vision_mode: VisionMode,
  }
-@@ -237,6 +245,9 @@ pub struct ChatCompletionRequest {
+@@ -237,6 +253,9 @@ pub struct ChatCompletionRequest {
  
  #[derive(Serialize)]
  struct TelemetryRecord {
@@ -2174,7 +2264,7 @@ index 5a27eb0..83ff916 100644
      thinking_tokens: usize,
      longest_decode_step_ms: u64,
      recomputed_tokens: usize,
-@@ -274,7 +285,6 @@ struct SharedState {
+@@ -274,7 +293,6 @@ struct SharedState {
      model_id: String,
      max_context_tokens: usize,
      mlx_version: String,
@@ -2182,7 +2272,7 @@ index 5a27eb0..83ff916 100644
      learned_swap_onset: Arc<std::sync::atomic::AtomicU64>,
      job_tx: mpsc::Sender<WorkerJob>,
  }
-@@ -681,7 +691,7 @@ enum EngineModel {
+@@ -681,7 +699,7 @@ enum EngineModel {
  }
  
  impl EngineModel {
@@ -2191,7 +2281,7 @@ index 5a27eb0..83ff916 100644
          let cfg_text = std::fs::read_to_string(model_dir.join("config.json"))?;
          let cfg: serde_json::Value = serde_json::from_str(&cfg_text)
              .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-@@ -690,7 +700,8 @@ impl EngineModel {
+@@ -690,7 +708,8 @@ impl EngineModel {
              .or_else(|| cfg["model_type"].as_str())
              .unwrap_or("qwen4_moe");
          if mt == "qwen4_moe" || mt == "qwen4_moe_text" {
@@ -2201,7 +2291,7 @@ index 5a27eb0..83ff916 100644
          } else {
              Ok(Self::Generic(GenericModel::load(model_dir)?))
          }
-@@ -717,44 +728,26 @@ impl EngineModel {
+@@ -717,44 +736,26 @@ impl EngineModel {
          }
      }
  
@@ -2250,7 +2340,7 @@ index 5a27eb0..83ff916 100644
      fn make_cache(&self) -> ModelCache {
          match self {
              Self::Qwen4(m) => m.make_cache(),
-@@ -785,10 +778,8 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
+@@ -785,10 +786,8 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
          cfg.port
      );
  
@@ -2262,7 +2352,7 @@ index 5a27eb0..83ff916 100644
      let learned_swap_onset_atomic = Arc::new(std::sync::atomic::AtomicU64::new(0));
      let learned_swap_onset_worker = Arc::clone(&learned_swap_onset_atomic);
  
-@@ -798,11 +789,6 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
+@@ -798,11 +797,6 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
          // unified memory and trigger false macOS Soft memory pressure.
          mlx::set_cache_limit(METAL_CACHE_LIMIT_BYTES);
          let sampling_defaults = SamplingDefaults::load(&worker_cfg.model_dir);
@@ -2274,7 +2364,7 @@ index 5a27eb0..83ff916 100644
          let tokenizer = match Tokenizer::load(&worker_cfg.model_dir) {
              Ok(t) => t,
              Err(e) => {
-@@ -811,7 +797,7 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
+@@ -811,7 +805,7 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
              }
          };
          let mut model: Option<EngineModel> =
@@ -2283,7 +2373,7 @@ index 5a27eb0..83ff916 100644
                  Ok(m) => Some(m),
                  Err(e) => {
                      let _ = ready_tx.send(Err(format!("model load failed: {e}")));
-@@ -819,8 +805,7 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
+@@ -819,8 +813,7 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
                  }
              };
          let max_ctx = model.as_ref().unwrap().max_position_embeddings();
@@ -2293,7 +2383,7 @@ index 5a27eb0..83ff916 100644
  
          // Warm up MLX Metal shaders with a single dummy token while idle right after
          // reporting `/health` ready so the user's first prompt does not pay one-time
-@@ -849,6 +834,7 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
+@@ -849,6 +842,7 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
          let mut idle_ladder = ReliefLadder::new();
          let mut last_idle_check = Instant::now();
          let mut last_activity = Instant::now();
@@ -2301,7 +2391,7 @@ index 5a27eb0..83ff916 100644
  
          loop {
              // While idle, keep RAM warm under Normal pressure and release via the exact
-@@ -857,6 +843,11 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
+@@ -857,6 +851,11 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
                  Ok(j) => Some(j),
                  Err(mpsc::error::TryRecvError::Empty) => {
                      std::thread::sleep(Duration::from_millis(20));
@@ -2313,7 +2403,7 @@ index 5a27eb0..83ff916 100644
                      if worker_cfg.idle_unload_secs > 0
                          && model.is_some()
                          && last_activity.elapsed() >= Duration::from_secs(worker_cfg.idle_unload_secs)
-@@ -865,7 +856,6 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
+@@ -865,7 +864,6 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
                          model = None;
                          mlx::clear_cache();
                          release_heap_memory();
@@ -2321,7 +2411,7 @@ index 5a27eb0..83ff916 100644
                          idle_ladder.reset();
                          last_idle_check = Instant::now();
                      } else if last_idle_check.elapsed() >= Duration::from_secs(2) {
-@@ -879,24 +869,14 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
+@@ -879,24 +877,14 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
                          );
                          if level == PressureLevel::Normal {
                              idle_ladder.reset();
@@ -2349,7 +2439,7 @@ index 5a27eb0..83ff916 100644
                                  idle_ladder.reset();
                              }
                          }
-@@ -908,17 +888,10 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
+@@ -908,17 +896,10 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
  
              let Some(job) = maybe_job else { continue };
              idle_ladder.reset();
@@ -2370,7 +2460,7 @@ index 5a27eb0..83ff916 100644
                      Err(e) => {
                          let _ = job.tx.blocking_send(StreamItem::Error(format!(
                              "model reload failed: {e}"
-@@ -937,7 +910,6 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
+@@ -937,7 +918,6 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
                          &worker_cfg,
                          sampling_defaults,
                          telemetry_path.as_ref(),
@@ -2378,7 +2468,7 @@ index 5a27eb0..83ff916 100644
                          job,
                      );
                  }
-@@ -963,21 +935,20 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
+@@ -963,21 +943,20 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
          }
      });
  
@@ -2403,7 +2493,7 @@ index 5a27eb0..83ff916 100644
          learned_swap_onset: learned_swap_onset_atomic,
          job_tx,
      });
-@@ -1036,7 +1007,6 @@ fn handle_job(
+@@ -1036,7 +1015,6 @@ fn handle_job(
      cfg: &EngineConfig,
      sampling_defaults: SamplingDefaults,
      telemetry_path: Option<&PathBuf>,
@@ -2411,7 +2501,7 @@ index 5a27eb0..83ff916 100644
      job: WorkerJob,
  ) {
      if job.cancelled.load(Ordering::Relaxed) || job.tx.is_closed() {
-@@ -1051,13 +1021,6 @@ fn handle_job(
+@@ -1051,13 +1029,6 @@ fn handle_job(
          model.unload_vision_tower();
          mlx::clear_cache();
          prefix_cache.evict_ram();
@@ -2425,7 +2515,7 @@ index 5a27eb0..83ff916 100644
          release_heap_memory();
          let recheck = monitor.evaluate(MemorySample::sample_macos(), Instant::now());
          if recheck == PressureLevel::Hard {
-@@ -1066,25 +1029,7 @@ fn handle_job(
+@@ -1066,25 +1037,7 @@ fn handle_job(
              ));
              return;
          }
@@ -2451,7 +2541,15 @@ index 5a27eb0..83ff916 100644
      if job.tx.blocking_send(StreamItem::Admitted).is_err() {
          return;
      }
-@@ -1283,20 +1228,15 @@ fn handle_job(
+@@ -1258,6 +1211,7 @@ fn handle_job(
+     // If an SSD lookup restored the exact system prefix after a restart, promote it
+     // back into RAM so subsequent new sessions hit RAM directly.
+     if let Some(fb) = first_im_end {
++        prefix_cache.system_tokens = prompt_tokens[..fb].to_vec();
+         if cached_len == fb && !prefix_cache.has_system_prefix(&prompt_tokens[..fb]) {
+             prefix_cache.insert_system_prefix(cache.clone());
+         }
+@@ -1283,20 +1237,15 @@ fn handle_job(
      prefill_segments.push((&prompt_tokens[cursor..], true, false, false));
  
      let multi_turn_chat = job.req.messages.len() >= 3;
@@ -2478,7 +2576,7 @@ index 5a27eb0..83ff916 100644
      } else if sample.available_bytes >= 4 * GIB {
          1024
      } else {
-@@ -1319,6 +1259,8 @@ fn handle_job(
+@@ -1319,6 +1268,8 @@ fn handle_job(
                  flush_telemetry(
                      telemetry_path,
                      &TelemetryRecord {
@@ -2487,7 +2585,7 @@ index 5a27eb0..83ff916 100644
                          thinking_tokens: 0,
                          longest_decode_step_ms: 0,
                          recomputed_tokens: processed,
-@@ -1355,14 +1297,7 @@ fn handle_job(
+@@ -1355,14 +1306,7 @@ fn handle_job(
              // Mid-prefill live pressure check.
              let s = MemorySample::sample_macos();
              let lvl = monitor.evaluate(s, Instant::now());
@@ -2503,7 +2601,7 @@ index 5a27eb0..83ff916 100644
                  drop(cache);
                  mlx::clear_cache();
                  release_heap_memory();
-@@ -1378,7 +1313,7 @@ fn handle_job(
+@@ -1378,7 +1322,7 @@ fn handle_job(
                  should_persist_system_ssd = true;
              }
          }
@@ -2512,7 +2610,7 @@ index 5a27eb0..83ff916 100644
              let snap = cache.trimmed_clone();
              if multi_turn_chat
                  && (recomputed_tokens >= SSD_PERSIST_MIN_NEW_TOKENS
-@@ -1395,7 +1330,7 @@ fn handle_job(
+@@ -1395,7 +1339,7 @@ fn handle_job(
      let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
  
      // Also save full prompt snapshot when there was no earlier boundary.
@@ -2521,7 +2619,7 @@ index 5a27eb0..83ff916 100644
          let snap = cache.trimmed_clone();
          if multi_turn_chat
              && (recomputed_tokens >= SSD_PERSIST_MIN_NEW_TOKENS
-@@ -1463,6 +1398,7 @@ fn handle_job(
+@@ -1463,6 +1407,7 @@ fn handle_job(
      let mut longest_decode_step_ms = 0;
      let mut completion_tokens = 0usize;
      let mut in_think = enable_thinking;
@@ -2529,17 +2627,7 @@ index 5a27eb0..83ff916 100644
      let mut think_tokens = 0usize;
      let mut think_closed_by_loop = false;
      let mut recent_tokens: Vec<i32> = Vec::with_capacity(512);
-@@ -1516,6 +1452,9 @@ fn handle_job(
-         completion_tokens += 1;
- 
-         let next_u32 = next_id as u32;
-+        if in_think && has_tools && starts_tool_call(tokenizer, &recent_tokens, next_u32) {
-+            in_think = false;
-+        }
-         if tokenizer.has_think_tokens && next_u32 == tokenizer.think_end_id {
-             in_think = false;
-             recent_tokens.clear();
-@@ -1584,14 +1523,7 @@ fn handle_job(
+@@ -1584,14 +1529,7 @@ fn handle_job(
              last_pressure_check = Instant::now();
              let s = MemorySample::sample_macos();
              let lvl = monitor.evaluate(s, last_pressure_check);
@@ -2555,7 +2643,7 @@ index 5a27eb0..83ff916 100644
                  drop(cache);
                  mlx::clear_cache();
                  release_heap_memory();
-@@ -1601,6 +1533,8 @@ fn handle_job(
+@@ -1601,6 +1539,8 @@ fn handle_job(
                  flush_telemetry(
                      telemetry_path,
                      &TelemetryRecord {
@@ -2564,7 +2652,7 @@ index 5a27eb0..83ff916 100644
                          thinking_tokens: think_tokens,
                          longest_decode_step_ms,
                          recomputed_tokens,
-@@ -1707,6 +1641,8 @@ fn handle_job(
+@@ -1707,6 +1647,8 @@ fn handle_job(
      flush_telemetry(
          telemetry_path,
          &TelemetryRecord {
@@ -2573,7 +2661,29 @@ index 5a27eb0..83ff916 100644
              thinking_tokens: think_tokens,
              longest_decode_step_ms,
              recomputed_tokens,
-@@ -1900,6 +1836,8 @@ fn admit_generic_slot(
+@@ -1728,8 +1670,12 @@ fn handle_job(
+         });
+     }
+ 
+-    let (clean_content, tool_calls) =
++    let (clean_content, mut tool_calls) =
+         parse_tool_calls_with_schema(&full_content, job.req.tools.as_deref());
++    if tool_calls.is_empty() && in_think && has_tools && finish_reason == "stop" {
++        let thinking = tokenizer.decode(&recent_tokens);
++        tool_calls = parse_tool_calls_with_schema(unclosed_thinking_calls(&thinking), job.req.tools.as_deref()).1;
++    }
+     if !tool_calls.is_empty() {
+         finish_reason = "tool_calls".to_string();
+     } else if tool_filter.was_suppressed() {
+@@ -1872,6 +1818,7 @@ fn admit_generic_slot(
+         None
+     };
+     if let Some(fb) = first_im_end {
++        prefix_cache.system_tokens = prompt_tokens[..fb].to_vec();
+         if cached_len == fb && !prefix_cache.has_system_prefix(&prompt_tokens[..fb]) {
+             prefix_cache.insert_system_prefix(cache.clone());
+         }
+@@ -1900,6 +1847,8 @@ fn admit_generic_slot(
                  flush_telemetry(
                      telemetry_path,
                      &TelemetryRecord {
@@ -2582,7 +2692,29 @@ index 5a27eb0..83ff916 100644
                          thinking_tokens: 0,
                          longest_decode_step_ms: 0,
                          recomputed_tokens: processed,
-@@ -2036,6 +1974,8 @@ fn finish_generic_slot(
+@@ -1970,6 +1919,7 @@ fn admit_generic_slot(
+ 
+ fn finish_generic_slot(
+     mut slot: ActiveSlot,
++    tokenizer: &Tokenizer,
+     prefix_cache: &mut PrefixCache,
+     telemetry_path: Option<&PathBuf>,
+ ) {
+@@ -1997,8 +1947,12 @@ fn finish_generic_slot(
+                 reasoning: None,
+             });
+         }
+-        let (clean_content, tool_calls) =
++        let (clean_content, mut tool_calls) =
+             parse_tool_calls_with_schema(&slot.full_content, slot.job.req.tools.as_deref());
++        if tool_calls.is_empty() && slot.in_think && slot.finish_reason == "stop" && slot.job.req.tools.as_ref().is_some_and(|t| !t.is_empty()) {
++            let thinking = tokenizer.decode(&slot.recent_tokens);
++            tool_calls = parse_tool_calls_with_schema(unclosed_thinking_calls(&thinking), slot.job.req.tools.as_deref()).1;
++        }
+         let final_clean = if tool_calls.is_empty() && slot.tool_filter.was_suppressed() {
+             if let Some(pos) = slot.full_content.find(TOOL_CALL_OPEN_TAG) {
+                 let _ = slot.job.tx.blocking_send(StreamItem::Delta {
+@@ -2036,6 +1990,8 @@ fn finish_generic_slot(
      flush_telemetry(
          telemetry_path,
          &TelemetryRecord {
@@ -2591,20 +2723,40 @@ index 5a27eb0..83ff916 100644
              thinking_tokens: slot.think_tokens,
              longest_decode_step_ms: slot.longest_decode_step_ms,
              recomputed_tokens: slot.recomputed_tokens,
-@@ -2155,6 +2095,12 @@ fn handle_generic_batch(
+@@ -2129,12 +2085,12 @@ fn handle_generic_batch(
+         for (mut slot, mut next_id) in active.into_iter().zip(sampled.into_iter()) {
+             if slot.job.cancelled.load(Ordering::Relaxed) || slot.job.tx.is_closed() {
+                 slot.cancelled = true;
+-                finish_generic_slot(slot, prefix_cache, telemetry_path);
++                finish_generic_slot(slot, tokenizer, prefix_cache, telemetry_path);
+                 continue;
+             }
+             if next_id < 0 || tokenizer.is_eos(next_id as u32) {
+                 slot.finish_reason = "stop".to_string();
+-                finish_generic_slot(slot, prefix_cache, telemetry_path);
++                finish_generic_slot(slot, tokenizer, prefix_cache, telemetry_path);
+                 continue;
+             }
+             let think_looping = slot.in_think
+@@ -2211,7 +2167,7 @@ fn handle_generic_batch(
+             }
  
-             let next_u32 = next_id as u32;
-             let mut stopped = false;
-+            if slot.in_think
-+                && slot.job.req.tools.as_ref().is_some_and(|t| !t.is_empty())
-+                && starts_tool_call(tokenizer, &slot.recent_tokens, next_u32)
-+            {
-+                slot.in_think = false;
-+            }
-             if tokenizer.has_think_tokens && next_u32 == tokenizer.think_end_id {
-                 slot.in_think = false;
-                 slot.recent_tokens.clear();
-@@ -2269,17 +2215,9 @@ fn handle_generic_batch(
+             if stopped || slot.completion_tokens >= slot.max_new {
+-                finish_generic_slot(slot, prefix_cache, telemetry_path);
++                finish_generic_slot(slot, tokenizer, prefix_cache, telemetry_path);
+             } else {
+                 next_ids.push(next_id);
+                 next_active.push(slot);
+@@ -2242,7 +2198,7 @@ fn handle_generic_batch(
+                         .tx
+                         .blocking_send(StreamItem::Error(format!("decode error: {e}")));
+                     slot.cancelled = true;
+-                    finish_generic_slot(slot, prefix_cache, telemetry_path);
++                    finish_generic_slot(slot, tokenizer, prefix_cache, telemetry_path);
+                 }
+                 break;
+             }
+@@ -2269,17 +2225,9 @@ fn handle_generic_batch(
  fn apply_relief(
      ladder: &mut ReliefLadder,
      level: PressureLevel,
@@ -2623,7 +2775,7 @@ index 5a27eb0..83ff916 100644
          ReliefAction::None => false,
          ReliefAction::CacheFlush => {
              mlx::clear_cache();
-@@ -2296,13 +2234,6 @@ fn apply_relief(
+@@ -2296,13 +2244,6 @@ fn apply_relief(
              mlx::clear_cache();
              false
          }
@@ -2637,7 +2789,7 @@ index 5a27eb0..83ff916 100644
          ReliefAction::AbortOverloaded => true,
      }
  }
-@@ -2316,7 +2247,6 @@ async fn health_handler(State(st): State<Arc<SharedState>>) -> Json<serde_json::
+@@ -2316,7 +2257,6 @@ async fn health_handler(State(st): State<Arc<SharedState>>) -> Json<serde_json::
          "mlx_version": st.mlx_version,
          "model": st.model_id,
          "max_context_tokens": st.max_context_tokens,
@@ -2645,3 +2797,27 @@ index 5a27eb0..83ff916 100644
          "gpu_active_bytes": mlx::get_active_memory(),
          "gpu_cache_bytes": mlx::get_cache_memory(),
          "footprint_bytes": sample.footprint_bytes,
+@@ -2691,6 +2631,23 @@ mod tests {
+         assert!(out[0].content.as_str().unwrap().contains("valid JSON object"));
+     }
+ 
++    #[test]
++    fn only_calls_that_end_unclosed_thinking_run() {
++        let call = "<tool_call>\n{\"name\":\"read\",\"arguments\":{}}\n</tool_call>";
++        assert_eq!(unclosed_thinking_calls(&format!("I will read it.\n{call}\n")), call);
++        let two = format!("{call}\n{call}");
++        assert_eq!(unclosed_thinking_calls(&format!("Both.\n{two}")), two);
++        for thinking in [
++            format!("The file says:\n{call}\nThat is only an example."),
++            format!("The file says {call}"),
++            format!("Unfinished\n<tool_call>\n{{\"name\""),
++            format!("<tool_call>\nwrite:\n{call}\n</tool_call>"),
++            "No call.".to_string(),
++        ] {
++            assert_eq!(unclosed_thinking_calls(&thinking), "", "{thinking}");
++        }
++    }
++
+     #[test]
+     fn drain_utf8_buf_handles_split_multibyte_and_invalid_bytes() {
+         let mut buf = Vec::new();
