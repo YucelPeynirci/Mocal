@@ -41,6 +41,9 @@ class Provider(BaseHTTPRequestHandler):
                 stop = "tool_calls"
                 delta["tool_calls"] = [{"index": 0, "id": f"call-{len(results)}", "type": "function",
                                         "function": {"name": name, "arguments": json.dumps(args)}}]
+            elif fail.is_set():
+                self.send_error(400, "Provider failure after checkpoint")
+                return
             elif crash.is_set():
                 checkpoint.set()
                 release.wait(10)
@@ -98,13 +101,13 @@ class Agent:
             return sid
         return self.call("session/new", dict(params, cwd=str(self.cwd) + "/"))["sessionId"]
 
-    def prompt(self, sid, text, steps):
+    def prompt(self, sid, text, steps, expected="end_turn"):
         actions[:] = steps
         results.clear()
         result = self.call("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": text}]},
                            wait=not crash.is_set())
         if not crash.is_set():
-            assert result["stopReason"] == "end_turn" and not actions, (result, len(actions))
+            assert result["stopReason"] == expected and not actions, (result, len(actions))
             assert len(results) == len(steps), (len(results), len(steps))
         return list(results)
 
@@ -114,6 +117,7 @@ class Agent:
 
 
 resumed, recovery = [], []
+fail = threading.Event()
 truncated = threading.Event()
 guidance = threading.Event()
 binary = str(Path(sys.argv[1]).resolve())
@@ -174,6 +178,13 @@ api_style = "completions"
         assert len(summaries) > before and "INVALID_RECAP" not in str(recovery)
         assert len([m for m in recovery if m["role"] == "tool" and "REPEATED_CONTENT" in str(m)]) == 3
         truncated.clear()
+        fail.set()
+        agent.prompt(other, "Interrupted task", [note] + [("read", {"path": "sample"})] * 20, "refusal")
+        fail.clear()
+        resumed.clear()
+        agent.prompt(other, "Resume after provider failure", [])
+        assert "Recovered work" in str(resumed) and "REPEATED_CONTENT" in str(resumed)
+        assert "failed with an error" in str(resumed)
         guidance.clear()
         out = agent.prompt(sid, "Recheck", [("read", {"path": "sample"})] * count + [recall])
         assert all("REPEATED_CONTENT" in result for result in out[:-1]), out[:2]

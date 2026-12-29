@@ -61,7 +61,10 @@ def check(binary, cancel, compact=False):
                     self.wfile.write(("data: " + json.dumps(frame) + "\n\n").encode())
                 except (BrokenPipeError, ConnectionResetError):
                     return
-            self.wfile.write(b"data: [DONE]\n\n")
+            try:
+                self.wfile.write(b"data: [DONE]\n\n")
+            except (BrokenPipeError, ConnectionResetError):
+                return
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Stub) as server, tempfile.TemporaryDirectory() as tmp:
         threading.Thread(target=server.serve_forever, daemon=True).start()
