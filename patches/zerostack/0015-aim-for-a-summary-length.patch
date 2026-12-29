@@ -1,0 +1,82 @@
+diff --git a/src/extras/acp/compaction.rs b/src/extras/acp/compaction.rs
+index 1cc6b8a..755d410 100644
+--- a/src/extras/acp/compaction.rs
++++ b/src/extras/acp/compaction.rs
+@@ -12,7 +12,7 @@ use crate::config::Config;
+ use crate::provider::AnyClient;
+ use crate::session::{MessageRole, Session, SessionMessage};
+ 
+-use super::{ACP_COMPACT_INSTRUCTIONS, ACP_RECAP_HEADER, message_plain_text};
++use super::{ACP_RECAP_HEADER, acp_compact_instructions, message_plain_text};
+ 
+ type UsageNotice = (u64, u64, &'static str);
+ 
+@@ -67,7 +67,7 @@ impl LiveCompaction {
+                 cost.peak_prefill = cfg.prefill_baseline_tps.unwrap_or_default();
+                 Arc::new(std::sync::Mutex::new(cost))
+             }),
+-            keep_recent: cfg.resolve_keep_recent_tokens().min(window / 3),
++            keep_recent: cfg.resolve_keep_recent_tokens().min(window / 4),
+             initial_summary,
+             notices,
+             progress: Arc::default(),
+@@ -192,7 +192,7 @@ impl AgentHook for LiveCompaction {
+                             &self.model,
+                             &messages,
+                             progress.summary.as_deref(),
+-                            Some(ACP_COMPACT_INSTRUCTIONS),
++                            Some(&acp_compact_instructions(self.window)),
+                         )
+                         .await
+                     {
+@@ -322,3 +322,13 @@ fn rolling_merge_accounts_for_previous_recap() {
+     assert!(shrinks(8000, 4000, 9000));
+     assert!(!shrinks(8000, 4000, 12000));
+ }
++
++#[cfg(test)]
++#[test]
++fn summary_length_follows_the_window() {
++    let words = |window| {
++        let text = acp_compact_instructions(window);
++        text.split("about ").nth(1).unwrap().split(' ').next().unwrap().parse::<u64>().unwrap()
++    };
++    assert_eq!([0, 32_768, 65_536, 1_048_576].map(words), [500, 900, 1800, 3000]);
++}
+diff --git a/src/extras/acp/mod.rs b/src/extras/acp/mod.rs
+index 1ed92ff..54426ee 100644
+--- a/src/extras/acp/mod.rs
++++ b/src/extras/acp/mod.rs
+@@ -1773,7 +1773,13 @@ async fn finish_turn_with_metrics(
+ 
+ pub(super) const ACP_RECAP_HEADER: &str = "[Recap of prior work and active plan — use session_recall for checkpoints and re-read files to verify]";
+ 
+-const ACP_COMPACT_INSTRUCTIONS: &str = "Produce a handoff as detailed as necessary preserving: (1) active goal and plan (exact plan IDs, numbered steps, and which steps are done vs remaining), (2) files already read or modified with key paths, symbols, constants, line numbers, and findings to guide subsequent verification, (3) exact IDs, ports, commit hashes, numbers, and user decisions, (4) verified test/command outcomes so completed side effects are never repeated, and (5) permission boundaries and newest instructions. Carry forward all still-active plans, IDs, constants, and constraints from any previous summary without dropping them.";
++/// What a summary must keep, with a length to aim for. Without one, each summary grew past the last
++/// until a small window had little room left between compactions. It is guidance, not a token limit.
++fn acp_compact_instructions(window: u64) -> String {
++    // Notes about code take 3-4 tokens per word, so this is about a tenth of the window.
++    let words = (window / 3600).clamp(5, 30) * 100;
++    format!("Write a handoff of about {words} words or less, including everything kept from the previous summary. Merge the previous summary instead of copying it. Preserve: (1) the active goal and plan (exact plan IDs, numbered steps, which are done and which remain), (2) key paths, symbols, constants, line numbers and findings that the remaining steps need, (3) exact IDs, ports, commit hashes, numbers, constraints and user decisions, (4) verified test and command outcomes, so completed side effects are never repeated, and (5) permission boundaries and the newest instructions. Reduce finished steps to their outcome. Leave out file contents and details that can be read again; name where to find them.")
++}
+ 
+ fn message_plain_text(msg: &Message) -> String {
+     match msg {
+@@ -1949,7 +1955,7 @@ async fn maybe_compact_acp(
+     let keep_recent = state
+         .cfg
+         .resolve_keep_recent_tokens()
+-        .min(context_window / 3);
++        .min(context_window / 4);
+     let trigger = context_window.saturating_sub(reserve);
+ 
+     let (to_summarize, prev_summary, cut_idx, effective, overhead) = {
+@@ -2021,7 +2027,7 @@ async fn maybe_compact_acp(
+             model_str,
+             &to_summarize,
+             prev_summary.as_deref(),
+-            Some(ACP_COMPACT_INSTRUCTIONS),
++            Some(&acp_compact_instructions(context_window)),
+         )
+         .await
+     {

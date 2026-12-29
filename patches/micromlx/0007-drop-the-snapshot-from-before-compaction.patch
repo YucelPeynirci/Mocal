@@ -1,0 +1,56 @@
+--- a/src/kv_cache.rs
++++ b/src/kv_cache.rs
+@@ -11,6 +11,8 @@
+ const KV_STEP: i32 = 256;
+ /// Prompts that agree this far beyond the system prompt belong to the same chat.
+ const SAME_CHAT_TOKENS: usize = 64;
++/// A prompt that repeats this much of the end of a snapshot is the same chat after compaction.
++const COMPACTED_TAIL_TOKENS: usize = 256;
+ 
+ /// Full-attention KV cache for one layer (plus QSA indexer keys/block_keys).
+ #[derive(Clone)]
+@@ -423,13 +425,16 @@
+         }
+         // Keep one snapshot per chat. An older one is either a prefix of the new one or no longer
+         // matches (a new user message drops earlier thinking from the prompt). Chats that share
+-        // only the system prompt differ in their first message.
++        // only the system prompt differ in their first message. Compaction replaces the start of a
++        // chat but keeps its latest messages.
+         let system = self.system_prefixes.iter().map(|s| &s.tokens).chain([&self.system_tokens])
+             .filter(|s| cache.tokens.starts_with(s))
+             .map(|s| s.len()).max().unwrap_or(0);
+         self.ram.retain(|e| {
+             let shared = e.tokens.iter().zip(&cache.tokens).take_while(|(a, b)| a == b).count();
+-            shared < e.tokens.len() && shared < system + SAME_CHAT_TOKENS
++            let compacted = e.tokens.len() >= system + COMPACTED_TAIL_TOKENS
++                && cache.tokens.windows(COMPACTED_TAIL_TOKENS).any(|w| e.tokens.ends_with(w));
++            shared < e.tokens.len() && shared < system + SAME_CHAT_TOKENS && !compacted
+         });
+         if persist_ssd {
+             self.persist_to_ssd(&cache);
+@@ -815,6 +820,25 @@
+         pc.insert_with_policy(make_dummy_cache(chat(1000, 6000)), false);
+         let kept: Vec<_> = pc.ram.iter().map(|c| c.tokens.clone()).collect();
+         assert_eq!(kept, [chat(1000, 6000), chat(2000, 5000)]);
++    }
++
++    #[test]
++    fn compacted_chat_replaces_its_earlier_snapshot() {
++        let mut pc = PrefixCache::new(None, 0);
++        pc.system_tokens = (1..=30).collect();
++        let sys = pc.system_tokens.clone();
++        let prompt = |start: i32, tail: i32| -> Vec<i32> {
++            sys.iter().copied().chain(start..start + 500).chain(tail..tail + 400).collect()
++        };
++        let other = prompt(1000, 9000);
++        pc.insert_with_policy(make_dummy_cache(other.clone()), false);
++        pc.insert_with_policy(make_dummy_cache(prompt(2000, 5000)), false);
++        // A summary replaces the start, the latest messages stay and a new one follows.
++        let mut compacted = prompt(3000, 5000);
++        compacted.extend(7000..7050);
++        pc.insert_with_policy(make_dummy_cache(compacted.clone()), false);
++        let kept: Vec<_> = pc.ram.iter().map(|c| c.tokens.clone()).collect();
++        assert_eq!(kept, [compacted, other]);
+     }
+ 
+     #[test]
