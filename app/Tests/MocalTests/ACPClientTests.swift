@@ -52,7 +52,7 @@ final class EngineTests: XCTestCase {
 
     func testStopForModelChangeOnStoppedEngineReturnsTrue() async throws {
         let engine = Engine()
-        XCTAssertEqual(engine.state, .starting)
+        XCTAssertEqual(engine.state, .stopped)
         let result = await engine.stopForModelChange()
         XCTAssertTrue(result, "stopForModelChange on a stopped engine must return true")
         XCTAssertEqual(engine.state, .stopped)
