@@ -64,6 +64,15 @@ The table was measured with v0.0.34. Patch 0004, same Mac and conditions, 220 ou
 | v0.0.34 | 22.4 / 24.2 / 26.1 | 76 / 69 / 73% |
 | v0.0.35 | 34.4 / 34.1 / 38.5 | 53 / 43 / 39% |
 
+These runs use temperature 0, where the engine also drafts tokens with the MTP head. Normal chats use the model's default temperature of 1.0, without drafting, and are slower. Same Mac, otherwise idle, AC power, Low Power Mode on, packaged engines run in turn (v0.0.34, v0.0.35, v0.0.34, v0.0.35), default sampling, 450 output tokens, model in the file cache:
+
+| Engine | Short prompt, decode tok/s | Long prompt, decode tok/s | Wired RAM while generating (whole system) |
+|---|---|---|---|
+| v0.0.34 | 20.3 / 20.1 | 18.3 / 19.1 | 8.4-9.0 GiB |
+| v0.0.35 | 29.5 / 29.5 | 26.3 / 26.4 | 18.8-19.0 GiB |
+
+The extra 10 GiB is wired only while tokens are generated. One second after the reply, wired RAM of the whole system was back from 18.8 to 3.2 GiB (3.1 GiB before the engine started), and the experts were ordinary file cache again.
+
 When another process took 12 GiB and then 20 GiB during generation, the engine returned to separate experts and kept answering without errors, briefly at 6-7 tokens/s. System swap grew by up to 7 GiB under the 20 GiB load. In a separate run, full speed came back about 30 s after 12 GiB was freed.
 
 - **Answers:** 28 of 32 exact-answer questions matched, including all 8 lookups in a long text. Three misses were wording or spelling; one was a wrong answer (a sorted list without its first number, correct with thinking on).
