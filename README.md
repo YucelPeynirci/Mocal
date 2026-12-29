@@ -34,6 +34,7 @@ Launch **Mocal** from `~/Applications/Mocal.app` (or run `open ~/Applications/Mo
 - **Zero-setup default model:** First launch asks consent to download the pinned [Qwen4-35B-A3B-oQ3e-mtp](https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ3e-mtp) checkpoint (~3B active parameters/token with multi-token prediction), resumes interrupted transfers, verifies every file hash, and starts automatically.
 - **Folder-first workspace:** No project database or setup wizard. Drop or open any folder in tabs; each folder keeps its own local conversation history.
 - **Sandboxed actions with explicit approval:** Reads inside your folder are automatic. Every file write or shell command asks for your permission first, and commands run inside a macOS sandbox with network access disabled.
+- **Long tasks** can keep a plan and named progress notes in the local conversation. Reopen the chat and ask Mocal to continue. It can search earlier messages, review the saved plan and re-read files. Stop remains available throughout a run.
 - **Per-tab reasoning & transparent activity:** Choose a reasoning effort level (`Off`, `Low`, `High`, `Extra high`) per tab, expand collapsible tool calls and thoughts, and track live prefill/decode throughput in the status bar.
 
 ### Multi-model library & per-chat switching

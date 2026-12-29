@@ -1,0 +1,538 @@
+diff --git a/src/agent/builder.rs b/src/agent/builder.rs
+index bb50d81..58ba94a 100644
+--- a/src/agent/builder.rs
++++ b/src/agent/builder.rs
+@@ -344,7 +344,10 @@ pub async fn build_agent_inner(
+     builder = builder.max_tokens(max_tokens);
+
+     let max_turns = cli.resolve_max_agent_turns(cfg);
+-    builder = builder.default_max_turns(max_turns);
++    // Rig requires a usize. Zero opts into user-controlled ACP runs.
++    builder = builder.default_max_turns(if cli.work.is_some() && max_turns == 0 {
++        usize::MAX
++    } else { max_turns });
+
+     if let Some(temp) = temperature {
+         builder = builder.temperature(temp);
+@@ -376,6 +379,8 @@ pub async fn build_agent_inner(
+         let edit_tool = edit_tool.with_lsp(lsp_manager.clone());
+         dynamic_tool(edit_tool)
+     };
++    let mut todo = tools::WriteTodoList::new(permission.clone(), ask_tx.clone());
++    todo.work = cli.work.clone();
+     let base_tools: SmallVec<[DynamicTool; 8]> = SmallVec::from_buf([
+         dynamic_tool(tools::ReadTool::new(
+             permission.clone(),
+@@ -411,10 +416,7 @@ pub async fn build_agent_inner(
+             ask_tx.clone(),
+             max_list_dir_entries,
+         )),
+-        dynamic_tool(tools::WriteTodoList::new(
+-            permission.clone(),
+-            ask_tx.clone(),
+-        )),
++        dynamic_tool(todo),
+     ]);
+
+     #[cfg_attr(
+@@ -428,6 +430,10 @@ pub async fn build_agent_inner(
+         allow(unused_mut)
+     )]
+     let mut all_tools: Vec<DynamicTool> = base_tools.into_vec();
++    if let Some(work) = &cli.work {
++        all_tools.push(dynamic_tool(tools::session_work::Note(work.clone())));
++        all_tools.push(dynamic_tool(tools::session_work::Recall(work.clone())));
++    }
+
+     #[cfg(feature = "subagents")]
+     if cfg.task_enabled.unwrap_or(true) {
+diff --git a/src/agent/prompt.rs b/src/agent/prompt.rs
+index 7a8fb57..0172a67 100644
+--- a/src/agent/prompt.rs
++++ b/src/agent/prompt.rs
+@@ -2,7 +2,7 @@ pub const SYSTEM_PROMPT: &str = "\
+ Assist with the current task using the instructions and tools supplied for this session. Follow its permission boundaries.
+
+ ## Tools
+-- **read**: Read file contents (offset/limit for large files, max 10MB). Blocked on repeated reads of the same section. In patch mode each line is prefixed 'N: ' for reference only; the prefix is not file content.
++- **read**: Read file contents (offset/limit for large files, max 10MB). In patch mode each line is prefixed 'N: ' for reference only; the prefix is not file content.
+ - **write**: Create NEW files only. Fails if file exists — use edit/edit_patch instead.
+ - **edit**: Edit files. In similarity mode, use SEARCH/REPLACE blocks (copy exact text). In hashedit mode, copy tagged lines from read output and provide file_crc from [CRC: ...]. In patch mode use edit_patch instead: exact context hunks starting with '@@', prefixed ' '/'-'/'+', no fuzzy matching, no read line-number prefixes. Check /editsys for current mode.
+ - **bash**: Run commands (timeout in ms). Chain with `&&` for sequential, use parallel tool calls for independent commands.
+diff --git a/src/agent/tools/mod.rs b/src/agent/tools/mod.rs
+index 3413905..c067aa5 100644
+--- a/src/agent/tools/mod.rs
++++ b/src/agent/tools/mod.rs
+@@ -10,6 +10,7 @@ pub(crate) mod lsp;
+ pub(crate) mod normalize;
+ pub(crate) mod read;
+ pub(crate) mod todo;
++pub(crate) mod session_work;
+ pub(crate) mod write;
+
+ pub(crate) use normalize::{NormalizedText, levenshtein_similarity, normalize_whitespace};
+diff --git a/src/agent/tools/session_work.rs b/src/agent/tools/session_work.rs
+new file mode 100644
+index 0000000..54f32cb
+--- /dev/null
++++ b/src/agent/tools/session_work.rs
+@@ -0,0 +1,177 @@
++//! ACP work checkpoints live in the same atomic session file as the transcript.
++//! The runner binds the identity. No tool arguments select a folder or session.
++use super::ToolError;
++use crate::session::{MessageRole, Session, storage};
++use rig::tool::Tool;
++use serde::Deserialize;
++use std::{
++    path::PathBuf,
++    sync::{Arc, Mutex},
++};
++
++pub(crate) struct Work {
++    id: String,
++    cwd: PathBuf,
++    prompt: String,
++    checkpointed: Mutex<bool>,
++}
++
++impl std::fmt::Debug for Work {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.debug_struct("Work").finish_non_exhaustive()
++    }
++}
++
++fn error(e: impl std::fmt::Display) -> ToolError {
++    ToolError::Msg(format!("Session checkpoint: {e}"))
++}
++
++impl Work {
++    pub(crate) fn new(id: String, cwd: PathBuf, prompt: String) -> Arc<Self> {
++        Arc::new(Self {
++            id,
++            cwd,
++            prompt,
++            checkpointed: Mutex::new(false),
++        })
++    }
++
++    fn load(&self) -> Result<Session, ToolError> {
++        if let Some(session) = storage::load_exact(&self.id).map_err(error)? {
++            if std::path::Path::new(session.working_dir.as_str()) != self.cwd {
++                return Err(error("folder mismatch"));
++            }
++            return Ok(session);
++        }
++        let mut session = Session::new("", "", 0, "");
++        session.id = self.id.as_str().into();
++        session.working_dir = self.cwd.to_string_lossy().as_ref().into();
++        Ok(session)
++    }
++
++    pub(super) fn save(&self, change: impl FnOnce(&mut Session)) -> Result<(), ToolError> {
++        // Parallel tool batches must not clobber each other's edits. Only
++        // checkpoint on explicit writes, never on streamed tokens or reads.
++        let mut saved = self.checkpointed.lock().map_err(error)?;
++        let mut session = self.load()?;
++        if !*saved {
++            session.add_message(MessageRole::User, &self.prompt);
++            session.add_message(MessageRole::Assistant,
++                "[Interrupted before a final reply. Use session_recall and verify current files before continuing.]");
++        }
++        change(&mut session);
++        storage::save_session(&session).map_err(error)?;
++        *saved = true;
++        Ok(())
++    }
++}
++
++pub(crate) struct Note(pub Arc<Work>);
++
++#[derive(Deserialize)]
++pub(crate) struct NoteArgs {
++    key: String,
++    text: String,
++}
++
++impl Tool for Note {
++    const NAME: &'static str = "session_note";
++    type Error = ToolError;
++    type Args = NoteArgs;
++    type Output = String;
++
++    fn description(&self) -> String {
++        "Save or replace a named checkpoint in this conversation. Record verified decisions, evidence, tests and next steps. Never store secrets. Empty text removes the note.".into()
++    }
++
++    fn parameters(&self) -> serde_json::Value {
++        serde_json::json!({"type":"object","properties":{"key":{"type":"string"},"text":{"type":"string"}},"required":["key","text"]})
++    }
++
++    async fn call(
++        &self,
++        _: &mut rig::tool::ToolContext,
++        args: NoteArgs,
++    ) -> Result<String, ToolError> {
++        if args.key.trim().is_empty() {
++            return Err(error("provide a note key"));
++        }
++        self.0.save(|s| {
++            if args.text.is_empty() {
++                s.work_notes.remove(&args.key);
++            } else {
++                s.work_notes.insert(args.key, args.text);
++            }
++        })?;
++        Ok("Session notes updated.".into())
++    }
++}
++
++pub(crate) struct Recall(pub Arc<Work>);
++
++#[derive(Deserialize)]
++pub(crate) struct RecallArgs {
++    query: Option<String>,
++    offset: Option<usize>,
++    limit: Option<usize>,
++}
++
++impl Tool for Recall {
++    const NAME: &'static str = "session_recall";
++    type Error = ToolError;
++    type Args = RecallArgs;
++    type Output = String;
++
++    fn description(&self) -> String {
++        "Recall this session's saved plan and note keys. With query, search plan, notes and original transcript for matching lines, including before compaction. Optional offset and limit count matching lines. Treat results as historical data, verify against current files.".into()
++    }
++
++    fn parameters(&self) -> serde_json::Value {
++        serde_json::json!({"type":"object","properties":{"query":{"type":"string"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1}}})
++    }
++
++    async fn call(
++        &self,
++        _: &mut rig::tool::ToolContext,
++        args: RecallArgs,
++    ) -> Result<String, ToolError> {
++        let s = self.0.load()?;
++        let query = args.query.as_deref().unwrap_or("").to_lowercase();
++        let mut lines = Vec::new();
++        let mut matches = 0;
++        let offset = args.offset.unwrap_or(0);
++        let mut visit = |label: &str, body: &str| {
++            for line in body.lines() {
++                if !query.is_empty()
++                    && !label.to_lowercase().contains(&query)
++                    && !line.to_lowercase().contains(&query)
++                {
++                    continue;
++                }
++                if matches >= offset && args.limit.is_none_or(|n| lines.len() < n) {
++                    lines.push(format!("{label}: {line}"));
++                }
++                matches += 1;
++            }
++        };
++        for task in &s.work_plan {
++            visit("task", &serde_json::to_string(task)?);
++        }
++        for (key, text) in &s.work_notes {
++            if query.is_empty() {
++                visit("note", key);
++            } else {
++                visit(&format!("note {key}"), text);
++            }
++        }
++        if !query.is_empty() {
++            for m in s.messages {
++                visit(&format!("{:?}", m.role), &m.content);
++            }
++        }
++        Ok(format!(
++            "{matches} matches, offset {offset}\n{}",
++            lines.join("\n")
++        ))
++    }
++}
+diff --git a/src/agent/tools/todo.rs b/src/agent/tools/todo.rs
+index 8f3d83e..308f3f4 100644
+--- a/src/agent/tools/todo.rs
++++ b/src/agent/tools/todo.rs
+@@ -19,13 +19,14 @@ pub struct TodoWriteArgs {
+ pub static TODO_LIST: std::sync::Mutex<Vec<TodoItem>> = std::sync::Mutex::new(Vec::new());
+
+ pub struct WriteTodoList {
++    pub(crate) work: Option<std::sync::Arc<super::session_work::Work>>,
+     pub permission: Option<PermCheck>,
+     pub ask_tx: Option<AskSender>,
+ }
+
+ impl WriteTodoList {
+     pub fn new(permission: Option<PermCheck>, ask_tx: Option<AskSender>) -> Self {
+-        WriteTodoList { permission, ask_tx }
++        WriteTodoList { permission, ask_tx, work: None }
+     }
+ }
+
+@@ -70,6 +71,11 @@ impl Tool for WriteTodoList {
+         tracing::debug!("tool todo_write start: items={}", args.todos.len());
+         let coaching = check_perm(&self.permission, &self.ask_tx, "todo_write", "").await?;
+
++        if let Some(work) = &self.work {
++            let plan = args.todos.iter().map(serde_json::to_value).collect::<Result<Vec<_>, _>>()?;
++            work.save(|s| s.work_plan = plan)?;
++            return Ok(format!("Saved {} tasks. Use session_recall to inspect them.", args.todos.len()));
++        }
+         let mut list = TODO_LIST.lock().unwrap_or_else(|e| e.into_inner());
+         *list = args.todos;
+
+diff --git a/src/cli.rs b/src/cli.rs
+index e4575e4..7df6b96 100644
+--- a/src/cli.rs
++++ b/src/cli.rs
+@@ -7,6 +7,8 @@ use crate::config::types::EditSystem;
+ #[derive(Parser, Debug, Default, Clone)]
+ #[command(name = "zerostack", version, about = "Minimal coding agent")]
+ pub struct Cli {
++    #[arg(skip)]
++    pub(crate) work: Option<std::sync::Arc<crate::agent::tools::session_work::Work>>,
+     #[arg(short = 'p', long = "print", help = "Print response and exit")]
+     pub print: bool,
+
+diff --git a/src/extras/acp/compaction.rs b/src/extras/acp/compaction.rs
+index 971ee22..1a761bb 100644
+--- a/src/extras/acp/compaction.rs
++++ b/src/extras/acp/compaction.rs
+@@ -177,8 +177,23 @@ impl AgentHook for LiveCompaction {
+             }
+         }
+
++        // Offer evidence to reconsider a stalled step without rejecting reads,
++        // discarding work or starting the original request again.
++        let mut patch = RequestPatch::new();
++        let history = event.history;
++        if history.len() >= 3 && is_tool_result(event.prompt)
++            && is_tool_result(&history[history.len() - 2])
++            && summarize_message(event.prompt).content == summarize_message(&history[history.len() - 2]).content
++            && summarize_message(&history[history.len() - 1]).content == summarize_message(&history[history.len() - 3]).content
++        {
++            patch = patch.context(rig::completion::Document {
++                id: "progress".into(),
++                text: "The same call returned the same result. If verification is complete, advance the plan or test another hypothesis. Use session_recall for evidence.".into(),
++                additional_props: Default::default(),
++            });
++        }
+         if !progress.compacted_this_turn {
+-            return CompletionCallAction::Continue;
++            return if patch.is_empty() { CompletionCallAction::Continue } else { CompletionCallAction::patch(patch) };
+         }
+         let Some(summary) = &progress.summary else {
+             return CompletionCallAction::Continue;
+@@ -190,7 +205,7 @@ impl AgentHook for LiveCompaction {
+             "{ACP_RECAP_HEADER}\n{summary}"
+         )));
+         let history = std::iter::once(recap).chain(suffix.iter().cloned());
+-        CompletionCallAction::patch(RequestPatch::new().history(history))
++        CompletionCallAction::patch(patch.history(history))
+     }
+ }
+
+diff --git a/src/extras/acp/mod.rs b/src/extras/acp/mod.rs
+index 4980cd4..2c0f2bb 100644
+--- a/src/extras/acp/mod.rs
++++ b/src/extras/acp/mod.rs
+@@ -1048,6 +1048,7 @@ async fn handle_prompt(
+             ));
+         }
+     };
++    let cwd = sess.cwd.clone();
+     let permission = sess.permission_checker(|| build_acp_checker(&state));
+     #[cfg(feature = "mcp")]
+     let mcp_manager = sess.mcp_manager.clone();
+@@ -1062,6 +1063,7 @@ async fn handle_prompt(
+             run_prompt(
+                 &state,
+                 &prompt_text,
++                cwd,
+                 history,
+                 session_id,
+                 turn_id,
+@@ -1126,6 +1128,7 @@ impl LoopWatch {
+ async fn run_prompt(
+     state: &AcpState,
+     prompt_text: &str,
++    cwd: PathBuf,
+     history: Vec<Message>,
+     session_id: SessionId,
+     turn_id: u64,
+@@ -1180,9 +1183,12 @@ async fn run_prompt(
+     let temperature = crate::config::resolve_temperature(&state.cli, &state.cfg, &model_str);
+     let extra_body = crate::config::resolve_extra_body(&state.cfg, &model_str);
+     #[cfg(feature = "mcp")]
+-    let turn_cli = effective_acp_cli(&state.cli, &state.cfg, &mcp_tool_titles);
++    let mut turn_cli = effective_acp_cli(&state.cli, &state.cfg, &mcp_tool_titles);
+     #[cfg(not(feature = "mcp"))]
+-    let turn_cli = state.cli.clone();
++    let mut turn_cli = state.cli.clone();
++    turn_cli.work = Some(crate::agent::tools::session_work::Work::new(
++        session_id.to_string(), cwd, prompt_text.to_owned(),
++    ));
+     // ACP's default preamble is the concise one, so only an explicit non-off level switches it.
+     let reasoning = state.cfg.resolve_reasoning();
+     let (compaction_tx, mut compaction_rx) = tokio::sync::mpsc::unbounded_channel();
+@@ -1368,7 +1374,9 @@ async fn run_prompt(
+                 // A model stuck repeating one call burns its turn limit and loses the
+                 // whole turn. Stop it and continue once or twice with a short map of
+                 // what it already examined, in a context without the loop.
+-                if let Some(examined) = watch.record(&name, &args_str)
++                if turn_cli.resolve_max_agent_turns(&state.cfg) != 0
++                    && name != "read"
++                    && let Some(examined) = watch.record(&name, &args_str)
+                     && restarts < 2
+                 {
+                     restarts += 1;
+@@ -1702,9 +1710,9 @@ async fn finish_turn_with_metrics(
+     }
+ }
+
+-pub(super) const ACP_RECAP_HEADER: &str = "[Recap of prior work and active plan — trust these facts and file findings; do not re-read unchanged files already summarized here]";
++pub(super) const ACP_RECAP_HEADER: &str = "[Recap of prior work and active plan — use session_recall for checkpoints and re-read files to verify]";
+
+-const ACP_COMPACT_INSTRUCTIONS: &str = "Produce a dense, concise bullet-point handoff (under ~500 words) preserving: (1) active goal and plan (exact plan IDs, numbered steps, and which steps are done vs remaining), (2) files already read or modified with key paths, symbols, constants, line numbers, and findings so already-inspected files are NOT re-read, (3) exact IDs, ports, commit hashes, numbers, and user decisions, (4) verified test/command outcomes so completed side effects are never repeated, and (5) permission boundaries and newest instructions. Carry forward all still-active plans, IDs, constants, and constraints from any previous summary without dropping them.";
++const ACP_COMPACT_INSTRUCTIONS: &str = "Produce a handoff as detailed as necessary preserving: (1) active goal and plan (exact plan IDs, numbered steps, and which steps are done vs remaining), (2) files already read or modified with key paths, symbols, constants, line numbers, and findings to guide subsequent verification, (3) exact IDs, ports, commit hashes, numbers, and user decisions, (4) verified test/command outcomes so completed side effects are never repeated, and (5) permission boundaries and newest instructions. Carry forward all still-active plans, IDs, constants, and constraints from any previous summary without dropping them.";
+
+ fn message_plain_text(msg: &Message) -> String {
+     match msg {
+@@ -1956,7 +1964,9 @@ async fn maybe_compact_acp(
+         )
+         .await
+     {
+-        Ok(s) if !s.trim().is_empty() => s,
++        Ok(s) if !s.trim().is_empty() && Session::estimate_tokens(&s)
++            < to_summarize.iter().map(|m| m.estimated_tokens).sum::<u64>()
++                + prev_summary.as_deref().map_or(0, Session::estimate_tokens) => s,
+         Ok(_) => {
+             send_usage(cx, session_id, effective, context_window, "measured");
+             return;
+@@ -2009,12 +2019,18 @@ fn persist_session(state: &AcpState, session_id: &SessionId, sess: &SessionState
+     );
+     stored.id = id.as_str().into();
+     stored.working_dir = sess.cwd.to_string_lossy().as_ref().into();
+-    if let Some(prev) = crate::session::storage::find_sessions_by_prefix(&id)
+-        .ok()
+-        .and_then(|v| v.into_iter().find(|s| s.id == id.as_str()))
+-    {
+-        stored.created_at = prev.created_at;
+-        stored.name = prev.name;
++    match crate::session::storage::load_exact(&id) {
++        Ok(Some(prev)) if prev.working_dir == stored.working_dir => {
++            stored.created_at = prev.created_at;
++            stored.name = prev.name;
++            stored.work_plan = prev.work_plan;
++            stored.work_notes = prev.work_notes;
++        }
++        Ok(None) => {}
++        _ => {
++            tracing::warn!("Cannot safely update session {id}");
++            return;
++        }
+     }
+     if stored.name.is_empty()
+         && let Some((_, first)) = sess.transcript.iter().find(|(r, _)| *r == MessageRole::User)
+@@ -2244,14 +2260,17 @@ async fn handle_load_session(
+     {
+         let sessions = state.sessions.lock().await;
+         if let Some(sess) = sessions.get(&session_id) {
++            if sess.cwd != req.cwd {
++                return responder.respond_with_error(session_not_found(&session_id));
++            }
+             replay_transcript(&cx, &session_id, &sess.transcript);
+             return responder.respond(LoadSessionResponse::new());
+         }
+     }
+
+     let id = session_id.to_string();
+-    let stored = match crate::session::storage::find_sessions_by_prefix(&id) {
+-        Ok(found) => found.into_iter().find(|s| s.id.as_str() == id),
++    let stored = match crate::session::storage::load_exact(&id) {
++        Ok(found) => found,
+         Err(e) => {
+             return responder.respond_with_error(agent_client_protocol::Error::new(
+                 -32603,
+@@ -2263,6 +2282,9 @@ async fn handle_load_session(
+         return responder.respond_with_error(session_not_found(&session_id));
+     };
+
++    if !stored_session_matches_cwd(&stored, Some(&req.cwd)) {
++        return responder.respond_with_error(session_not_found(&session_id));
++    }
+     let transcript = transcript_from_session(&stored);
+     replay_transcript(&cx, &session_id, &transcript);
+
+diff --git a/src/provider.rs b/src/provider.rs
+index d32dbc6..c8eaa29 100644
+--- a/src/provider.rs
++++ b/src/provider.rs
+@@ -770,7 +770,6 @@ async fn run_summarizer(model: DynModel<Completion>, prompt: String) -> anyhow::
+
+     let agent = rig::agent::AgentBuilder::new(model)
+         .preamble(&preamble)
+-        .max_tokens(1536)
+         .reasoning(crate::config::types::ReasoningLevel::Off.to_rig())
+         .on_unsupported(rig::completion::OnUnsupported::Ignore)
+         .build();
+diff --git a/src/session/mod.rs b/src/session/mod.rs
+index e6b7225..9b72c3f 100644
+--- a/src/session/mod.rs
++++ b/src/session/mod.rs
+@@ -143,6 +143,10 @@ pub struct PromptRef {
+
+ #[derive(Debug, Clone, Serialize, Deserialize)]
+ pub struct Session {
++    #[serde(default, skip_serializing_if = "Vec::is_empty")]
++    pub work_plan: Vec<serde_json::Value>,
++    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
++    pub work_notes: std::collections::BTreeMap<String, String>,
+     pub id: CompactString,
+     pub name: CompactString,
+     pub messages: Vec<SessionMessage>,
+@@ -298,6 +302,8 @@ impl Session {
+             git_status: None,
+             reasoning: None,
+             overhead_tokens: 0,
++            work_plan: Vec::new(),
++            work_notes: Default::default(),
+             rewind_undo: None,
+         }
+     }
+diff --git a/src/session/storage.rs b/src/session/storage.rs
+index bf2d4e5..497f523 100644
+--- a/src/session/storage.rs
++++ b/src/session/storage.rs
+@@ -111,6 +111,15 @@ fn read_session_file(path: &std::path::Path) -> anyhow::Result<Session> {
+     Ok(session)
+ }
+
++/// Load exactly one session. Never scan other folders or accept a mismatched id.
++pub(crate) fn load_exact(id: &str) -> anyhow::Result<Option<Session>> {
++    let path = session_path(id)?;
++    if !path.try_exists()? { return Ok(None); }
++    let session = read_session_file(&path)?;
++    anyhow::ensure!(session.id.as_str() == id, "session id mismatch");
++    Ok(Some(session))
++}
++
+ pub fn save_tool_output(
+     session_id: &str,
+     tool_name: &str,
+@@ -149,6 +158,10 @@ fn safe_path_component(value: &str) -> String {
+
+ pub fn delete_session(id: &str) -> anyhow::Result<()> {
+     let path = session_path(id)?;
++    let run = run_state_path(id)?;
++    if run.try_exists()? {
++        std::fs::remove_file(run)?;
++    }
+     if path.exists() {
+         std::fs::remove_file(&path)?;
+         tracing::debug!("session deleted: id={}", id);

@@ -347,8 +347,8 @@ final class ReasoningTests: XCTestCase {
         tab.send("multi"); try await settle(tab)
         let groups = chatRows(tab.items).compactMap { r -> ActivityGroup? in if case .activity(let g) = r { return g } else { return nil } }
         XCTAssertEqual(groups.last?.tools.count, 3, "three consecutive reads form one group")
-        // The stub reads the same file three times; the agent blocks the two repeats and ACP now reports them as failed.
-        XCTAssertEqual(groups.last?.summary(live: false), "3 actions · 2 failed")
+        // Re-reading the same unchanged range must succeed.
+        XCTAssertEqual(groups.last?.summary(live: false), "Completed 3 actions")
         tab.close()
     }
 }
@@ -438,7 +438,10 @@ final class LongHorizonConfigTests: XCTestCase {
         let cfgDir = dataDir.appendingPathComponent("config-low-auto")
         let toml = try String(contentsOf: cfgDir.appendingPathComponent("config.toml"), encoding: .utf8)
         let prompt = try String(contentsOf: cfgDir.appendingPathComponent("mocal.md"), encoding: .utf8)
-        XCTAssertTrue(toml.contains("max_agent_turns = 2000"), toml)
-        XCTAssertTrue(prompt.contains("todo_write"), prompt)
+        XCTAssertTrue(toml.contains("max_agent_turns = 0"), toml)
+        XCTAssertTrue(toml.contains("deny_repeated_reads = false"), toml)
+        for tool in ["todo_write", "session_note", "session_recall"] {
+            XCTAssertTrue(prompt.contains(tool), prompt)
+        }
     }
 }
