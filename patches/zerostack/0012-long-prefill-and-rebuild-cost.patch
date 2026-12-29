@@ -1,0 +1,190 @@
+diff --git a/src/extras/acp/auto.rs b/src/extras/acp/auto.rs
+index 1f36685..6992433 100644
+--- a/src/extras/acp/auto.rs
++++ b/src/extras/acp/auto.rs
+@@ -11,7 +11,9 @@ pub(super) struct AutoCost {
+ }
+ 
+ impl AutoCost {
+-    pub(super) fn observe(&mut self, fresh: u64, prefill_ms: u64, output: u64, decode_ms: u64) {
++    /// `rebuild` marks the first call after a compaction. Re-reading the new
++    /// prefix is the compaction's own cost, not evidence for another one.
++    pub(super) fn observe(&mut self, fresh: u64, prefill_ms: u64, output: u64, decode_ms: u64, rebuild: bool) {
+         let decode = (decode_ms >= 1000 && output > 1)
+             .then(|| (output - 1) as f64 * 1000.0 / decode_ms as f64);
+         let fraction = LOAD_SPEED_FRACTION_PCT / 100.0;
+@@ -31,7 +33,7 @@ impl AutoCost {
+             self.reset();
+             return;
+         }
+-        if prefill_ms >= EARLY_MIN_TTFT_MS {
++        if !rebuild && prefill_ms >= EARLY_MIN_TTFT_MS {
+             self.slow_calls = self.slow_calls.saturating_add(1);
+             self.processed = self.processed.saturating_add(fresh);
+         }
+@@ -55,11 +57,11 @@ mod tests {
+     fn cumulative_prefill_in_a_warm_tool_chain() {
+         let mut cost = AutoCost::default();
+         // Measured sequence, including cached prefix hits and long generations.
+-        cost.observe(318, 5000, 246, 14000);
+-        cost.observe(2907, 25000, 193, 11000);
+-        cost.observe(2230, 31000, 1051, 55000);
++        cost.observe(318, 5000, 246, 14000, false);
++        cost.observe(2907, 25000, 193, 11000, false);
++        cost.observe(2230, 31000, 1051, 55000, false);
+         assert!(!cost.due(10000));
+-        cost.observe(7766, 91039, 302, 18500);
++        cost.observe(7766, 91039, 302, 18500, false);
+         assert!(cost.due(10000));
+         cost.reset();
+         assert!(!cost.due(10000));
+@@ -69,18 +71,33 @@ mod tests {
+     fn output_length_load_and_single_stall_do_not_trigger() {
+         let mut cost = AutoCost::default();
+         for _ in 0..10 {
+-            cost.observe(34, 1477, 1427, 78000);
++            cost.observe(34, 1477, 1427, 78000, false);
+         }
+-        cost.observe(202, 5225, 392, 467000);
++        cost.observe(202, 5225, 392, 467000, false);
+         assert!(!cost.due(10000));
+-        cost.observe(5000, 5000, 200, 10000);
++        cost.observe(5000, 5000, 200, 10000, false);
+         for _ in 0..4 {
+-            cost.observe(6000, 60000, 200, 90000);
++            cost.observe(6000, 60000, 200, 90000, false);
+         }
+         assert!(!cost.due(10000));
+         for _ in 0..4 {
+-            cost.observe(6000, 60000, 0, 0);
++            cost.observe(6000, 60000, 0, 0, false);
+         }
+         assert!(!cost.due(10000));
+     }
++
++    #[test]
++    fn rebuilding_the_compacted_prefix_is_not_new_evidence() {
++        // Measured calls after a real compaction (52K -> 15K tokens).
++        let calls = [(17101, 137693, 668, 30636), (5128, 49685, 170, 8346),
++            (2211, 25074, 1526, 79825), (1493, 18611, 204, 9934)];
++        let mut cost = AutoCost::default();
++        for (i, (fresh, prefill, output, decode)) in calls.into_iter().enumerate() {
++            cost.observe(fresh, prefill, output, decode, i == 0);
++            assert!(!cost.due(10000), "call {i}");
++        }
++        // Continued expensive work still qualifies.
++        cost.observe(5000, 45000, 200, 10000, false);
++        assert!(cost.due(10000));
++    }
+ }
+diff --git a/src/extras/acp/compaction.rs b/src/extras/acp/compaction.rs
+index 5a944d6..f0aadd9 100644
+--- a/src/extras/acp/compaction.rs
++++ b/src/extras/acp/compaction.rs
+@@ -74,9 +74,9 @@ impl LiveCompaction {
+         }
+     }
+ 
+-    pub(super) fn observe(&self, fresh: u64, prefill_ms: u64, output: u64, decode_ms: u64) {
++    pub(super) fn observe(&self, fresh: u64, prefill_ms: u64, output: u64, decode_ms: u64, rebuild: bool) {
+         if let Some(auto) = &self.auto {
+-            auto.lock().unwrap_or_else(|e| e.into_inner()).observe(fresh, prefill_ms, output, decode_ms);
++            auto.lock().unwrap_or_else(|e| e.into_inner()).observe(fresh, prefill_ms, output, decode_ms, rebuild);
+         }
+     }
+ 
+diff --git a/src/extras/acp/mod.rs b/src/extras/acp/mod.rs
+index ce8fba8..c8f51dd 100644
+--- a/src/extras/acp/mod.rs
++++ b/src/extras/acp/mod.rs
+@@ -1213,11 +1213,12 @@ async fn run_prompt(
+     // ACP's default preamble is the concise one, so only an explicit non-off level switches it.
+     let reasoning = state.cfg.resolve_reasoning();
+     let (compaction_tx, mut compaction_rx) = tokio::sync::mpsc::unbounded_channel();
+-    let prior_summary = {
++    // `rebuilding`: the next call re-reads a prefix a compaction just replaced.
++    let (prior_summary, mut rebuilding) = {
+         let sessions = state.sessions.lock().await;
+-        sessions
+-            .get(&session_id)
+-            .and_then(|s| s.compaction_summary.clone())
++        sessions.get(&session_id).map_or((None, false), |s| {
++            (s.compaction_summary.clone(), s.turns_since_compaction == 0)
++        })
+     };
+     let compaction = compaction::LiveCompaction::new(
+         &state.cfg,
+@@ -1287,6 +1288,7 @@ async fn run_prompt(
+     let mut awaiting_first = true;
+     let mut last_ttft_ms: u64 = 0;
+     let mut streamed = false;
++    let mut calls_seen = false;
+     let mut final_response = String::new();
+     // The run's real messages (tool calls and results included), so later
+     // turns see that the assistant used tools instead of answering from text.
+@@ -1325,7 +1327,9 @@ async fn run_prompt(
+                         published_live_tokens = used;
+                     }
+                     if phase != "compacting" {
+-                        // A rejected summary also consumed time outside the next call.
++                        // A rejected summary also consumed time outside the next call
++                        // and may have displaced the cached prefix.
++                        rebuilding = true;
+                         call_started = std::time::Instant::now();
+                         awaiting_first = true;
+                     }
+@@ -1531,6 +1535,8 @@ async fn run_prompt(
+                         sess.overhead_tokens = input_tokens.saturating_sub(sent_estimate);
+                     }
+                     last_input_tokens = input_tokens;
++                    calls_seen = true;
++                    let rebuild = std::mem::take(&mut rebuilding);
+                     if !awaiting_first {
+                         // Buffered tool calls arrive only after generation.
+                         // Their wall time cannot be attributed to prefill.
+@@ -1540,11 +1546,14 @@ async fn run_prompt(
+                                 last_ttft_ms,
+                                 output_tokens,
+                                 (call_started.elapsed().as_millis() as u64).saturating_sub(last_ttft_ms),
++                                rebuild,
+                             );
+-                            call_samples.push((
+-                                input_tokens.saturating_sub(cached_input_tokens),
+-                                last_ttft_ms,
+-                            ));
++                            if !rebuild {
++                                call_samples.push((
++                                    input_tokens.saturating_sub(cached_input_tokens),
++                                    last_ttft_ms,
++                                ));
++                            }
+                         }
+                     }
+                     if let Some(window) = state.cfg.context_window
+@@ -1564,7 +1573,7 @@ async fn run_prompt(
+             } => {
+                 if last_call.input_tokens > 0 {
+                     last_input_tokens = last_call.input_tokens;
+-                    if call_samples.is_empty() && !awaiting_first && streamed {
++                    if !calls_seen && !awaiting_first && streamed {
+                         call_samples.push((
+                             last_call
+                                 .input_tokens
+diff --git a/src/provider.rs b/src/provider.rs
+index 9e5138c..454e53e 100644
+--- a/src/provider.rs
++++ b/src/provider.rs
+@@ -369,7 +369,12 @@ impl AnyClient {
+                 })
+             }
+             AnyClient::OpenAI(c) => AnyModel::OpenAI(match c.config().route {
+-                Some(Route::Chat) => OpenAiModel::Completions(c.completion(name).erase()),
++                // Rig's own idle timer ignores SSE comments, so a local server
++                // sending keepalives through a long prefill was cut off. The HTTP
++                // client's idle cap counts every byte and still ends dead streams.
++                Some(Route::Chat) => OpenAiModel::Completions(
++                    c.completion(name).with_idle_timeout(None).erase(),
++                ),
+                 _ => OpenAiModel::Responses(c.completion(name).erase()),
+             }),
+             AnyClient::Anthropic(c) => {

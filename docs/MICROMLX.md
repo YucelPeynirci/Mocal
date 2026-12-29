@@ -6,6 +6,8 @@ Mocal reserves a kernel-selected loopback listener for the lifetime of its engin
 
 Patch 0002 adds aggregate `thinking_tokens` and `longest_decode_step_ms` fields to local inference telemetry. The latter measures wall time between generated tokens including scheduling, backpressure and initial sampling. It cannot identify the cause of a pause by itself. No prompt or response text is recorded by these counters.
 
+Patch 0003 adds `expert_slots`, the per-layer expert residency when the request ended (0 for models without offload), so a slowdown can be compared with residency changes.
+
 The pinned engine switches thinking on or off. Low, High and Extra high additionally receive distinct effort guidance in the app prompt. The levels do not impose token budgets or guarantee a duration.
 
 ## Architecture

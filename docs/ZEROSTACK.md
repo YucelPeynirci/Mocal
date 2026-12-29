@@ -2,7 +2,7 @@
 
 **Benchmark conditions.** The project owner confirmed that the historical in-house benchmarks reported here ran with macOS Low Power Mode enabled.
 
-Pinned to upstream commit `fe51d38966ed1186e8239ffc4f892da8c1305bf1` (after v1.8.7, 2026-12-25, GPL-3.0-only), built with `--no-default-features --features acp,mcp,multimodal` by `scripts/build-zerostack.sh`. Patches live in `patches/zerostack/` (0001-0011) and general fixes are submitted upstream (PRs #402, #403, #404).
+Pinned to upstream commit `fe51d38966ed1186e8239ffc4f892da8c1305bf1` (after v1.8.7, 2026-12-25, GPL-3.0-only), built with `--no-default-features --features acp,mcp,multimodal` by `scripts/build-zerostack.sh`. Patches live in `patches/zerostack/` (0001-0012) and general fixes are submitted upstream (PRs #402, #403, #404).
 
 **Upstream sync (2026-12-23).** Upstream merged our project-scope, ACP session persistence, context compaction, live usage and repeated-tool-call-loop changes. The patch set was consolidated: 0001-0003 are the macOS shell isolation, shell temp-file and image-read patches; 0004 carries the remaining ACP context/history and sandbox-escalation changes on top of upstream. The numbered list below still describes the behaviour; items upstream already ships are no longer patches.
 
@@ -13,6 +13,8 @@ The app defaults to Auto. Tests using a custom ACP configuration must explicitly
 During a run, Auto accumulates uncached work across streamed calls. It considers an early recap after at least two slow prefills (15 seconds each) that together processed at least the recent-history budget. Small cache hits and long answers alone do not qualify. When decode speed falls below 65% of its observed peak, the evidence resets. Slow prefill relative to baseline also requires corroboration from healthy decode speed. Buffered tool calls without a first text or reasoning event are excluded from timing. The near-window fallback remains independent.
 
 The estimated reduction must reach 40% for early compaction, both before calling the summarizer and after its response. The original request stays verbatim alongside recent tool exchanges. A fresh set of measurements is required before another early attempt. No summary length cap is applied. A summary can itself be expensive and speedup is workload dependent.
+
+**Rebuild cost and long prefills (0012).** The first call after a compaction or a rejected summary re-reads the new prefix. Auto no longer counts that call as evidence for another compaction. In a real run it processed 17,101 tokens against a 10,000-token requirement, and a second recap started at 29,363 tokens. Rig also ended any stream without an event for 300 seconds and ignored SSE comments, although microMLX sends one every 15 seconds. A real 43K-token summary request was cancelled after 312 seconds, consistent with this limit. Chat Completions requests now rely on the HTTP client's 300-second idle cap, which counts keepalive bytes and still ends a silent connection. `python3 tests/acp_keepalive.py /path/to/zerostack` covers this with 315 seconds of keepalives: the previous build had no answer after 345 seconds, the patched build answers with one request.
 
 Run `python3 tests/acp_live_context.py /path/to/zerostack --auto` to exercise the timed provider fixture, cancellation, retained user request, tool evidence and reload. The test feeds two slow calls at 12,000 tokens in a 98,304-token window and checks that a live recap arrives before the final reply.
 
