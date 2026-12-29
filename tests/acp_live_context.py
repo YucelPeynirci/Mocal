@@ -48,9 +48,10 @@ def check(binary, cancel, compact=False, auto=False):
                 }]
             prompt_tokens = (12_000 if compact else 82_000) if finished else 81_000
             if auto and not finished and not summary:
-                # Model a slow first token, followed by a tool call, well below 80%.
+                # The same prompt size is read again, six times slower and longer than a
+                # compaction would take, well below 80%.
                 prompt_tokens = 12_000
-                release.wait(15.1)
+                release.wait(6 if continued else 1)
             self.send_response(200)
             self.send_header("content-type", "text/event-stream")
             self.end_headers()
@@ -59,11 +60,12 @@ def check(binary, cancel, compact=False, auto=False):
                          "choices": [{"index": 0, "delta": {"role": "assistant", "content": "Looking."},
                                       "finish_reason": None}]}
                 self.wfile.write(("data: " + json.dumps(frame) + "\n\n").encode())
+                release.wait(1.2)
             for payload, stop in ((delta, None), ({}, "stop" if finished or summary else "tool_calls")):
                 frame = {"id": "fixture", "object": "chat.completion.chunk", "model": "stub",
                          "choices": [{"index": 0, "delta": payload, "finish_reason": stop}]}
                 if stop:
-                    frame["usage"] = {"prompt_tokens": prompt_tokens, "completion_tokens": 12,
+                    frame["usage"] = {"prompt_tokens": prompt_tokens, "completion_tokens": 1_200 if auto else 12,
                                       "total_tokens": prompt_tokens + 12}
                     if auto:
                         frame["usage"]["prompt_tokens_details"] = {"cached_tokens": 7000}

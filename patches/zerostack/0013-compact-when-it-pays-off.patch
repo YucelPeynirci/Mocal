@@ -1,0 +1,189 @@
+diff --git a/src/extras/acp/auto.rs b/src/extras/acp/auto.rs
+index 6992433..e70b96b 100644
+--- a/src/extras/acp/auto.rs
++++ b/src/extras/acp/auto.rs
+@@ -1,51 +1,54 @@
+-use super::{EARLY_MIN_TTFT_MS, EARLY_SLOW_CALLS, LOAD_SPEED_FRACTION_PCT, prefill_rate_tps};
++use super::{LOAD_SPEED_FRACTION_PCT, prefill_rate_tps};
+ 
+-/// Per-run, measured work. A long decode alone is never evidence of an
+-/// expensive history. A simultaneous drop in both rates suggests contention.
++/// Output of a compaction call: a long summary on the default model.
++const SUMMARY_TOKENS: f64 = 2_000.0;
++
++/// Per-run, measured work. Compaction pays off once the time lost to the
++/// history (reading it again, or reading new text slower because of it)
++/// exceeds what a compaction costs. New text at full speed is not a loss, and
++/// a simultaneous drop in both rates suggests contention.
+ #[derive(Default)]
+ pub(super) struct AutoCost {
+     pub(super) peak_prefill: f64,
+     peak_decode: f64,
+-    slow_calls: u8,
+-    processed: u64,
++    prompt: u64,
++    lost_ms: f64,
+ }
+ 
+ impl AutoCost {
+     /// `rebuild` marks the first call after a compaction. Re-reading the new
+     /// prefix is the compaction's own cost, not evidence for another one.
+-    pub(super) fn observe(&mut self, fresh: u64, prefill_ms: u64, output: u64, decode_ms: u64, rebuild: bool) {
++    pub(super) fn observe(&mut self, prompt: u64, fresh: u64, prefill_ms: u64, output: u64, decode_ms: u64, rebuild: bool) {
++        // The first call of a run has nothing to compare with: all of it counts as new.
++        let new = prompt.saturating_sub(std::mem::replace(&mut self.prompt, prompt)).min(fresh);
+         let decode = (decode_ms >= 1000 && output > 1)
+             .then(|| (output - 1) as f64 * 1000.0 / decode_ms as f64);
+         let fraction = LOAD_SPEED_FRACTION_PCT / 100.0;
+         let stalled = decode.is_some_and(|rate| rate < self.peak_decode * fraction);
+         self.peak_decode = self.peak_decode.max(decode.unwrap_or_default());
+         if stalled {
+-            self.reset();
+             return;
+         }
+         let Some(rate) = prefill_rate_tps(fresh, prefill_ms) else {
+             return;
+         };
+         self.peak_prefill = self.peak_prefill.max(rate);
+-        if rate < self.peak_prefill * fraction
+-            && !decode.is_some_and(|r| r >= self.peak_decode * fraction && self.peak_decode > 0.0)
+-        {
+-            self.reset();
+-            return;
+-        }
+-        if !rebuild && prefill_ms >= EARLY_MIN_TTFT_MS {
+-            self.slow_calls = self.slow_calls.saturating_add(1);
+-            self.processed = self.processed.saturating_add(fresh);
++        let loaded = rate < self.peak_prefill * fraction && decode.is_none();
++        if !rebuild && !loaded {
++            self.lost_ms += (prefill_ms as f64 - new as f64 * 1000.0 / self.peak_prefill).max(0.0);
+         }
+     }
+ 
++    /// Reading the history for the summary, writing it and reading the shorter prompt.
+     pub(super) fn due(&self, keep_recent: u64) -> bool {
+-        self.slow_calls >= EARLY_SLOW_CALLS && self.processed >= keep_recent
++        self.peak_prefill > 0.0
++            && self.peak_decode > 0.0
++            && self.lost_ms / 1000.0
++                >= (self.prompt + keep_recent) as f64 / self.peak_prefill + SUMMARY_TOKENS / self.peak_decode
+     }
+ 
+     pub(super) fn reset(&mut self) {
+-        self.processed = 0;
+-        self.slow_calls = 0;
++        self.lost_ms = 0.0;
+     }
+ }
+ 
+@@ -54,15 +57,29 @@ mod tests {
+     use super::*;
+ 
+     #[test]
+-    fn cumulative_prefill_in_a_warm_tool_chain() {
++    fn one_reread_and_new_tool_results_do_not_pay_for_a_compaction() {
++        // Measured: a run of 24-32K tokens that was compacted for about 190 s.
+         let mut cost = AutoCost::default();
+-        // Measured sequence, including cached prefix hits and long generations.
+-        cost.observe(318, 5000, 246, 14000, false);
+-        cost.observe(2907, 25000, 193, 11000, false);
+-        cost.observe(2230, 31000, 1051, 55000, false);
+-        assert!(!cost.due(10000));
+-        cost.observe(7766, 91039, 302, 18500, false);
+-        assert!(cost.due(10000));
++        for (prompt, fresh, prefill, output, decode) in [
++            (23743, 17490, 39400, 129, 7000), (23766, 21751, 51973, 200, 11200),
++            (24531, 771, 2722, 180, 9700), (24778, 225, 1259, 147, 8200),
++            (31848, 7076, 30214, 250, 13500),
++        ] {
++            cost.observe(prompt, fresh, prefill, output, decode, false);
++            assert!(!cost.due(10000), "{prompt}");
++        }
++    }
++
++    #[test]
++    fn repeated_rereads_pay_for_a_compaction_once() {
++        let mut cost = AutoCost::default();
++        let mut calls = 0;
++        while !cost.due(10000) {
++            calls += 1;
++            assert!(calls < 6);
++            cost.observe(60000 + calls * 100, 58000, 140000, 200, 11000, false);
++        }
++        assert_eq!(calls, 4); // The first call only sets the size.
+         cost.reset();
+         assert!(!cost.due(10000));
+     }
+@@ -71,33 +88,26 @@ mod tests {
+     fn output_length_load_and_single_stall_do_not_trigger() {
+         let mut cost = AutoCost::default();
+         for _ in 0..10 {
+-            cost.observe(34, 1477, 1427, 78000, false);
++            cost.observe(9000, 34, 1477, 1427, 78000, false);
+         }
+-        cost.observe(202, 5225, 392, 467000, false);
++        cost.observe(9200, 202, 5225, 392, 467000, false);
+         assert!(!cost.due(10000));
+-        cost.observe(5000, 5000, 200, 10000, false);
+-        for _ in 0..4 {
+-            cost.observe(6000, 60000, 200, 90000, false);
+-        }
+-        assert!(!cost.due(10000));
+-        for _ in 0..4 {
+-            cost.observe(6000, 60000, 0, 0, false);
++        cost.observe(14000, 5000, 5000, 200, 10000, false);
++        for _ in 0..8 {
++            cost.observe(14000, 6000, 60000, 200, 90000, false);
++            cost.observe(14000, 6000, 60000, 0, 0, false);
+         }
+         assert!(!cost.due(10000));
+     }
+ 
+     #[test]
+     fn rebuilding_the_compacted_prefix_is_not_new_evidence() {
+-        // Measured calls after a real compaction (52K -> 15K tokens).
+-        let calls = [(17101, 137693, 668, 30636), (5128, 49685, 170, 8346),
+-            (2211, 25074, 1526, 79825), (1493, 18611, 204, 9934)];
+         let mut cost = AutoCost::default();
+-        for (i, (fresh, prefill, output, decode)) in calls.into_iter().enumerate() {
+-            cost.observe(fresh, prefill, output, decode, i == 0);
+-            assert!(!cost.due(10000), "call {i}");
++        cost.observe(52000, 5000, 12500, 200, 10000, false);
++        cost.reset();
++        for _ in 0..20 {
++            cost.observe(15000, 13000, 33000, 200, 10000, true);
+         }
+-        // Continued expensive work still qualifies.
+-        cost.observe(5000, 45000, 200, 10000, false);
+-        assert!(cost.due(10000));
++        assert!(!cost.due(10000));
+     }
+ }
+diff --git a/src/extras/acp/compaction.rs b/src/extras/acp/compaction.rs
+index f0aadd9..1cc6b8a 100644
+--- a/src/extras/acp/compaction.rs
++++ b/src/extras/acp/compaction.rs
+@@ -74,9 +74,9 @@ impl LiveCompaction {
+         }
+     }
+ 
+-    pub(super) fn observe(&self, fresh: u64, prefill_ms: u64, output: u64, decode_ms: u64, rebuild: bool) {
++    pub(super) fn observe(&self, prompt: u64, fresh: u64, prefill_ms: u64, output: u64, decode_ms: u64, rebuild: bool) {
+         if let Some(auto) = &self.auto {
+-            auto.lock().unwrap_or_else(|e| e.into_inner()).observe(fresh, prefill_ms, output, decode_ms, rebuild);
++            auto.lock().unwrap_or_else(|e| e.into_inner()).observe(prompt, fresh, prefill_ms, output, decode_ms, rebuild);
+         }
+     }
+ 
+diff --git a/src/extras/acp/mod.rs b/src/extras/acp/mod.rs
+index c8f51dd..0765f93 100644
+--- a/src/extras/acp/mod.rs
++++ b/src/extras/acp/mod.rs
+@@ -1542,6 +1542,7 @@ async fn run_prompt(
+                         // Their wall time cannot be attributed to prefill.
+                         if streamed {
+                             compaction.observe(
++                                input_tokens,
+                                 input_tokens.saturating_sub(cached_input_tokens),
+                                 last_ttft_ms,
+                                 output_tokens,

@@ -69,6 +69,11 @@ try:
         for line in p.stdout:
             m = json.loads(line)
             if "id" in m and "method" not in m: q.put(m)
+            elif m.get("method") == "session/request_permission":  # no notes: facts must survive in the context itself
+                pick = next(o for o in m["params"]["options"] if o["kind"] == "reject_once")
+                print("permission rejected:", str(m["params"].get("toolCall", {}).get("title"))[:60], flush=True)
+                p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": {"outcome": {"outcome": "selected", "optionId": pick["optionId"]}}}) + "\n")
+                p.stdin.flush()
             elif m.get("method") == "session/update": events.append(m["params"]["update"])
     threading.Thread(target=reader, daemon=True).start()
 
@@ -77,7 +82,7 @@ try:
         p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": n[0], "method": method, "params": params}) + "\n")
         p.stdin.flush()
         while True:
-            r = q.get(timeout=1800)
+            r = q.get(timeout=600)
             if r["id"] == n[0]: return r
 
     call("initialize", {"protocolVersion": 1, "clientCapabilities": {}})

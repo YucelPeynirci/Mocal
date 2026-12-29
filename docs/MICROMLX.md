@@ -8,6 +8,8 @@ Patch 0002 adds aggregate `thinking_tokens` and `longest_decode_step_ms` fields 
 
 Patch 0003 replaces microMLX's own expert pool with experts read in place from the model file (see "Experts in the macOS file cache"). Telemetry reports `expert_resident_bytes` out of `expert_bytes`, the experts macOS held in RAM when the request ended.
 
+The model sometimes starts a tool call without closing its thinking. A `<tool_call>` token at the start of a line then ends the thinking, so the call runs instead of being lost as thinking text and repeated.
+
 The pinned engine switches thinking on or off. Low, High and Extra high additionally receive distinct effort guidance in the app prompt. The levels do not impose token budgets or guarantee a duration.
 
 ## Architecture
@@ -24,8 +26,8 @@ The pinned engine switches thinking on or off. Low, High and Extra high addition
   - Samples live macOS available headroom (`host_statistics64`), kernel VM pressure (`kern.memorystatus_vm_pressure_level`), and swap usage (`vm.swapusage`) with no installed-RAM tiers.
   - Admission check releases non-active caches before refusing with retryable HTTP `503` (`Retry-After: 5`) if `Hard` pressure persists.
   - In-generation relief ladder (250 ms throttle): Metal cache flush -> RAM prefix eviction -> retryable `503` after 3 consecutive `Hard` samples.
-  - Idle relief (5 s idle) flushes the Metal cache and trims RAM prefix snapshots. Prefill uses 4,096-token chunks when the experts do not fit in available RAM, so each is read from disk fewer times.
-- **RAM + Bounded SSD Prefix Cache (`src/kv_cache.rs`):** Snapshots attention KV + GatedDeltaNet recurrent + PLE states at the last `<|im_end|>` boundary in RAM and under `--ssd-cache-dir/chunks/` (LRU-evicted to `--ssd-max-gb`).
+  - After 5 s without a request, freed Metal and heap memory goes back to macOS. Prefix snapshots stay unless there is pressure. Prefill uses 4,096-token chunks when the experts do not fit in available RAM, so each is read from disk fewer times.
+- **RAM + Bounded SSD Prefix Cache (`src/kv_cache.rs`):** Snapshots attention KV + GatedDeltaNet recurrent + PLE states at the last `<|im_end|>` boundary in RAM and under `--ssd-cache-dir/chunks/` (LRU-evicted to `--ssd-max-gb`). RAM holds one snapshot per chat, for up to four chats, at about 27 MB per 1,000 tokens. Single requests without tools, such as compaction summaries, leave none. In four unrelated 10,000-token requests with tools, 9 s apart (Mac18,5 (M6), 32 GiB, macOS 27.2.1, AC, Low Power Mode on), the footprint went from about 3,370 MB right after a request to 3,007-3,013 MB when idle, without growing.
 - **Auto Context Compaction Telemetry (`src/server.rs`):** Serves OpenAI `/v1/chat/completions` (streaming & non-streaming, `usage`, `reasoning_content`, `tool_calls`), `/health` (`max_context_tokens`, `footprint_bytes`, `available_bytes`, `kernel_pressure`), `/v1/models`, and flushes per-turn `telemetry.jsonl` (`recomputed_tokens`, `prefill_ms`, `decode_tok_s`, `completion_tokens`, `cancelled`).
 
 ## Build & Unit Tests

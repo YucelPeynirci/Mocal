@@ -1187,6 +1187,62 @@ index c9e22b4..6b900ac 100644
 +        check(false);
 +    }
  }
+diff --git a/src/kv_cache.rs b/src/kv_cache.rs
+index 6bb9db4..56e36cd 100644
+--- a/src/kv_cache.rs
++++ b/src/kv_cache.rs
+@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
+ /// Pre-allocation step size along the sequence axis for KV and QSA indexer caches,
+ /// avoiding O(N^2) full-tensor copies on every single decode token.
+ const KV_STEP: i32 = 256;
++/// Prompts that agree this far beyond the system prompt belong to the same chat.
++const SAME_CHAT_TOKENS: usize = 64;
+ 
+ /// Full-attention KV cache for one layer (plus QSA indexer keys/block_keys).
+ #[derive(Clone)]
+@@ -416,11 +418,15 @@ impl PrefixCache {
+         if cache.tokens.is_empty() {
+             return;
+         }
+-        // Deduplicate exact matches AND replace superseded shorter prefixes of the same
+-        // growing conversation so RAM never holds multiple dead copies of one chat.
++        // Keep one snapshot per chat. An older one is either a prefix of the new one or no longer
++        // matches (a new user message drops earlier thinking from the prompt). Chats that share
++        // only the system prompt differ in their first message.
++        let system = self.system_prefixes.iter()
++            .filter(|s| cache.tokens.starts_with(&s.tokens))
++            .map(|s| s.tokens.len()).max().unwrap_or(0);
+         self.ram.retain(|e| {
+-            e.tokens != cache.tokens
+-                && !(cache.tokens.len() > e.tokens.len() && cache.tokens.starts_with(&e.tokens))
++            let shared = e.tokens.iter().zip(&cache.tokens).take_while(|(a, b)| a == b).count();
++            shared < e.tokens.len() && shared < system + SAME_CHAT_TOKENS
+         });
+         if persist_ssd {
+             self.persist_to_ssd(&cache);
+@@ -792,6 +798,22 @@ mod tests {
+         assert!(pc.lookup(&q2).is_none());
+     }
+ 
++    #[test]
++    fn ram_prefix_cache_drops_diverged_copies_of_same_chat() {
++        let mut pc = PrefixCache::new(None, 0);
++        let sys: Vec<i32> = (1..=30).collect();
++        let chat = |first: i32, rest: i32| -> Vec<i32> {
++            sys.iter().copied().chain(first..first + 100).chain(rest..rest + 20).collect()
++        };
++        pc.insert_system_prefix(make_dummy_cache(sys.clone()));
++        pc.insert_with_policy(make_dummy_cache(chat(1000, 5000)), false);
++        pc.insert_with_policy(make_dummy_cache(chat(2000, 5000)), false);
++        // The first chat continues with a rewritten middle part.
++        pc.insert_with_policy(make_dummy_cache(chat(1000, 6000)), false);
++        let kept: Vec<_> = pc.ram.iter().map(|c| c.tokens.clone()).collect();
++        assert_eq!(kept, [chat(1000, 6000), chat(2000, 5000)]);
++    }
++
+     #[test]
+     fn system_prefix_survives_chat_dedup_and_accelerates_new_sessions() {
+         let mut pc = PrefixCache::new(None, 0);
 diff --git a/src/main.rs b/src/main.rs
 index bfc5c8d..f512077 100644
 --- a/src/main.rs
@@ -2049,7 +2105,7 @@ index 0ab6edf..2321d40 100644
      }
  }
 diff --git a/src/server.rs b/src/server.rs
-index 5a27eb0..d34c6c2 100644
+index 5a27eb0..83ff916 100644
 --- a/src/server.rs
 +++ b/src/server.rs
 @@ -1,12 +1,12 @@
@@ -2077,7 +2133,30 @@ index 5a27eb0..d34c6c2 100644
  use std::sync::Arc;
  use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
  use tokio::sync::{mpsc, oneshot};
-@@ -175,7 +175,6 @@ pub struct EngineConfig {
+@@ -41,6 +41,8 @@ const METAL_CACHE_LIMIT_BYTES: usize = 1024 * 1024 * 1024;
+ /// multi-turn conversation, avoiding multi-hundred-MB disk writes on one-shot
+ /// summarizer calls or short incremental turns.
+ const SSD_PERSIST_MIN_NEW_TOKENS: usize = 6144;
++/// Return freed GPU and heap memory to macOS after this much time without a request.
++const IDLE_TRIM: Duration = Duration::from_secs(5);
+ const TOOL_CALL_OPEN_TAG: &str = "<tool_call>";
+ 
+ #[cfg(target_os = "macos")]
+@@ -106,6 +108,13 @@ impl Drop for CancelOnDrop {
+     }
+ }
+ 
++/// The model sometimes calls a tool without closing `<think>` first. A `<tool_call>` token at the
++/// start of a line then ends the thinking; otherwise the call is lost and the turn repeated.
++fn starts_tool_call(tokenizer: &Tokenizer, thinking: &[i32], next: u32) -> bool {
++    tokenizer.decode_token_bytes(next) == TOOL_CALL_OPEN_TAG.as_bytes()
++        && thinking.last().is_none_or(|&t| tokenizer.decode_token_bytes(t as u32).ends_with(b"\n"))
++}
++
+ static PRNG_STATE: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
+ 
+ /// Incremental filter that suppresses `<tool_call>...` from streamed assistant text
+@@ -175,7 +184,6 @@ pub struct EngineConfig {
      pub port: u16,
      pub ssd_cache_dir: Option<PathBuf>,
      pub ssd_max_gb: u64,
@@ -2085,7 +2164,7 @@ index 5a27eb0..d34c6c2 100644
      pub idle_unload_secs: u64,
      pub vision_mode: VisionMode,
  }
-@@ -237,6 +236,9 @@ pub struct ChatCompletionRequest {
+@@ -237,6 +245,9 @@ pub struct ChatCompletionRequest {
  
  #[derive(Serialize)]
  struct TelemetryRecord {
@@ -2095,7 +2174,7 @@ index 5a27eb0..d34c6c2 100644
      thinking_tokens: usize,
      longest_decode_step_ms: u64,
      recomputed_tokens: usize,
-@@ -274,7 +276,6 @@ struct SharedState {
+@@ -274,7 +285,6 @@ struct SharedState {
      model_id: String,
      max_context_tokens: usize,
      mlx_version: String,
@@ -2103,7 +2182,7 @@ index 5a27eb0..d34c6c2 100644
      learned_swap_onset: Arc<std::sync::atomic::AtomicU64>,
      job_tx: mpsc::Sender<WorkerJob>,
  }
-@@ -681,7 +682,7 @@ enum EngineModel {
+@@ -681,7 +691,7 @@ enum EngineModel {
  }
  
  impl EngineModel {
@@ -2112,7 +2191,7 @@ index 5a27eb0..d34c6c2 100644
          let cfg_text = std::fs::read_to_string(model_dir.join("config.json"))?;
          let cfg: serde_json::Value = serde_json::from_str(&cfg_text)
              .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-@@ -690,7 +691,8 @@ impl EngineModel {
+@@ -690,7 +700,8 @@ impl EngineModel {
              .or_else(|| cfg["model_type"].as_str())
              .unwrap_or("qwen4_moe");
          if mt == "qwen4_moe" || mt == "qwen4_moe_text" {
@@ -2122,7 +2201,7 @@ index 5a27eb0..d34c6c2 100644
          } else {
              Ok(Self::Generic(GenericModel::load(model_dir)?))
          }
-@@ -717,44 +719,26 @@ impl EngineModel {
+@@ -717,44 +728,26 @@ impl EngineModel {
          }
      }
  
@@ -2171,7 +2250,7 @@ index 5a27eb0..d34c6c2 100644
      fn make_cache(&self) -> ModelCache {
          match self {
              Self::Qwen4(m) => m.make_cache(),
-@@ -785,10 +769,8 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
+@@ -785,10 +778,8 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
          cfg.port
      );
  
@@ -2183,7 +2262,7 @@ index 5a27eb0..d34c6c2 100644
      let learned_swap_onset_atomic = Arc::new(std::sync::atomic::AtomicU64::new(0));
      let learned_swap_onset_worker = Arc::clone(&learned_swap_onset_atomic);
  
-@@ -798,11 +780,6 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
+@@ -798,11 +789,6 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
          // unified memory and trigger false macOS Soft memory pressure.
          mlx::set_cache_limit(METAL_CACHE_LIMIT_BYTES);
          let sampling_defaults = SamplingDefaults::load(&worker_cfg.model_dir);
@@ -2195,7 +2274,7 @@ index 5a27eb0..d34c6c2 100644
          let tokenizer = match Tokenizer::load(&worker_cfg.model_dir) {
              Ok(t) => t,
              Err(e) => {
-@@ -811,7 +788,7 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
+@@ -811,7 +797,7 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
              }
          };
          let mut model: Option<EngineModel> =
@@ -2204,7 +2283,7 @@ index 5a27eb0..d34c6c2 100644
                  Ok(m) => Some(m),
                  Err(e) => {
                      let _ = ready_tx.send(Err(format!("model load failed: {e}")));
-@@ -819,8 +796,7 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
+@@ -819,8 +805,7 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
                  }
              };
          let max_ctx = model.as_ref().unwrap().max_position_embeddings();
@@ -2214,7 +2293,27 @@ index 5a27eb0..d34c6c2 100644
  
          // Warm up MLX Metal shaders with a single dummy token while idle right after
          // reporting `/health` ready so the user's first prompt does not pay one-time
-@@ -865,7 +841,6 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
+@@ -849,6 +834,7 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
+         let mut idle_ladder = ReliefLadder::new();
+         let mut last_idle_check = Instant::now();
+         let mut last_activity = Instant::now();
++        let mut trimmed_idle = true;
+ 
+         loop {
+             // While idle, keep RAM warm under Normal pressure and release via the exact
+@@ -857,6 +843,11 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
+                 Ok(j) => Some(j),
+                 Err(mpsc::error::TryRecvError::Empty) => {
+                     std::thread::sleep(Duration::from_millis(20));
++                    if !trimmed_idle && last_activity.elapsed() >= IDLE_TRIM {
++                        trimmed_idle = true;
++                        mlx::clear_cache();
++                        release_heap_memory();
++                    }
+                     if worker_cfg.idle_unload_secs > 0
+                         && model.is_some()
+                         && last_activity.elapsed() >= Duration::from_secs(worker_cfg.idle_unload_secs)
+@@ -865,7 +856,6 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
                          model = None;
                          mlx::clear_cache();
                          release_heap_memory();
@@ -2222,7 +2321,7 @@ index 5a27eb0..d34c6c2 100644
                          idle_ladder.reset();
                          last_idle_check = Instant::now();
                      } else if last_idle_check.elapsed() >= Duration::from_secs(2) {
-@@ -879,24 +854,14 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
+@@ -879,24 +869,14 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
                          );
                          if level == PressureLevel::Normal {
                              idle_ladder.reset();
@@ -2250,9 +2349,11 @@ index 5a27eb0..d34c6c2 100644
                                  idle_ladder.reset();
                              }
                          }
-@@ -909,16 +874,8 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
+@@ -908,17 +888,10 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
+ 
              let Some(job) = maybe_job else { continue };
              idle_ladder.reset();
++            trimmed_idle = false;
              if model.is_none() {
 -                let reload_slots = initial_expert_slots(
 -                    MemorySample::sample_macos(),
@@ -2269,7 +2370,7 @@ index 5a27eb0..d34c6c2 100644
                      Err(e) => {
                          let _ = job.tx.blocking_send(StreamItem::Error(format!(
                              "model reload failed: {e}"
-@@ -937,7 +894,6 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
+@@ -937,7 +910,6 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
                          &worker_cfg,
                          sampling_defaults,
                          telemetry_path.as_ref(),
@@ -2277,7 +2378,7 @@ index 5a27eb0..d34c6c2 100644
                          job,
                      );
                  }
-@@ -963,21 +919,20 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
+@@ -963,21 +935,20 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
          }
      });
  
@@ -2302,7 +2403,7 @@ index 5a27eb0..d34c6c2 100644
          learned_swap_onset: learned_swap_onset_atomic,
          job_tx,
      });
-@@ -1036,7 +991,6 @@ fn handle_job(
+@@ -1036,7 +1007,6 @@ fn handle_job(
      cfg: &EngineConfig,
      sampling_defaults: SamplingDefaults,
      telemetry_path: Option<&PathBuf>,
@@ -2310,7 +2411,7 @@ index 5a27eb0..d34c6c2 100644
      job: WorkerJob,
  ) {
      if job.cancelled.load(Ordering::Relaxed) || job.tx.is_closed() {
-@@ -1051,13 +1005,6 @@ fn handle_job(
+@@ -1051,13 +1021,6 @@ fn handle_job(
          model.unload_vision_tower();
          mlx::clear_cache();
          prefix_cache.evict_ram();
@@ -2324,7 +2425,7 @@ index 5a27eb0..d34c6c2 100644
          release_heap_memory();
          let recheck = monitor.evaluate(MemorySample::sample_macos(), Instant::now());
          if recheck == PressureLevel::Hard {
-@@ -1066,25 +1013,7 @@ fn handle_job(
+@@ -1066,25 +1029,7 @@ fn handle_job(
              ));
              return;
          }
@@ -2350,7 +2451,12 @@ index 5a27eb0..d34c6c2 100644
      if job.tx.blocking_send(StreamItem::Admitted).is_err() {
          return;
      }
-@@ -1286,17 +1215,10 @@ fn handle_job(
+@@ -1283,20 +1228,15 @@ fn handle_job(
+     prefill_segments.push((&prompt_tokens[cursor..], true, false, false));
+ 
+     let multi_turn_chat = job.req.messages.len() >= 3;
++    // A single question without tools, such as a compaction summary, has no next turn.
++    let reusable = multi_turn_chat || job.req.tools.as_ref().is_some_and(|t| !t.is_empty());
      let mut processed = 0usize;
      let mut should_persist_ssd = false;
      let mut should_persist_system_ssd = false;
@@ -2372,7 +2478,7 @@ index 5a27eb0..d34c6c2 100644
      } else if sample.available_bytes >= 4 * GIB {
          1024
      } else {
-@@ -1319,6 +1241,8 @@ fn handle_job(
+@@ -1319,6 +1259,8 @@ fn handle_job(
                  flush_telemetry(
                      telemetry_path,
                      &TelemetryRecord {
@@ -2381,7 +2487,7 @@ index 5a27eb0..d34c6c2 100644
                          thinking_tokens: 0,
                          longest_decode_step_ms: 0,
                          recomputed_tokens: processed,
-@@ -1355,14 +1279,7 @@ fn handle_job(
+@@ -1355,14 +1297,7 @@ fn handle_job(
              // Mid-prefill live pressure check.
              let s = MemorySample::sample_macos();
              let lvl = monitor.evaluate(s, Instant::now());
@@ -2397,7 +2503,43 @@ index 5a27eb0..d34c6c2 100644
                  drop(cache);
                  mlx::clear_cache();
                  release_heap_memory();
-@@ -1584,14 +1501,7 @@ fn handle_job(
+@@ -1378,7 +1313,7 @@ fn handle_job(
+                 should_persist_system_ssd = true;
+             }
+         }
+-        if snapshot_chat {
++        if snapshot_chat && reusable {
+             let snap = cache.trimmed_clone();
+             if multi_turn_chat
+                 && (recomputed_tokens >= SSD_PERSIST_MIN_NEW_TOKENS
+@@ -1395,7 +1330,7 @@ fn handle_job(
+     let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
+ 
+     // Also save full prompt snapshot when there was no earlier boundary.
+-    if stable_boundary.is_none() {
++    if stable_boundary.is_none() && reusable {
+         let snap = cache.trimmed_clone();
+         if multi_turn_chat
+             && (recomputed_tokens >= SSD_PERSIST_MIN_NEW_TOKENS
+@@ -1463,6 +1398,7 @@ fn handle_job(
+     let mut longest_decode_step_ms = 0;
+     let mut completion_tokens = 0usize;
+     let mut in_think = enable_thinking;
++    let has_tools = job.req.tools.as_ref().is_some_and(|t| !t.is_empty());
+     let mut think_tokens = 0usize;
+     let mut think_closed_by_loop = false;
+     let mut recent_tokens: Vec<i32> = Vec::with_capacity(512);
+@@ -1516,6 +1452,9 @@ fn handle_job(
+         completion_tokens += 1;
+ 
+         let next_u32 = next_id as u32;
++        if in_think && has_tools && starts_tool_call(tokenizer, &recent_tokens, next_u32) {
++            in_think = false;
++        }
+         if tokenizer.has_think_tokens && next_u32 == tokenizer.think_end_id {
+             in_think = false;
+             recent_tokens.clear();
+@@ -1584,14 +1523,7 @@ fn handle_job(
              last_pressure_check = Instant::now();
              let s = MemorySample::sample_macos();
              let lvl = monitor.evaluate(s, last_pressure_check);
@@ -2413,7 +2555,7 @@ index 5a27eb0..d34c6c2 100644
                  drop(cache);
                  mlx::clear_cache();
                  release_heap_memory();
-@@ -1601,6 +1511,8 @@ fn handle_job(
+@@ -1601,6 +1533,8 @@ fn handle_job(
                  flush_telemetry(
                      telemetry_path,
                      &TelemetryRecord {
@@ -2422,7 +2564,7 @@ index 5a27eb0..d34c6c2 100644
                          thinking_tokens: think_tokens,
                          longest_decode_step_ms,
                          recomputed_tokens,
-@@ -1707,6 +1619,8 @@ fn handle_job(
+@@ -1707,6 +1641,8 @@ fn handle_job(
      flush_telemetry(
          telemetry_path,
          &TelemetryRecord {
@@ -2431,7 +2573,7 @@ index 5a27eb0..d34c6c2 100644
              thinking_tokens: think_tokens,
              longest_decode_step_ms,
              recomputed_tokens,
-@@ -1900,6 +1814,8 @@ fn admit_generic_slot(
+@@ -1900,6 +1836,8 @@ fn admit_generic_slot(
                  flush_telemetry(
                      telemetry_path,
                      &TelemetryRecord {
@@ -2440,7 +2582,7 @@ index 5a27eb0..d34c6c2 100644
                          thinking_tokens: 0,
                          longest_decode_step_ms: 0,
                          recomputed_tokens: processed,
-@@ -2036,6 +1952,8 @@ fn finish_generic_slot(
+@@ -2036,6 +1974,8 @@ fn finish_generic_slot(
      flush_telemetry(
          telemetry_path,
          &TelemetryRecord {
@@ -2449,7 +2591,20 @@ index 5a27eb0..d34c6c2 100644
              thinking_tokens: slot.think_tokens,
              longest_decode_step_ms: slot.longest_decode_step_ms,
              recomputed_tokens: slot.recomputed_tokens,
-@@ -2269,17 +2187,9 @@ fn handle_generic_batch(
+@@ -2155,6 +2095,12 @@ fn handle_generic_batch(
+ 
+             let next_u32 = next_id as u32;
+             let mut stopped = false;
++            if slot.in_think
++                && slot.job.req.tools.as_ref().is_some_and(|t| !t.is_empty())
++                && starts_tool_call(tokenizer, &slot.recent_tokens, next_u32)
++            {
++                slot.in_think = false;
++            }
+             if tokenizer.has_think_tokens && next_u32 == tokenizer.think_end_id {
+                 slot.in_think = false;
+                 slot.recent_tokens.clear();
+@@ -2269,17 +2215,9 @@ fn handle_generic_batch(
  fn apply_relief(
      ladder: &mut ReliefLadder,
      level: PressureLevel,
@@ -2468,7 +2623,7 @@ index 5a27eb0..d34c6c2 100644
          ReliefAction::None => false,
          ReliefAction::CacheFlush => {
              mlx::clear_cache();
-@@ -2296,13 +2206,6 @@ fn apply_relief(
+@@ -2296,13 +2234,6 @@ fn apply_relief(
              mlx::clear_cache();
              false
          }
@@ -2482,7 +2637,7 @@ index 5a27eb0..d34c6c2 100644
          ReliefAction::AbortOverloaded => true,
      }
  }
-@@ -2316,7 +2219,6 @@ async fn health_handler(State(st): State<Arc<SharedState>>) -> Json<serde_json::
+@@ -2316,7 +2247,6 @@ async fn health_handler(State(st): State<Arc<SharedState>>) -> Json<serde_json::
          "mlx_version": st.mlx_version,
          "model": st.model_id,
          "max_context_tokens": st.max_context_tokens,
