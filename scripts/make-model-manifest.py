@@ -8,7 +8,8 @@ import hashlib, json, sys, urllib.request
 
 REPO = "mlx-community/Qwen4-35B-A3B-oQ3e-mtp"
 REVISION = "95e250a45e26d247056b33964ccea908bc3ac1cf"
-# Smallest resident working set microMLX needs for this checkpoint (pread-PLE + 32-slot profile, GiB).
+# Smallest resident working set microMLX needs for this checkpoint, in GiB. Routed experts
+# are read from the model file through the macOS file cache and are not part of it.
 # A property of the model, not a RAM tier; the app only uses it to explain an unsafe start.
 MIN_WORKING_SET_GIB = 6.0
 

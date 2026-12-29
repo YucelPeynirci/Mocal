@@ -1,0 +1,2492 @@
+diff --git a/csrc/mlx_bridge.cpp b/csrc/mlx_bridge.cpp
+index 3f33d2c..ac55bbc 100644
+--- a/csrc/mlx_bridge.cpp
++++ b/csrc/mlx_bridge.cpp
+@@ -1,14 +1,12 @@
+ #include "mlx_bridge.h"
+ 
+ #include <mlx/mlx.h>
+-#include <cerrno>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+ #include <exception>
+ #include <optional>
+ #include <string>
+-#include <unistd.h>
+ #include <vector>
+ 
+ namespace mx = mlx::core;
+@@ -113,6 +111,25 @@ MlxArr* mlx_c_from_bytes(const void* data, size_t nbytes, const int* shape, int
+     return wrap(mx::array(buf, to_shape(shape, ndim), to_dtype(dtype), std::free));
+ }
+ 
++// Wrap a page-aligned, read-only file mapping without copying. The mapping must outlive the array.
++MlxArr* mlx_c_from_mapped(void* page, size_t length, size_t offset, size_t nbytes, const int* shape, int ndim, int dtype) {
++    try {
++        auto buf = mx::allocator::make_buffer(page, length);
++        if (!buf.ptr()) return nullptr;
++        mx::array raw(mx::allocator::Data(buf, [](mx::allocator::Buffer b) { mx::allocator::release(b); }),
++                      mx::Shape{static_cast<int>(length)}, mx::uint8);
++        auto part = mx::slice(raw, mx::Shape{static_cast<int>(offset)}, mx::Shape{static_cast<int>(offset + nbytes)});
++        auto out = mx::reshape(mx::view(part, to_dtype(dtype)), to_shape(shape, ndim));
++        mx::eval(out);
++        // Reject a silent copy.
++        if (out.data<uint8_t>() != static_cast<uint8_t*>(page) + offset) return nullptr;
++        return wrap(std::move(out));
++    } catch (const std::exception& e) {
++        std::fprintf(stderr, "microMLX mlx_c_from_mapped exception: %s\n", e.what());
++        return nullptr;
++    }
++}
++
+ int mlx_c_to_bytes(const MlxArr* a, void* out, size_t max_bytes) {
+     try {
+         mx::array c = mx::contiguous(a->arr);
+@@ -127,43 +144,6 @@ int mlx_c_to_bytes(const MlxArr* a, void* out, size_t max_bytes) {
+     }
+ }
+ 
+-int mlx_c_write_bytes_at(MlxArr* a, size_t byte_offset, const void* data, size_t nbytes) {
+-    try {
+-        mx::eval(a->arr);
+-        if (byte_offset + nbytes > a->arr.nbytes()) return -1;
+-        if (nbytes > 0 && data) {
+-            std::memcpy(a->arr.data<uint8_t>() + byte_offset, data, nbytes);
+-        }
+-        return 0;
+-    } catch (const std::exception& e) {
+-        std::fprintf(stderr, "microMLX mlx_c_write_bytes_at exception: %s\n", e.what());
+-        return -1;
+-    }
+-}
+-
+-int mlx_c_pread_at(MlxArr* a, size_t byte_offset, int fd, int64_t file_offset, size_t nbytes) {
+-    try {
+-        mx::eval(a->arr);
+-        if (byte_offset + nbytes > a->arr.nbytes()) return -1;
+-        uint8_t* dst = a->arr.data<uint8_t>() + byte_offset;
+-        size_t done = 0;
+-        while (done < nbytes) {
+-            ssize_t n = ::pread(fd, dst + done, nbytes - done, static_cast<off_t>(file_offset + static_cast<int64_t>(done)));
+-            if (n > 0) {
+-                done += static_cast<size_t>(n);
+-            } else if (n < 0 && errno == EINTR) {
+-                continue;
+-            } else {
+-                return -1;
+-            }
+-        }
+-        return 0;
+-    } catch (const std::exception& e) {
+-        std::fprintf(stderr, "microMLX mlx_c_pread_at exception: %s\n", e.what());
+-        return -1;
+-    }
+-}
+-
+ int32_t mlx_c_item_i32(const MlxArr* a) {
+     mx::array x = a->arr.dtype() == mx::int32 ? a->arr : mx::astype(a->arr, mx::int32);
+     mx::eval(x);
+diff --git a/csrc/mlx_bridge.h b/csrc/mlx_bridge.h
+index 699fc5b..f0ca17e 100644
+--- a/csrc/mlx_bridge.h
++++ b/csrc/mlx_bridge.h
+@@ -46,9 +46,8 @@ int mlx_c_dtype(const MlxArr* a);
+ 
+ // Construction & host transfer
+ MlxArr* mlx_c_from_bytes(const void* data, size_t nbytes, const int* shape, int ndim, int dtype);
++MlxArr* mlx_c_from_mapped(void* page, size_t length, size_t offset, size_t nbytes, const int* shape, int ndim, int dtype);
+ int mlx_c_to_bytes(const MlxArr* a, void* out, size_t max_bytes);
+-int mlx_c_write_bytes_at(MlxArr* a, size_t byte_offset, const void* data, size_t nbytes);
+-int mlx_c_pread_at(MlxArr* a, size_t byte_offset, int fd, int64_t file_offset, size_t nbytes);
+ int32_t mlx_c_item_i32(const MlxArr* a);
+ float mlx_c_item_f32(const MlxArr* a);
+ MlxArr* mlx_c_zeros(const int* shape, int ndim, int dtype);
+diff --git b/src/align.rs b/src/align.rs
+new file mode 100644
+index 0000000..ee018db
+--- /dev/null
++++ b/src/align.rs
+@@ -0,0 +1,207 @@
++//! Rewrites SafeTensors shards once so the GPU can read weights straight from the file.
++//!
++//! Tensors are ordered by how strongly their size is aligned (up to a page) and the header is
++//! padded to a page, so every tensor starts at least as aligned as its size without any gaps.
++//! The result is a normal SafeTensors file of practically the same size, and each expert of a
++//! routed layer can be mapped on its own.
++
++use crate::mlx::PAGE;
++use serde_json::{Map, Value};
++use std::fs::{self, File};
++use std::io::{self, Write};
++use std::os::unix::ffi::OsStrExt;
++use std::os::unix::fs::FileExt;
++use std::os::unix::io::AsRawFd;
++use std::path::Path;
++
++const BLOCK: usize = 8 << 20;
++const DISK_RESERVE: u64 = 1 << 30;
++
++struct Tensor {
++    name: String,
++    entry: Value,
++    start: u64,
++    len: u64,
++}
++
++fn invalid(what: &str) -> io::Error {
++    io::Error::new(io::ErrorKind::InvalidData, what.to_string())
++}
++
++fn alignment(len: u64) -> u64 {
++    if len == 0 { 1 } else { (1 << len.trailing_zeros()).min(PAGE as u64) }
++}
++
++/// Header metadata, tensors in file order and the absolute offset of the data.
++fn read_header(file: &File) -> io::Result<(Option<Value>, Vec<Tensor>, u64)> {
++    let mut n = [0u8; 8];
++    file.read_exact_at(&mut n, 0)?;
++    let n = u64::from_le_bytes(n);
++    if n > file.metadata()?.len() { return Err(invalid("header length")); }
++    let mut raw = vec![0u8; n as usize];
++    file.read_exact_at(&mut raw, 8)?;
++    let mut map: Map<String, Value> = serde_json::from_slice(&raw).map_err(|e| invalid(&e.to_string()))?;
++    let metadata = map.remove("__metadata__");
++    let mut tensors = Vec::with_capacity(map.len());
++    for (name, entry) in map {
++        let at = |i: usize| entry["data_offsets"][i].as_u64().ok_or_else(|| invalid("data_offsets"));
++        let (start, end) = (at(0)?, at(1)?);
++        let len = end.checked_sub(start).ok_or_else(|| invalid("data_offsets"))?;
++        tensors.push(Tensor { name, entry, start, len });
++    }
++    tensors.sort_by_key(|t| (t.start, t.len));
++    Ok((metadata, tensors, 8 + n))
++}
++
++fn uncached(file: &File) {
++    unsafe { libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1) };
++}
++
++fn free_bytes(dir: &Path) -> u64 {
++    let Ok(path) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else { return 0 };
++    let mut s: libc::statfs = unsafe { std::mem::zeroed() };
++    if unsafe { libc::statfs(path.as_ptr(), &mut s) } != 0 { return 0; }
++    s.f_bavail as u64 * s.f_bsize as u64
++}
++
++/// Returns false when the shard is already aligned.
++fn align_shard(path: &Path) -> io::Result<bool> {
++    let src = File::open(path)?;
++    let (metadata, mut tensors, src_base) = read_header(&src)?;
++    if tensors.iter().all(|t| (src_base + t.start) % alignment(t.len) == 0) { return Ok(false); }
++    let size = src.metadata()?.len();
++    let dir = path.parent().unwrap_or(Path::new("."));
++    if free_bytes(dir) < size + DISK_RESERVE {
++        return Err(io::Error::new(io::ErrorKind::Other, "not enough free disk space"));
++    }
++
++    tensors.sort_by_key(|t| std::cmp::Reverse(alignment(t.len)));
++    let mut header = Map::new();
++    if let Some(m) = metadata { header.insert("__metadata__".into(), m); }
++    let mut at = 0u64;
++    for t in &tensors {
++        let mut entry = t.entry.clone();
++        entry["data_offsets"] = serde_json::json!([at, at + t.len]);
++        header.insert(t.name.clone(), entry);
++        at += t.len;
++    }
++    let mut head = serde_json::to_vec(&Value::Object(header))?;
++    head.resize((8 + head.len()).next_multiple_of(PAGE) - 8, b' ');
++
++    let tmp = path.with_extension("aligning");
++    let result = (|| {
++        let mut out = io::BufWriter::with_capacity(BLOCK, File::options().read(true).write(true).create_new(true).open(&tmp)?);
++        uncached(&src);
++        uncached(out.get_ref());
++        out.write_all(&(head.len() as u64).to_le_bytes())?;
++        out.write_all(&head)?;
++        let mut buf = vec![0u8; BLOCK];
++        for t in &tensors {
++            let mut done = 0;
++            while done < t.len {
++                let n = (t.len - done).min(BLOCK as u64) as usize;
++                src.read_exact_at(&mut buf[..n], src_base + t.start + done)?;
++                out.write_all(&buf[..n])?;
++                done += n as u64;
++            }
++        }
++        let out = out.into_inner().map_err(|e| e.into_error())?;
++        out.sync_all()?;
++        // The original goes away, so compare what is really on disk first.
++        let (_, written, base) = read_header(&out)?;
++        let mut check = vec![0u8; BLOCK];
++        for t in &tensors {
++            let w = written.iter().find(|w| w.name == t.name && w.len == t.len).ok_or_else(|| invalid("missing tensor"))?;
++            let mut done = 0;
++            while done < t.len {
++                let n = (t.len - done).min(BLOCK as u64) as usize;
++                src.read_exact_at(&mut buf[..n], src_base + t.start + done)?;
++                out.read_exact_at(&mut check[..n], base + w.start + done)?;
++                if buf[..n] != check[..n] { return Err(invalid("written data differs")); }
++                done += n as u64;
++            }
++        }
++        fs::set_permissions(&tmp, src.metadata()?.permissions())?;
++        fs::rename(&tmp, path)
++    })();
++    if result.is_err() { let _ = fs::remove_file(&tmp); }
++    result.map(|_| true)
++}
++
++/// Align every shard in `dir`. Each shard is replaced on its own and stays valid throughout, so
++/// this can be interrupted at any point. Failures leave the original in place; the engine then
++/// copies experts out of that shard instead of mapping them.
++pub fn align_model(dir: &Path) {
++    let Ok(lock) = File::open(dir) else { return };
++    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 { return; }
++    let Ok(entries) = fs::read_dir(dir) else { return };
++    let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
++    paths.sort();
++    let has = |p: &Path, ext: &str| p.extension().is_some_and(|e| e == ext);
++    for p in paths.iter().filter(|p| has(p, "aligning")) { let _ = fs::remove_file(p); }
++    // Never replace files behind links, such as a shared Hugging Face cache.
++    for p in paths.iter().filter(|p| has(p, "safetensors") && !p.is_symlink()) {
++        match align_shard(p) {
++            Ok(true) => eprintln!("microMLX aligned {}", p.display()),
++            Ok(false) => {}
++            Err(e) => eprintln!("microMLX could not align {}: {e}", p.display()),
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn write(path: &Path, tensors: &[(&str, Vec<u8>)], pad: usize) {
++        let (mut header, mut body) = (Map::new(), Vec::new());
++        header.insert("__metadata__".into(), serde_json::json!({"format": "mlx"}));
++        for (name, data) in tensors {
++            let start = body.len();
++            body.extend_from_slice(data);
++            header.insert(name.to_string(), serde_json::json!({"dtype": "U8", "shape": [data.len()], "data_offsets": [start, body.len()]}));
++        }
++        let mut head = serde_json::to_vec(&header).unwrap();
++        head.resize(head.len() + pad, b' ');
++        fs::write(path, [&(head.len() as u64).to_le_bytes()[..], &head, &body].concat()).unwrap();
++    }
++
++    #[test]
++    fn aligns_without_gaps_or_changed_data_and_recovers() {
++        let dir = std::env::temp_dir().join(format!("mmlx_align_{}", std::process::id()));
++        let _ = fs::remove_dir_all(&dir);
++        fs::create_dir_all(&dir).unwrap();
++        let data = |n: usize, k: usize| (0..n).map(|i| (i * k % 251) as u8).collect::<Vec<u8>>();
++        let tensors = [("small", data(6, 3)), ("expert", data(3 * PAGE, 7)), ("odd", data(33, 5)), ("empty", vec![]), ("mid", data(4096, 11))];
++        let path = dir.join("model.safetensors");
++        write(&path, &tensors, 1);
++        fs::write(dir.join("model.aligning"), b"left over").unwrap();
++        let before = fs::metadata(&path).unwrap().len();
++
++        align_model(&dir);
++        assert!(!dir.join("model.aligning").exists());
++        let file = File::open(&path).unwrap();
++        let (meta, found, base) = read_header(&file).unwrap();
++        assert_eq!(meta.unwrap()["format"], "mlx");
++        let mut next = 0;
++        for t in &found {
++            assert_eq!(t.start, next, "no gaps");
++            next += t.len;
++            assert_eq!((base + t.start) % alignment(t.len), 0);
++            let mut got = vec![0; t.len as usize];
++            file.read_exact_at(&mut got, base + t.start).unwrap();
++            assert_eq!(got, tensors.iter().find(|x| x.0 == t.name).unwrap().1);
++        }
++        assert_eq!(found.len(), tensors.len());
++        let after = fs::metadata(&path).unwrap().len();
++        assert_eq!(after, base + next);
++        assert!(after - before <= PAGE as u64);
++        assert!(!align_shard(&path).unwrap(), "second run changes nothing");
++
++        // A broken shard is left alone.
++        fs::write(&path, b"\xff\xff\xff\xff\xff\xff\xff\xffbroken").unwrap();
++        align_model(&dir);
++        assert_eq!(fs::read(&path).unwrap(), b"\xff\xff\xff\xff\xff\xff\xff\xffbroken");
++        fs::remove_dir_all(&dir).unwrap();
++    }
++}
+diff --git a/src/experts.rs b/src/experts.rs
+index c9e22b4..6b900ac 100644
+--- a/src/experts.rs
++++ b/src/experts.rs
+@@ -1,16 +1,18 @@
+-//! Bounded per-layer LRFU routed-expert slot cache backed by read-only SafeTensors `pread`.
++//! Routed experts read in place from the memory-mapped SafeTensors file.
+ //!
+-//! Never writes to disk. When `capacity == num_experts`, all experts stay resident for the
+-//! direct `gather_qmm` fast path. Under memory pressure, `resize(new_cap)` shrinks the slot
+-//! pool immediately while keeping the hottest experts warm; missing experts are read in
+-//! bounded batches (<= 16) via `pread` and rotated into victim slots via `slice_update`.
++//! microMLX keeps no expert pool of its own: macOS holds the experts that fit in otherwise unused
++//! RAM and drops them, without writing swap, when another application needs it.
++//! The GPU is given only the experts the current tokens use, so nothing else has to be in RAM.
++//!
++//! `align::align_model` prepares the file. Experts in an unaligned file are copied for each use.
+ 
+ use crate::mlx::Array;
+ use crate::safetensors::SafetensorsStore;
+ use std::io;
+ use std::sync::Arc;
+ 
+-const MAX_MISS_BATCH: usize = 16;
++/// Weight, scales and biases of the gate, up and down projections.
++type Expert = Vec<Array>;
+ 
+ #[derive(Clone)]
+ pub struct ExpertProjKeys {
+@@ -29,628 +31,105 @@ pub struct ExpertLayerSpec {
+     pub down: ExpertProjKeys,
+ }
+ 
+-struct ProjCache {
+-    weight: Array,
+-    scales: Array,
+-    biases: Array,
+-    w_shape_tail: Vec<i32>,
+-    s_shape_tail: Vec<i32>,
+-    w_row_bytes: usize,
+-    s_row_bytes: usize,
+-    group_size: i32,
+-    bits: i32,
+-}
+-
+-impl ProjCache {
+-    fn alloc(store: &SafetensorsStore, keys: &ExpertProjKeys, capacity: usize) -> io::Result<Self> {
+-        let wm = store.meta(&keys.weight).ok_or_else(|| {
+-            io::Error::new(io::ErrorKind::NotFound, format!("missing {}", keys.weight))
+-        })?;
+-        let sm = store.meta(&keys.scales).ok_or_else(|| {
+-            io::Error::new(io::ErrorKind::NotFound, format!("missing {}", keys.scales))
+-        })?;
+-        let total = wm.shape[0] as usize;
+-        let w_row_bytes = wm.nbytes / total;
+-        let s_row_bytes = sm.nbytes / total;
+-        let w_shape_tail = wm.shape[1..].to_vec();
+-        let s_shape_tail = sm.shape[1..].to_vec();
+-
+-        let mut w_shape = vec![capacity as i32];
+-        w_shape.extend_from_slice(&w_shape_tail);
+-        let mut s_shape = vec![capacity as i32];
+-        s_shape.extend_from_slice(&s_shape_tail);
+-
+-        let (weight, scales, biases) = if capacity == total {
+-            (
+-                store.load(&keys.weight)?,
+-                store.load(&keys.scales)?,
+-                store.load(&keys.biases)?,
+-            )
+-        } else {
+-            let w = Array::zeros(&w_shape, wm.dtype);
+-            let s = Array::zeros(&s_shape, sm.dtype);
+-            let b = Array::zeros(&s_shape, sm.dtype);
+-            Array::eval_many(&[&w, &s, &b]);
+-            (w, s, b)
+-        };
+-
+-        Ok(Self {
+-            weight,
+-            scales,
+-            biases,
+-            w_shape_tail,
+-            s_shape_tail,
+-            w_row_bytes,
+-            s_row_bytes,
+-            group_size: keys.group_size,
+-            bits: keys.bits,
+-        })
+-    }
+-
+-    fn update_slot(&mut self, slot: usize, w_bytes: &[u8], s_bytes: &[u8], b_bytes: &[u8]) {
+-        self.weight.write_bytes_at(slot * self.w_row_bytes, w_bytes);
+-        self.scales.write_bytes_at(slot * self.s_row_bytes, s_bytes);
+-        self.biases.write_bytes_at(slot * self.s_row_bytes, b_bytes);
+-    }
+-
+-    fn pread_slot(
+-        &mut self,
+-        slot: usize,
+-        w_loc: (std::os::unix::io::RawFd, u64, usize),
+-        s_loc: (std::os::unix::io::RawFd, u64, usize),
+-        b_loc: (std::os::unix::io::RawFd, u64, usize),
+-    ) -> io::Result<()> {
+-        self.weight
+-            .pread_at(slot * self.w_row_bytes, w_loc.0, w_loc.1, w_loc.2)?;
+-        self.scales
+-            .pread_at(slot * self.s_row_bytes, s_loc.0, s_loc.1, s_loc.2)?;
+-        self.biases
+-            .pread_at(slot * self.s_row_bytes, b_loc.0, b_loc.1, b_loc.2)?;
+-        Ok(())
+-    }
+-
+-    fn eval(&self) {
+-        Array::eval_many(&[&self.weight, &self.scales, &self.biases]);
+-    }
+-
+-    fn bytes_per_slot(&self) -> u64 {
+-        (self.w_row_bytes + 2 * self.s_row_bytes) as u64
++impl ExpertLayerSpec {
++    fn names(&self) -> impl Iterator<Item = &String> {
++        [&self.gate, &self.up, &self.down].into_iter().flat_map(|k| [&k.weight, &k.scales, &k.biases])
+     }
+ }
+ 
+-/// Pure LRFU replacement tracker (unit-tested independently of MLX).
+-pub struct LrfuTable {
+-    capacity: usize,
+-    expert_to_slot: Vec<Option<usize>>,
+-    slot_to_expert: Vec<Option<usize>>,
+-    scores: Vec<f32>,
+-    tick: u64,
++pub struct LayerExperts {
++    // The arrays point into the store's mapping, so they are declared (and dropped) before it.
++    experts: Vec<Option<Expert>>,
++    spec: ExpertLayerSpec,
++    store: Arc<SafetensorsStore>,
++    bytes: u64,
+ }
+ 
+-impl LrfuTable {
+-    pub fn new(num_experts: usize, capacity: usize, prefill_all: bool) -> Self {
+-        let mut expert_to_slot = vec![None; num_experts];
+-        let mut slot_to_expert = vec![None; capacity];
+-        let scores = vec![0.0f32; capacity];
+-        if prefill_all {
+-            for i in 0..capacity.min(num_experts) {
+-                expert_to_slot[i] = Some(i);
+-                slot_to_expert[i] = Some(i);
+-            }
+-        }
+-        Self {
+-            capacity,
+-            expert_to_slot,
+-            slot_to_expert,
+-            scores,
+-            tick: 0,
+-        }
+-    }
+-
+-    pub fn capacity(&self) -> usize {
+-        self.capacity
+-    }
+-
+-    pub fn lookup(&self, expert: usize) -> Option<usize> {
+-        self.expert_to_slot.get(expert).copied().flatten()
+-    }
+-
+-    pub fn touch(&mut self, slot: usize) {
+-        self.tick += 1;
+-        // Exponential decay + frequency bump (LRFU)
+-        if self.tick % 256 == 0 {
+-            for s in &mut self.scores {
+-                *s *= 0.85;
+-            }
+-        }
+-        self.scores[slot] += 1.0;
+-    }
+-
+-    /// Pick a victim slot that is not in `protected_slots`.
+-    pub fn pick_victim(&self, protected_slots: &[bool]) -> usize {
+-        // First prefer any empty slot.
+-        for (slot, occ) in self.slot_to_expert.iter().enumerate() {
+-            if occ.is_none() && !protected_slots[slot] {
+-                return slot;
+-            }
+-        }
+-        // Otherwise pick the unprotected slot with the lowest LRFU score.
+-        let mut best_slot = 0;
+-        let mut best_score = f32::INFINITY;
+-        for (slot, &score) in self.scores.iter().enumerate() {
+-            if !protected_slots[slot] && score < best_score {
+-                best_score = score;
+-                best_slot = slot;
+-            }
+-        }
+-        best_slot
+-    }
+-
+-    pub fn install(&mut self, slot: usize, expert: usize) {
+-        if let Some(old_exp) = self.slot_to_expert[slot] {
+-            self.expert_to_slot[old_exp] = None;
++impl LayerExperts {
++    pub fn new(store: Arc<SafetensorsStore>, spec: ExpertLayerSpec) -> io::Result<Self> {
++        let mut bytes = 0;
++        for name in spec.names() {
++            let meta = store.meta(name).filter(|m| m.shape.first() == Some(&(spec.num_experts as i32)));
++            bytes += meta.ok_or_else(|| {
++                io::Error::new(io::ErrorKind::InvalidData, format!("missing or misshapen {name}"))
++            })?.nbytes as u64;
+         }
+-        self.slot_to_expert[slot] = Some(expert);
+-        self.expert_to_slot[expert] = Some(slot);
+-        self.scores[slot] = 1.0;
++        Ok(Self { experts: vec![None; spec.num_experts], spec, store, bytes })
+     }
+ 
+-    /// Return the indices of the `keep` hottest occupied slots (for shrinking).
+-    pub fn hottest_slots(&self, keep: usize) -> Vec<usize> {
+-        let mut slots: Vec<(usize, f32)> = self
+-            .slot_to_expert
+-            .iter()
+-            .enumerate()
+-            .filter_map(|(s, occ)| occ.map(|_| (s, self.scores[s])))
+-            .collect();
+-        slots.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+-        slots.truncate(keep);
+-        slots.into_iter().map(|(s, _)| s).collect()
++    /// Size of all experts of this layer in the file.
++    pub fn bytes(&self) -> u64 {
++        self.bytes
+     }
+-}
+-
+-pub struct LayerExpertCache {
+-    store: Arc<SafetensorsStore>,
+-    spec: ExpertLayerSpec,
+-    gate: ProjCache,
+-    up: ProjCache,
+-    down: ProjCache,
+-    lrfu: LrfuTable,
+-    pub hits: u64,
+-    pub misses: u64,
+-}
+ 
+-impl LayerExpertCache {
+-    pub fn new(
+-        store: Arc<SafetensorsStore>,
+-        spec: ExpertLayerSpec,
+-        initial_slots: usize,
+-    ) -> io::Result<Self> {
+-        let cap = initial_slots.clamp(1, spec.num_experts);
+-        let full = cap == spec.num_experts;
+-        let gate = ProjCache::alloc(&store, &spec.gate, cap)?;
+-        let up = ProjCache::alloc(&store, &spec.up, cap)?;
+-        let down = ProjCache::alloc(&store, &spec.down, cap)?;
+-        let lrfu = LrfuTable::new(spec.num_experts, cap, full);
+-        Ok(Self {
+-            store,
+-            spec,
+-            gate,
+-            up,
+-            down,
+-            lrfu,
+-            hits: 0,
+-            misses: 0,
+-        })
++    /// How much of that is in RAM now.
++    pub fn resident_bytes(&self) -> u64 {
++        self.spec.names().map(|n| self.store.resident_bytes(n)).sum()
+     }
+ 
+-    pub fn bytes_per_slot(&self) -> u64 {
+-        self.gate.bytes_per_slot() + self.up.bytes_per_slot() + self.down.bytes_per_slot()
++    /// Reads all experts of this layer that are not in RAM yet, on any thread.
++    pub fn reader(&self) -> impl FnOnce() + Send + 'static {
++        let (store, spec) = (Arc::clone(&self.store), self.spec.clone());
++        move || store.read_missing((0..spec.num_experts).flat_map(|e| spec.names().map(move |n| (n, e))))
+     }
+ 
+-    /// Resize the slot pool (shrink immediately or grow on demand) while preserving warm slots.
+-    pub fn resize(&mut self, new_capacity: usize) -> io::Result<()> {
+-        let target = new_capacity.clamp(1, self.spec.num_experts);
+-        if target == self.lrfu.capacity() {
+-            return Ok(());
+-        }
+-        if target == self.spec.num_experts {
+-            // Promote to full residency.
+-            self.gate = ProjCache::alloc(&self.store, &self.spec.gate, target)?;
+-            self.up = ProjCache::alloc(&self.store, &self.spec.up, target)?;
+-            self.down = ProjCache::alloc(&self.store, &self.spec.down, target)?;
+-            self.lrfu = LrfuTable::new(self.spec.num_experts, target, true);
+-            return Ok(());
+-        }
+-
+-        let keep_slots = self.lrfu.hottest_slots(target);
+-        let old_experts: Vec<usize> = keep_slots
+-            .iter()
+-            .filter_map(|&s| self.lrfu.slot_to_expert[s])
+-            .collect();
+-
+-        let mut new_lrfu = LrfuTable::new(self.spec.num_experts, target, false);
+-
+-        if keep_slots.is_empty() {
+-            self.gate = ProjCache::alloc(&self.store, &self.spec.gate, target)?;
+-            self.up = ProjCache::alloc(&self.store, &self.spec.up, target)?;
+-            self.down = ProjCache::alloc(&self.store, &self.spec.down, target)?;
+-            self.lrfu = new_lrfu;
+-            return Ok(());
+-        }
+-
+-        let idx_i32: Vec<i32> = keep_slots.iter().map(|&s| s as i32).collect();
+-        let idx_arr = Array::from_i32_slice(&idx_i32, &[idx_i32.len() as i32]);
+-
+-        let resize_proj = |old: &mut ProjCache, keys: &ExpertProjKeys| -> io::Result<()> {
+-            if idx_i32.len() == target {
+-                // Fast shrink path: `take` directly produces [target, ...] without allocating
+-                // an extra zero-filled buffer or running `slice_update`.
+-                let weight = old.weight.take(&idx_arr, 0);
+-                let scales = old.scales.take(&idx_arr, 0);
+-                let biases = old.biases.take(&idx_arr, 0);
+-                Array::eval_many(&[&weight, &scales, &biases]);
+-                old.weight = weight;
+-                old.scales = scales;
+-                old.biases = biases;
+-                return Ok(());
+-            }
+-
+-            let mut next = ProjCache::alloc(&self.store, keys, target)?;
+-            let kept_w = old.weight.take(&idx_arr, 0);
+-            let kept_s = old.scales.take(&idx_arr, 0);
+-            let kept_b = old.biases.take(&idx_arr, 0);
+-            let k = idx_i32.len() as i32;
+-            let mut w_start = vec![0i32];
+-            let mut w_stop = vec![k];
+-            for &d in &old.w_shape_tail {
+-                w_start.push(0);
+-                w_stop.push(d);
+-            }
+-            let mut s_start = vec![0i32];
+-            let mut s_stop = vec![k];
+-            for &d in &old.s_shape_tail {
+-                s_start.push(0);
+-                s_stop.push(d);
+-            }
+-            next.weight = next.weight.slice_update(&kept_w, &w_start, &w_stop);
+-            next.scales = next.scales.slice_update(&kept_s, &s_start, &s_stop);
+-            next.biases = next.biases.slice_update(&kept_b, &s_start, &s_stop);
+-            next.eval();
+-            *old = next;
+-            Ok(())
+-        };
+-
+-        resize_proj(&mut self.gate, &self.spec.gate)?;
+-        resize_proj(&mut self.up, &self.spec.up)?;
+-        resize_proj(&mut self.down, &self.spec.down)?;
+-
+-        for (new_slot, exp) in old_experts.into_iter().enumerate() {
+-            new_lrfu.install(new_slot, exp);
++    /// (the expert's arrays, whether all of them are mapped in place rather than copied)
++    fn view(&self, expert: usize) -> io::Result<(Expert, bool)> {
++        let mut parts = Vec::with_capacity(9);
++        let mut in_place = true;
++        for name in self.spec.names() {
++            let (array, mapped) = self.store.view(name, expert)?;
++            in_place &= mapped;
++            parts.push(array);
+         }
+-
+-        self.lrfu = new_lrfu;
+-        Ok(())
++        Ok((parts, in_place))
+     }
+ 
+     /// Run SwitchGLU (`down(silu(gate(x)) * up(x))`) for `x: [B, S, D]` and `indices: [B, S, K]`.
+     pub fn forward(&mut self, x: &Array, indices: &Array) -> io::Result<Array> {
+-        let cap = self.lrfu.capacity();
+-        if cap == self.spec.num_experts {
+-            return Ok(self.run_gather_qmm(x, indices));
+-        }
+-
+-        let b = x.dim(0);
+-        let s = x.dim(1);
+-        let k = indices.dim(2);
+-        let raw_idx = indices.to_vec_i32();
+-
+-        // If the number of unique experts needed fits inside `cap`, resolve all in one pass.
+-        // Otherwise (large prefill with small slot pool), process token chunks so every
+-        // chunk's unique experts fit inside `cap`.
+-        let mut unique = raw_idx.clone();
+-        unique.sort_unstable();
+-        unique.dedup();
+-
+-        if unique.len() <= cap {
+-            let slot_idx = self.ensure_loaded_and_remap(&raw_idx, &unique)?;
+-            let slot_arr = Array::from_i32_slice(&slot_idx, &[b, s, k]);
+-            return Ok(self.run_gather_qmm(x, &slot_arr));
+-        }
+-
+-        // Expert-batched prefill path for small slot pools:
+-        // Partition unique experts into batches of size <= cap so each needed expert is
+-        // loaded from SafeTensors AT MOST ONCE per prefill chunk, and evaluate each batch
+-        // before the next batch overwrites slots in-place.
+-        unique.sort_by_key(|&e| {
+-            if self.lrfu.lookup(e as usize).is_some() {
+-                0u8
+-            } else {
+-                1u8
+-            }
+-        });
+-
+-        let d = x.dim(2);
+-        let k_usize = k as usize;
+-        let total_pairs = raw_idx.len();
+-        let x_3d = x.reshape(&[b * s, 1, d]);
+-        let mut batch_ys: Vec<Array> = Vec::with_capacity((unique.len() + cap - 1) / cap);
+-        let mut inv_perm: Vec<i32> = vec![0; total_pairs];
+-        let mut out_cursor: i32 = 0;
+-        let mut exp_to_slot = vec![-1i32; self.spec.num_experts];
+-
+-        for expert_batch in unique.chunks(cap) {
+-            let _ = self.ensure_loaded_and_remap(&[], expert_batch)?;
+-            for &exp in expert_batch {
+-                if let Some(slot) = self.lrfu.lookup(exp as usize) {
+-                    exp_to_slot[exp as usize] = slot as i32;
+-                }
+-            }
+-
+-            let mut pairs: Vec<(i32, i32, usize)> = Vec::new();
+-            for (flat_pos, &exp) in raw_idx.iter().enumerate() {
+-                let slot = exp_to_slot[exp as usize];
+-                if slot >= 0 {
+-                    pairs.push((slot, (flat_pos / k_usize) as i32, flat_pos));
+-                }
+-            }
+-
+-            for &exp in expert_batch {
+-                exp_to_slot[exp as usize] = -1;
+-            }
+-
+-            if pairs.is_empty() {
+-                continue;
+-            }
+-
+-            // Sort by slot index so MLX can use the fused sorted gather_qmm Metal kernel.
+-            pairs.sort_unstable_by_key(|&(slot, _, _)| slot);
+-            let m = pairs.len();
+-            let mut t_ids = Vec::with_capacity(m);
+-            let mut slots = Vec::with_capacity(m);
+-            for (slot, t_id, flat_pos) in pairs {
+-                slots.push(slot);
+-                t_ids.push(t_id);
+-                inv_perm[flat_pos] = out_cursor;
+-                out_cursor += 1;
+-            }
+-
+-            let y_batch = self.run_gather_qmm_sorted(&x_3d, &t_ids, &slots);
+-            // Must evaluate before the next expert_batch mutates slot buffers in-place.
+-            y_batch.eval();
+-            batch_ys.push(y_batch);
++        let (b, s, d, k) = (x.dim(0), x.dim(1), x.dim(2), indices.dim(2));
++        let routed = indices.to_vec_i32();
++        let mut uses: Vec<Vec<usize>> = vec![Vec::new(); self.spec.num_experts];
++        for (pos, &e) in routed.iter().enumerate() {
++            uses[e as usize].push(pos);
+         }
+-
+-        let refs: Vec<&Array> = batch_ys.iter().collect();
+-        let all_y = if refs.len() == 1 {
+-            batch_ys.into_iter().next().unwrap()
+-        } else {
+-            Array::concatenate(&refs, 0)
+-        };
+-        let perm_arr = Array::from_i32_slice(&inv_perm, &[total_pairs as i32]);
+-        Ok(all_y.take(&perm_arr, 0).reshape(&[b, s, k, d]))
+-    }
+-
+-    fn ensure_loaded_and_remap(&mut self, raw_idx: &[i32], unique: &[i32]) -> io::Result<Vec<i32>> {
+-        let cap = self.lrfu.capacity();
+-        let mut protected = vec![false; cap];
+-        let mut missing = Vec::new();
+-
+-        for &exp_i32 in unique {
+-            let exp = exp_i32 as usize;
+-            if let Some(slot) = self.lrfu.lookup(exp) {
+-                protected[slot] = true;
+-                self.lrfu.touch(slot);
+-                self.hits += 1;
+-            } else {
+-                missing.push(exp);
+-                self.misses += 1;
+-            }
+-        }
+-
+-        // Load missing experts directly via contiguous `pread` into unified-memory Metal
+-        // buffers (1 NVMe I/O per projection instead of 16-32 serial MADV_RANDOM mmap
+-        // page faults, zero heap allocations, zero extra memcpy).
+-        let mut scratch: Option<(Vec<u8>, Vec<u8>, Vec<u8>)> = None;
+-        for batch in missing.chunks(MAX_MISS_BATCH) {
+-            for &exp in batch {
+-                let slot = self.lrfu.pick_victim(&protected);
+-                protected[slot] = true;
+-                self.lrfu.install(slot, exp);
+-
+-                for (proj, keys) in [
+-                    (&mut self.gate, &self.spec.gate),
+-                    (&mut self.up, &self.spec.up),
+-                    (&mut self.down, &self.spec.down),
+-                ] {
+-                    if let (Some(wl), Some(sl), Some(bl)) = (
+-                        self.store.row_file_loc(&keys.weight, exp),
+-                        self.store.row_file_loc(&keys.scales, exp),
+-                        self.store.row_file_loc(&keys.biases, exp),
+-                    ) {
+-                        proj.pread_slot(slot, wl, sl, bl)?;
+-                    } else if let (Some(w), Some(s), Some(b)) = (
+-                        self.store.row_slice(&keys.weight, exp),
+-                        self.store.row_slice(&keys.scales, exp),
+-                        self.store.row_slice(&keys.biases, exp),
+-                    ) {
+-                        proj.update_slot(slot, w, s, b);
+-                    } else {
+-                        let (wb, sb, bb) = scratch.get_or_insert_with(|| {
+-                            (
+-                                vec![0u8; proj.w_row_bytes],
+-                                vec![0u8; proj.s_row_bytes],
+-                                vec![0u8; proj.s_row_bytes],
+-                            )
+-                        });
+-                        wb.resize(proj.w_row_bytes, 0);
+-                        sb.resize(proj.s_row_bytes, 0);
+-                        bb.resize(proj.s_row_bytes, 0);
+-                        self.store.read_row_into(&keys.weight, exp, wb)?;
+-                        self.store.read_row_into(&keys.scales, exp, sb)?;
+-                        self.store.read_row_into(&keys.biases, exp, bb)?;
+-                        proj.update_slot(slot, wb, sb, bb);
++        let used = || uses.iter().enumerate().filter(|(_, u)| !u.is_empty());
++        self.store.read_missing(used().flat_map(|(e, _)| self.spec.names().map(move |n| (n, e))));
++
++        let flat = x.reshape(&[b * s, d]);
++        let mut place = vec![0i32; routed.len()];
++        let mut next = 0;
++        let mut outs = Vec::new();
++        for (e, positions) in used() {
++            let w = match &self.experts[e] {
++                Some(w) => w.clone(),
++                None => {
++                    let (w, in_place) = self.view(e)?;
++                    if in_place {
++                        self.experts[e] = Some(w.clone());
+                     }
++                    w
+                 }
++            };
++            let rows: Vec<i32> = positions.iter().map(|&p| (p / k as usize) as i32).collect();
++            for &p in positions {
++                place[p] = next;
++                next += 1;
+             }
++            let input = if b * s == 1 {
++                flat.clone()
++            } else {
++                flat.take(&Array::from_i32_slice(&rows, &[rows.len() as i32]), 0)
++            };
++            let project = |x: &Array, i: usize, keys: &ExpertProjKeys| {
++                Array::quantized_matmul(x, &w[i], &w[i + 1], Some(&w[i + 2]), true, keys.group_size, keys.bits)
++            };
++            let hidden = project(&input, 0, &self.spec.gate).silu().mul(&project(&input, 3, &self.spec.up));
++            outs.push(project(&hidden, 6, &self.spec.down));
+         }
+-
+-        let remapped = raw_idx
+-            .iter()
+-            .map(|&e| self.lrfu.lookup(e as usize).expect("expert must be resident") as i32)
+-            .collect();
+-        Ok(remapped)
+-    }
+-
+-    fn run_gather_qmm(&self, x: &Array, slot_indices: &Array) -> Array {
+-        // x: [B, S, D], slot_indices: [B, S, K]
+-        let b = x.dim(0);
+-        let s = x.dim(1);
+-        let d = x.dim(2);
+-        let k = slot_indices.dim(2);
+-
+-        // For prefill (many token-expert pairs), sort by expert slot on GPU so MLX uses
+-        // the fused sorted gather_qmm Steel/NAX GEMM kernels without any CPU-GPU sync.
+-        if b * s * k >= 64 {
+-            let m = b * s * k;
+-            let flat_idx = slot_indices.reshape(&[m]);
+-            let order = flat_idx.argsort(0);
+-            let inv_order = order.argsort(0);
+-            let sorted_rhs = flat_idx.take(&order, 0);
+-            let lhs_idx = order.floor_div_i32(k);
+-            let x_3d = x.reshape(&[b * s, 1, d]);
+-
+-            let gate_out = Array::gather_qmm(
+-                &x_3d,
+-                &self.gate.weight,
+-                &self.gate.scales,
+-                Some(&self.gate.biases),
+-                Some(&lhs_idx),
+-                Some(&sorted_rhs),
+-                true,
+-                self.gate.group_size,
+-                self.gate.bits,
+-                true,
+-            );
+-            let up_out = Array::gather_qmm(
+-                &x_3d,
+-                &self.up.weight,
+-                &self.up.scales,
+-                Some(&self.up.biases),
+-                Some(&lhs_idx),
+-                Some(&sorted_rhs),
+-                true,
+-                self.up.group_size,
+-                self.up.bits,
+-                true,
+-            );
+-            let hidden = gate_out.silu().mul(&up_out);
+-            let down_out = Array::gather_qmm(
+-                &hidden,
+-                &self.down.weight,
+-                &self.down.scales,
+-                Some(&self.down.biases),
+-                None,
+-                Some(&sorted_rhs),
+-                true,
+-                self.down.group_size,
+-                self.down.bits,
+-                true,
+-            );
+-            // [M, 1, D] -> [M, D] -> unsort -> [B, S, K, D]
+-            return down_out
+-                .squeeze(1)
+-                .take(&inv_order, 0)
+-                .reshape(&[b, s, k, d]);
+-        }
+-
+-        let x5 = x.reshape(&[b, s, 1, 1, d]);
+-
+-        let gate_out = Array::gather_qmm(
+-            &x5,
+-            &self.gate.weight,
+-            &self.gate.scales,
+-            Some(&self.gate.biases),
+-            None,
+-            Some(slot_indices),
+-            true,
+-            self.gate.group_size,
+-            self.gate.bits,
+-            false,
+-        );
+-        let up_out = Array::gather_qmm(
+-            &x5,
+-            &self.up.weight,
+-            &self.up.scales,
+-            Some(&self.up.biases),
+-            None,
+-            Some(slot_indices),
+-            true,
+-            self.up.group_size,
+-            self.up.bits,
+-            false,
+-        );
+-        let hidden = gate_out.silu().mul(&up_out);
+-        let down_out = Array::gather_qmm(
+-            &hidden,
+-            &self.down.weight,
+-            &self.down.scales,
+-            Some(&self.down.biases),
+-            None,
+-            Some(slot_indices),
+-            true,
+-            self.down.group_size,
+-            self.down.bits,
+-            false,
+-        );
+-        // [B, S, K, 1, D] -> [B, S, K, D]
+-        down_out.squeeze(-2)
+-    }
+-
+-    fn run_gather_qmm_sorted(&self, x_3d: &Array, t_ids: &[i32], slots: &[i32]) -> Array {
+-        let m = t_ids.len() as i32;
+-        let lhs_idx = Array::from_i32_slice(t_ids, &[m]);
+-        let rhs_idx = Array::from_i32_slice(slots, &[m]);
+-
+-        let gate_out = Array::gather_qmm(
+-            x_3d,
+-            &self.gate.weight,
+-            &self.gate.scales,
+-            Some(&self.gate.biases),
+-            Some(&lhs_idx),
+-            Some(&rhs_idx),
+-            true,
+-            self.gate.group_size,
+-            self.gate.bits,
+-            true,
+-        );
+-        let up_out = Array::gather_qmm(
+-            x_3d,
+-            &self.up.weight,
+-            &self.up.scales,
+-            Some(&self.up.biases),
+-            Some(&lhs_idx),
+-            Some(&rhs_idx),
+-            true,
+-            self.up.group_size,
+-            self.up.bits,
+-            true,
+-        );
+-        let hidden = gate_out.silu().mul(&up_out);
+-        let down_out = Array::gather_qmm(
+-            &hidden,
+-            &self.down.weight,
+-            &self.down.scales,
+-            Some(&self.down.biases),
+-            None,
+-            Some(&rhs_idx),
+-            true,
+-            self.down.group_size,
+-            self.down.bits,
+-            true,
+-        );
+-        // [M, 1, D] -> [M, D]
+-        down_out.squeeze(1)
++        let all = Array::concatenate(&outs.iter().collect::<Vec<_>>(), 0);
++        let order = Array::from_i32_slice(&place, &[place.len() as i32]);
++        Ok(all.take(&order, 0).reshape(&[b, s, k, d]))
+     }
+ }
+ 
+@@ -659,42 +138,7 @@ mod tests {
+     use super::*;
+     use crate::mlx::Dtype;
+ 
+-    #[test]
+-    fn lrfu_evicts_coldest_unprotected_slot() {
+-        let mut t = LrfuTable::new(256, 4, false);
+-        let mut prot = vec![false; 4];
+-        for i in 0..4 {
+-            let s = t.pick_victim(&prot);
+-            t.install(s, i * 10);
+-            prot[s] = true;
+-        }
+-        // Warm up slots 0, 2, 3; leave slot 1 cold
+-        t.touch(0);
+-        t.touch(0);
+-        t.touch(2);
+-        t.touch(3);
+-        let none_prot = vec![false; 4];
+-        let victim = t.pick_victim(&none_prot);
+-        assert_eq!(victim, 1);
+-        t.install(victim, 99);
+-        assert_eq!(t.lookup(10), None);
+-        assert_eq!(t.lookup(99), Some(1));
+-    }
+-
+-    #[test]
+-    fn lrfu_hottest_slots_preserves_frequent_experts() {
+-        let mut t = LrfuTable::new(16, 4, true);
+-        t.touch(2);
+-        t.touch(2);
+-        t.touch(0);
+-        let top2 = t.hottest_slots(2);
+-        assert_eq!(top2.len(), 2);
+-        assert!(top2.contains(&2));
+-        assert!(top2.contains(&0));
+-    }
+-
+-    #[test]
+-    fn expert_batched_prefill_matches_full_resident() {
++    fn check(aligned: bool) {
+         // Create a tiny synthetic 4-bit quantized Safetensors file with 8 experts,
+         // hidden_dim = 64, intermediate_dim = 64, group_size = 64, bits = 4.
+         // 4-bit packed into uint32: 8 weights per u32 -> 64 / 8 = 8 u32s per row.
+@@ -755,10 +199,11 @@ mod tests {
+                 }),
+             );
+         }
+-        let header_bytes = serde_json::to_vec(&serde_json::Value::Object(header)).unwrap();
++        let mut header_bytes = serde_json::to_vec(&serde_json::Value::Object(header)).unwrap();
++        while header_bytes.len() % 16 != 9 { header_bytes.push(b' '); } // data starts unaligned
+ 
+         let dir = std::env::temp_dir().join(format!(
+-            "mmlx_exp_test_{}",
++            "mmlx_exp_test_{aligned}_{}",
+             std::process::id()
+         ));
+         let _ = std::fs::remove_dir_all(&dir);
+@@ -769,6 +214,7 @@ mod tests {
+         f.write_all(&body).unwrap();
+         drop(f);
+ 
++        if aligned { crate::align::align_model(&dir); }
+         let store = Arc::new(SafetensorsStore::open(&dir).unwrap());
+         let spec = ExpertLayerSpec {
+             num_experts,
+@@ -795,35 +241,48 @@ mod tests {
+             },
+         };
+ 
+-        let mut full = LayerExpertCache::new(Arc::clone(&store), spec.clone(), num_experts).unwrap();
+-        let mut small = LayerExpertCache::new(Arc::clone(&store), spec, 3).unwrap();
+-
+-        // 5 tokens x top-2 experts touching all 8 experts (forces 3 batches of <= 3 experts).
+         let x_vals: Vec<f32> = (0..(5 * 64)).map(|i| ((i % 19) as f32 - 9.0) * 0.05).collect();
+         let x_bytes: Vec<u8> = x_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+         let x = Array::from_bytes(&x_bytes, &[1, 5, 64], Dtype::F32);
+-        let idx = Array::from_i32_slice(&[0, 5, 1, 6, 2, 7, 3, 0, 4, 5], &[1, 5, 2]);
+-
+-        let y_full = full.forward(&x, &idx).unwrap().to_vec_f32();
+-        let y_small = small.forward(&x, &idx).unwrap().to_vec_f32();
+-        assert_eq!(y_full.len(), y_small.len());
+-        for (i, (&a, &b)) in y_full.iter().zip(y_small.iter()).enumerate() {
+-            assert!(
+-                (a - b).abs() < 1e-4,
+-                "mismatch at {i}: full={a} small={b}"
+-            );
+-        }
+-
+-        // Also verify resizing small cache up to 5 and down to 2 preserves numerical exactness.
+-        small.resize(5).unwrap();
+-        let y_resized = small.forward(&x, &idx).unwrap().to_vec_f32();
+-        for (i, (&a, &b)) in y_full.iter().zip(y_resized.iter()).enumerate() {
+-            assert!(
+-                (a - b).abs() < 1e-4,
+-                "post-resize mismatch at {i}: full={a} resized={b}"
+-            );
++        let routes = [0, 5, 1, 6, 2, 7, 3, 0, 4, 5];
++        let idx = Array::from_i32_slice(&routes, &[1, 5, 2]);
++
++        // Reference: dequantized weights, one token and expert at a time.
++        let dense = |keys: &ExpertProjKeys, e: i32, x: &Array| {
++            let part = |n: &str| store.load(n).unwrap().slice(&[e, 0, 0], &[e + 1, out_dim as i32, if n.ends_with("weight") { in_packed as i32 } else { 1 }]).squeeze(0);
++            let w = Array::dequantize(&part(&keys.weight), &part(&keys.scales), Some(&part(&keys.biases)), 64, 4, Dtype::F32);
++            x.matmul(&w.transpose(&[1, 0]))
++        };
++        let mut want = Vec::new();
++        for (i, &e) in routes.iter().enumerate() {
++            let row = (i / 2) as i32;
++            let x = x.slice(&[0, row, 0], &[1, row + 1, 64]).reshape(&[1, 64]);
++            let h = dense(&spec.gate, e, &x).silu().mul(&dense(&spec.up, e, &x));
++            want.extend(dense(&spec.down, e, &h).to_vec_f32());
+         }
+ 
++        let mut layer = LayerExperts::new(Arc::clone(&store), spec).unwrap();
++        let close = |got: Array| {
++            let got = got.to_vec_f32();
++            assert_eq!(got.len(), want.len());
++            for (i, (a, b)) in got.iter().zip(&want).enumerate() {
++                assert!((a - b).abs() < 1e-3 * b.abs().max(1.0), "mismatch at {i}: {a} vs {b}");
++            }
++        };
++        close(layer.forward(&x, &idx).unwrap());
++        assert_eq!(layer.experts.iter().all(Option::is_some), aligned, "only mapped experts are kept");
++        close(layer.forward(&x, &idx).unwrap());
++        assert!(layer.resident_bytes() > 0 && layer.bytes() > 0);
+         let _ = std::fs::remove_dir_all(&dir);
+     }
++
++    #[test]
++    fn mapped_experts_match_dense_math() {
++        check(true);
++    }
++
++    #[test]
++    fn unaligned_file_still_works_by_copying() {
++        check(false);
++    }
+ }
+diff --git a/src/main.rs b/src/main.rs
+index bfc5c8d..f512077 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1,3 +1,4 @@
++mod align;
+ mod batch;
+ mod bpe;
+ mod dense;
+@@ -22,7 +23,7 @@ fn usage() -> ! {
+         "microMLX — minimal Rust MLX inference engine for Mocal\n\
+          Usage: micromlx --model-dir <DIR> [--host 127.0.0.1] [--port 18080]\n\
+                          [--ssd-cache-dir <DIR>] [--ssd-max-gb 20]\n\
+-                         [--expert-slots <N>] [--idle-unload-secs 0] [--vision off|lazy]\n\
++                         [--idle-unload-secs 0] [--vision off|lazy]\n\
+                 or: micromlx batch --model-dir <DIR>   (general MLX models, JSON lines on stdin)"
+     );
+     std::process::exit(2);
+@@ -47,9 +48,6 @@ async fn main() {
+     let mut port: u16 = 18080;
+     let mut ssd_cache_dir: Option<PathBuf> = None;
+     let mut ssd_max_gb: u64 = 20;
+-    let mut pinned_expert_slots: Option<usize> = std::env::var("MICROMLX_EXPERT_SLOTS")
+-        .ok()
+-        .and_then(|s| s.parse().ok());
+     let mut idle_unload_secs: u64 = 0;
+     let mut vision_mode = VisionMode::Lazy;
+ 
+@@ -82,12 +80,6 @@ async fn main() {
+                     ssd_max_gb = v.parse().unwrap_or(20);
+                 }
+             }
+-            "--expert-slots" => {
+-                i += 1;
+-                if let Some(v) = args.get(i) {
+-                    pinned_expert_slots = v.parse().ok();
+-                }
+-            }
+             "--idle-unload-secs" => {
+                 i += 1;
+                 if let Some(v) = args.get(i) {
+@@ -129,7 +121,6 @@ async fn main() {
+         port,
+         ssd_cache_dir,
+         ssd_max_gb,
+-        pinned_expert_slots,
+         idle_unload_secs,
+         vision_mode,
+     };
+diff --git a/src/memory.rs b/src/memory.rs
+index 78a894f..9d16680 100644
+--- a/src/memory.rs
++++ b/src/memory.rs
+@@ -12,10 +12,8 @@ pub const MIB: u64 = 1024 * 1024;
+ /// is observed swapping above `SOFT_HEADROOM_BYTES`).
+ pub const SOFT_HEADROOM_BYTES: u64 = 3 * GIB;
+ pub const HARD_HEADROOM_BYTES: u64 = 1536 * MIB;
+-/// Hysteresis above effective soft headroom when growing expert slots so growth
+-/// under Normal pressure does not self-induce Soft pressure or oscillation.
++/// Band above the effective soft headroom in which the learned swap onset may decay.
+ pub const GROW_HYSTERESIS_BYTES: u64 = GIB;
+-pub const GROW_RESERVE_BYTES: u64 = SOFT_HEADROOM_BYTES + GROW_HYSTERESIS_BYTES;
+ /// Minimum new kernel swapouts (`vm_statistics64.swapouts`) to treat as active
+ /// swap onset regardless of total `swap_used_bytes`.
+ pub const SWAPOUT_STEP_BYTES: u64 = 16 * MIB;
+@@ -26,16 +24,11 @@ pub const LEARNED_SAFETY_MARGIN_BYTES: u64 = 512 * MIB;
+ pub const LEARN_DECAY_INTERVAL_SECS: u64 = 60;
+ pub const LEARN_DECAY_STEP_BYTES: u64 = 256 * MIB;
+ 
+-pub const MIN_EXPERT_SLOTS: usize = 32;
+-pub const GROW_COOLDOWN_SECS: u64 = 30;
+ pub const RELIEF_THROTTLE_MS: u64 = 250;
+ /// Under Soft pressure, allow macOS kernel VM pressure telemetry to settle after
+ /// a relief step (especially Metal cache flush) before evicting RAM prefix cache
+-/// or halving expert slots.
++/// or releasing expert layers.
+ pub const SOFT_ESCALATION_SETTLE_MS: u64 = 2000;
+-/// After halving expert slots under Soft pressure, wait slightly longer so macOS
+-/// VM pressure telemetry reflects the freed multi-GiB pool before halving again.
+-pub const SOFT_HALVE_SETTLE_MS: u64 = 4000;
+ pub const HARD_ABORT_READINGS: u32 = 3;
+ 
+ #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+@@ -335,126 +328,6 @@ impl MemoryMonitor {
+         level
+     }
+ 
+-    /// True if enough quiet time has elapsed since the last pressure event to allow growth.
+-    pub fn growth_allowed(&self, now: Instant) -> bool {
+-        match self.last_pressure_at {
+-            None => true,
+-            Some(t) => now.saturating_duration_since(t) >= Duration::from_secs(GROW_COOLDOWN_SECS),
+-        }
+-    }
+-}
+-
+-/// Pick the initial routed-expert slot count at startup from live headroom.
+-/// Loads full residency directly when ample headroom is available so Turn 1 never
+-/// stalls on a redundant `resize_experts(128 -> 256)` after discarding zero-filled
+-/// slots; under tighter headroom, starts with a smaller zero-init pool.
+-pub fn initial_expert_slots(
+-    sample: MemorySample,
+-    num_experts: usize,
+-    pinned_slots: Option<usize>,
+-) -> usize {
+-    if let Some(pin) = pinned_slots {
+-        return pin.clamp(MIN_EXPERT_SLOTS, num_experts);
+-    }
+-    if sample.kernel_pressure >= 2 {
+-        return MIN_EXPERT_SLOTS;
+-    }
+-    // Account for ~4.5 GiB base non-expert weights plus GROW_RESERVE_BYTES.
+-    let target = if sample.available_bytes >= 18 * GIB {
+-        num_experts
+-    } else if sample.available_bytes >= 14 * GIB {
+-        128
+-    } else if sample.available_bytes >= 9 * GIB {
+-        64
+-    } else {
+-        MIN_EXPERT_SLOTS
+-    };
+-    target.clamp(MIN_EXPERT_SLOTS, num_experts)
+-}
+-
+-/// Compute target per-layer expert slots from live headroom.
+-///
+-/// - Shrinks immediately when headroom is tight.
+-/// - Under low pressure, uses available headroom above `GROW_RESERVE_BYTES` without
+-///   an artificial haircut on already-held expert memory.
+-/// - Grows only when `growth_allowed` is true and the increase is at least 25%.
+-/// - Never exceeds `num_experts` or drops below `MIN_EXPERT_SLOTS`.
+-pub fn target_expert_slots(
+-    sample: MemorySample,
+-    current_slots: usize,
+-    bytes_per_slot_all_layers: u64,
+-    num_experts: usize,
+-    growth_allowed: bool,
+-    pinned_slots: Option<usize>,
+-) -> usize {
+-    target_expert_slots_with_reserves(
+-        sample,
+-        current_slots,
+-        bytes_per_slot_all_layers,
+-        num_experts,
+-        growth_allowed,
+-        pinned_slots,
+-        SOFT_HEADROOM_BYTES,
+-        GROW_RESERVE_BYTES,
+-    )
+-}
+-
+-#[allow(clippy::too_many_arguments)]
+-pub fn target_expert_slots_with_reserves(
+-    sample: MemorySample,
+-    current_slots: usize,
+-    bytes_per_slot_all_layers: u64,
+-    num_experts: usize,
+-    growth_allowed: bool,
+-    pinned_slots: Option<usize>,
+-    soft_headroom_bytes: u64,
+-    grow_reserve_bytes: u64,
+-) -> usize {
+-    if let Some(pin) = pinned_slots {
+-        return pin.clamp(MIN_EXPERT_SLOTS, num_experts);
+-    }
+-    if bytes_per_slot_all_layers == 0 {
+-        return num_experts;
+-    }
+-
+-    let held_expert_bytes = current_slots as u64 * bytes_per_slot_all_layers;
+-    let raw_spare = sample.available_bytes.saturating_sub(grow_reserve_bytes);
+-    // macOS `available_bytes` includes file-backed inactive pages (such as mmap'd
+-    // SafeTensors shards), so use 75% of spare headroom when sizing growth to avoid
+-    // self-inducing Soft pressure or swap spikes.
+-    let growth_spare = (raw_spare * 3) / 4;
+-    let budget = held_expert_bytes.saturating_add(growth_spare);
+-    let desired = ((budget / bytes_per_slot_all_layers) as usize)
+-        .clamp(MIN_EXPERT_SLOTS, num_experts);
+-
+-    if desired < current_slots {
+-        // Shrink immediately only when headroom actually fell below Soft threshold.
+-        if sample.available_bytes < soft_headroom_bytes || sample.kernel_pressure >= 2 {
+-            desired
+-        } else {
+-            current_slots
+-        }
+-    } else if desired > current_slots {
+-        if !growth_allowed || sample.kernel_pressure >= 2 {
+-            return current_slots;
+-        }
+-        // Require >= 25% step or reaching full residency to prevent oscillation.
+-        // Jump straight to full residency when ample headroom fits all experts,
+-        // otherwise cap single-step growth to 2x current_slots.
+-        let min_step = current_slots + (current_slots / 4).max(1);
+-        let capped = if desired == num_experts && current_slots >= 64 {
+-            num_experts
+-        } else {
+-            desired.min(current_slots.saturating_mul(2).min(num_experts))
+-        };
+-        if capped >= min_step || capped == num_experts {
+-            capped
+-        } else {
+-            current_slots
+-        }
+-    } else {
+-        current_slots
+-    }
+ }
+ 
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+@@ -462,7 +335,6 @@ pub enum ReliefAction {
+     None,
+     CacheFlush,
+     EvictRamPrefixCache,
+-    HalveExperts,
+     AbortOverloaded,
+ }
+ 
+@@ -471,7 +343,6 @@ pub struct ReliefLadder {
+     last_check: Option<Instant>,
+     cache_flushed: bool,
+     ram_cache_evicted: bool,
+-    halved_once: bool,
+     consecutive_hard_exhausted: u32,
+ }
+ 
+@@ -481,7 +352,6 @@ impl ReliefLadder {
+             last_check: None,
+             cache_flushed: false,
+             ram_cache_evicted: false,
+-            halved_once: false,
+             consecutive_hard_exhausted: 0,
+         }
+     }
+@@ -489,23 +359,17 @@ impl ReliefLadder {
+     pub fn reset(&mut self) {
+         self.cache_flushed = false;
+         self.ram_cache_evicted = false;
+-        self.halved_once = false;
+         self.consecutive_hard_exhausted = 0;
+     }
+ 
+-    /// Evaluate at most once per `RELIEF_THROTTLE_MS` (or `SOFT_ESCALATION_SETTLE_MS`
+-    /// / `SOFT_HALVE_SETTLE_MS` between Soft escalation steps so macOS VM pressure
+-    /// can settle after a cache flush or expert-slot shrink).
++    /// Evaluate at most once per `RELIEF_THROTTLE_MS` (or `SOFT_ESCALATION_SETTLE_MS` between Soft escalation steps so macOS VM pressure
++    /// can settle after a cache flush).
+     pub fn step(
+         &mut self,
+         level: PressureLevel,
+-        current_expert_slots: usize,
+-        experts_pinned: bool,
+         now: Instant,
+     ) -> ReliefAction {
+-        let min_interval = if level == PressureLevel::Soft && self.halved_once {
+-            Duration::from_millis(SOFT_HALVE_SETTLE_MS)
+-        } else if level == PressureLevel::Soft && self.cache_flushed {
++        let min_interval = if level == PressureLevel::Soft && self.cache_flushed {
+             Duration::from_millis(SOFT_ESCALATION_SETTLE_MS)
+         } else {
+             Duration::from_millis(RELIEF_THROTTLE_MS)
+@@ -530,10 +394,6 @@ impl ReliefLadder {
+             self.ram_cache_evicted = true;
+             return ReliefAction::EvictRamPrefixCache;
+         }
+-        if !experts_pinned && current_expert_slots > MIN_EXPERT_SLOTS {
+-            self.halved_once = true;
+-            return ReliefAction::HalveExperts;
+-        }
+ 
+         if level == PressureLevel::Hard {
+             self.consecutive_hard_exhausted += 1;
+@@ -662,75 +522,17 @@ mod tests {
+     fn relief_ladder_order_and_persistent_hard_abort() {
+         let mut ladder = ReliefLadder::new();
+         let t0 = Instant::now();
+-        assert_eq!(ladder.step(PressureLevel::Soft, 128, false, t0), ReliefAction::CacheFlush);
+-        // Soft pressure waits for settle window after CacheFlush so transient Metal spikes
+-        // do not immediately evict RAM prefix cache or collapse expert slots.
+-        assert_eq!(ladder.step(PressureLevel::Soft, 128, false, t0 + Duration::from_millis(300)), ReliefAction::None);
+-        assert_eq!(ladder.step(PressureLevel::Soft, 128, false, t0 + Duration::from_millis(1500)), ReliefAction::None);
+-        assert_eq!(ladder.step(PressureLevel::Soft, 128, false, t0 + Duration::from_millis(2100)), ReliefAction::EvictRamPrefixCache);
+-        assert_eq!(ladder.step(PressureLevel::Soft, 128, false, t0 + Duration::from_millis(3000)), ReliefAction::None);
+-        assert_eq!(ladder.step(PressureLevel::Soft, 128, false, t0 + Duration::from_millis(4200)), ReliefAction::HalveExperts);
+-        // After halving experts under Soft pressure, wait SOFT_HALVE_SETTLE_MS (4s) before halving again.
+-        assert_eq!(ladder.step(PressureLevel::Soft, 64, false, t0 + Duration::from_millis(6300)), ReliefAction::None);
+-        assert_eq!(ladder.step(PressureLevel::Soft, 64, false, t0 + Duration::from_millis(8300)), ReliefAction::HalveExperts);
+-        // At floor (32), Soft does not abort
+-        assert_eq!(ladder.step(PressureLevel::Soft, 32, false, t0 + Duration::from_millis(12400)), ReliefAction::None);
+-        // Persistent Hard still escalates on the fast 250ms cadence and aborts on 3rd reading
+-        assert_eq!(ladder.step(PressureLevel::Hard, 32, false, t0 + Duration::from_millis(12700)), ReliefAction::None);
+-        assert_eq!(ladder.step(PressureLevel::Hard, 32, false, t0 + Duration::from_millis(13000)), ReliefAction::None);
+-        assert_eq!(ladder.step(PressureLevel::Hard, 32, false, t0 + Duration::from_millis(13300)), ReliefAction::AbortOverloaded);
+-    }
+-
+-    #[test]
+-    fn expert_slot_sizing_shrinks_immediately_and_grows_with_hysteresis() {
+-        let bytes_per_slot = 56 * MIB; // ~14 GiB for 256 slots
+-        // Does not shrink unnecessarily when headroom is still Normal (>= 3 GiB)
+-        assert_eq!(target_expert_slots(sample(4, 1, 0, 32), 256, bytes_per_slot, 256, false, None), 256);
+-        // Shrinks immediately when headroom drops below SOFT_HEADROOM_BYTES or kernel pressure rises
+-        let shrunk = target_expert_slots(sample(2, 1, 0, 32), 256, bytes_per_slot, 256, false, None);
+-        assert_eq!(shrunk, 256); // held=14GiB, spare=0 -> budget=14GiB; ReliefLadder halves under pressure
+-        // Does not grow during cooldown
+-        let s_ample = sample(20, 1, 0, 32);
+-        assert_eq!(target_expert_slots(s_ample, 64, bytes_per_slot, 256, false, None), 64);
+-        // Does not grow when kernel pressure is elevated; static historical swap alone
+-        // does not block growth when headroom is ample and swap is not growing.
+-        assert_eq!(target_expert_slots(sample(20, 2, 0, 32), 64, bytes_per_slot, 256, true, None), 64);
+-        assert_eq!(target_expert_slots(sample(20, 1, 1500, 32), 64, bytes_per_slot, 256, true, None), 256);
+-        // Jumps straight to full residency when ample headroom fits all experts (>= 64 slots)
+-        assert_eq!(target_expert_slots(s_ample, 64, bytes_per_slot, 256, true, None), 256);
+-        // Uses higher RAM smoothly under Normal pressure (e.g. 8 GiB free at 128 slots -> ~182 slots)
+-        let grown = target_expert_slots(sample(8, 1, 0, 32), 128, bytes_per_slot, 256, true, None);
+-        assert!(grown >= 175 && grown <= 256, "expected higher RAM usage under low pressure, got {grown}");
+-        // Does not grow when available headroom is at or below GROW_RESERVE_BYTES (4 GiB)
+-        assert_eq!(target_expert_slots(sample(4, 1, 0, 32), 32, bytes_per_slot, 256, true, None), 32);
+-        // Respects learned swap-onset reserves: if Mac learned swap onset at 7 GiB
+-        // (soft=7.5 GiB, grow_reserve=8.5 GiB), 8 GiB available must NOT grow slots.
+-        let mut mon = MemoryMonitor::new();
+-        let t0 = Instant::now();
+-        mon.evaluate(sample_with_swapouts(7, 1, 100, 50, 32), t0);
+-        mon.evaluate(sample_with_swapouts(7, 1, 120, 70, 32), t0 + Duration::from_millis(500));
+-        assert_eq!(
+-            target_expert_slots_with_reserves(
+-                sample(8, 1, 120, 32),
+-                128,
+-                bytes_per_slot,
+-                256,
+-                true,
+-                None,
+-                mon.soft_headroom_bytes(),
+-                mon.grow_reserve_bytes(),
+-            ),
+-            128
+-        );
+-    }
+-
+-    #[test]
+-    fn initial_expert_slots_uses_full_residency_when_headroom_is_ample() {
+-        assert_eq!(initial_expert_slots(sample(20, 1, 0, 32), 256, None), 256);
+-        assert_eq!(initial_expert_slots(sample(15, 1, 0, 32), 256, None), 128);
+-        assert_eq!(initial_expert_slots(sample(10, 1, 0, 16), 256, None), 64);
+-        assert_eq!(initial_expert_slots(sample(6, 1, 0, 16), 256, None), MIN_EXPERT_SLOTS);
+-        assert_eq!(initial_expert_slots(sample(24, 2, 0, 32), 256, None), MIN_EXPERT_SLOTS);
+-        assert_eq!(initial_expert_slots(sample(6, 1, 0, 16), 256, Some(96)), 96);
++        let mut step = |level, ms| ladder.step(level, t0 + Duration::from_millis(ms));
++        assert_eq!(step(PressureLevel::Soft, 0), ReliefAction::CacheFlush);
++        // Soft pressure waits for the settle window so transient Metal spikes do not escalate.
++        assert_eq!(step(PressureLevel::Soft, 1500), ReliefAction::None);
++        assert_eq!(step(PressureLevel::Soft, 2100), ReliefAction::EvictRamPrefixCache);
++        assert_eq!(step(PressureLevel::Soft, 3000), ReliefAction::None);
++        // With nothing left to release, Soft does not abort.
++        assert_eq!(step(PressureLevel::Soft, 6300), ReliefAction::None);
++        // Persistent Hard escalates on the fast cadence and aborts on the third reading.
++        assert_eq!(step(PressureLevel::Hard, 6600), ReliefAction::None);
++        assert_eq!(step(PressureLevel::Hard, 6900), ReliefAction::None);
++        assert_eq!(step(PressureLevel::Hard, 7200), ReliefAction::AbortOverloaded);
+     }
+ }
+diff --git a/src/mlx.rs b/src/mlx.rs
+index ddb1b47..9a27e6e 100644
+--- a/src/mlx.rs
++++ b/src/mlx.rs
+@@ -95,9 +95,8 @@ extern "C" {
+     fn mlx_c_dtype(a: *const MlxArr) -> c_int;
+ 
+     fn mlx_c_from_bytes(data: *const c_void, nbytes: usize, shape: *const c_int, ndim: c_int, dtype: c_int) -> *mut MlxArr;
++    fn mlx_c_from_mapped(page: *mut c_void, length: usize, offset: usize, nbytes: usize, shape: *const c_int, ndim: c_int, dtype: c_int) -> *mut MlxArr;
+     fn mlx_c_to_bytes(a: *const MlxArr, out: *mut c_void, max_bytes: usize) -> c_int;
+-    fn mlx_c_write_bytes_at(a: *mut MlxArr, byte_offset: usize, data: *const c_void, nbytes: usize) -> c_int;
+-    fn mlx_c_pread_at(a: *mut MlxArr, byte_offset: usize, fd: c_int, file_offset: i64, nbytes: usize) -> c_int;
+     fn mlx_c_item_i32(a: *const MlxArr) -> i32;
+     fn mlx_c_item_f32(a: *const MlxArr) -> f32;
+     fn mlx_c_zeros(shape: *const c_int, ndim: c_int, dtype: c_int) -> *mut MlxArr;
+@@ -232,6 +231,9 @@ extern "C" {
+     );
+ }
+ 
++/// Apple Silicon virtual memory page.
++pub const PAGE: usize = 16384;
++
+ pub fn version() -> String {
+     unsafe { CStr::from_ptr(mlx_c_version()).to_string_lossy().into_owned() }
+ }
+@@ -302,6 +304,19 @@ impl Array {
+         })
+     }
+ 
++    /// View `nbytes` at `ptr` inside a read-only file mapping without copying. The GPU pages the
++    /// data in on use and macOS may drop it again at any time.
++    ///
++    /// # Safety
++    /// `ptr..ptr + nbytes` must stay mapped until the array and everything computed from it is gone.
++    pub unsafe fn from_mapped(ptr: *const u8, nbytes: usize, shape: &[i32], dtype: Dtype) -> Option<Self> {
++        let lead = ptr as usize % PAGE;
++        let length = (lead + nbytes).next_multiple_of(PAGE);
++        let page = ptr.sub(lead) as *mut c_void;
++        let raw = mlx_c_from_mapped(page, length, lead, nbytes, shape.as_ptr(), shape.len() as c_int, dtype as c_int);
++        (!raw.is_null()).then(|| Self::from_raw(raw))
++    }
++
+     pub fn from_i32_slice(data: &[i32], shape: &[i32]) -> Self {
+         let bytes = unsafe {
+             std::slice::from_raw_parts(data.as_ptr() as *const u8, std::mem::size_of_val(data))
+@@ -331,41 +346,6 @@ impl Array {
+         out
+     }
+ 
+-    pub fn write_bytes_at(&mut self, byte_offset: usize, data: &[u8]) {
+-        let rc = unsafe {
+-            mlx_c_write_bytes_at(
+-                self.ptr,
+-                byte_offset,
+-                data.as_ptr() as *const c_void,
+-                data.len(),
+-            )
+-        };
+-        assert_eq!(rc, 0, "mlx_c_write_bytes_at failed");
+-    }
+-
+-    /// Read `nbytes` directly from `fd` at `file_offset` into this array's unified-memory
+-    /// buffer at `byte_offset` via `pread`, issuing one contiguous I/O instead of serial
+-    /// `MADV_RANDOM` mmap page faults.
+-    pub fn pread_at(
+-        &mut self,
+-        byte_offset: usize,
+-        fd: std::os::unix::io::RawFd,
+-        file_offset: u64,
+-        nbytes: usize,
+-    ) -> std::io::Result<()> {
+-        let rc = unsafe {
+-            mlx_c_pread_at(self.ptr, byte_offset, fd, file_offset as i64, nbytes)
+-        };
+-        if rc == 0 {
+-            Ok(())
+-        } else {
+-            Err(std::io::Error::new(
+-                std::io::ErrorKind::Other,
+-                format!("mlx_c_pread_at failed (rc={rc})"),
+-            ))
+-        }
+-    }
+-
+     pub fn to_vec_i32(&self) -> Vec<i32> {
+         let a = if self.dtype() == Dtype::I32 { self.clone() } else { self.astype(Dtype::I32) };
+         let bytes = a.to_bytes();
+diff --git a/src/qwen4.rs b/src/qwen4.rs
+index 4e91119..11aeff8 100644
+--- a/src/qwen4.rs
++++ b/src/qwen4.rs
+@@ -1,11 +1,11 @@
+ //! Qwen4-MoE (`qwen4_moe`) forward pass on MLX with:
+-//! - Per-layer bounded LRFU expert slot caching (`pread` from safetensors, zero disk copies)
++//! - Routed experts read in place from the memory-mapped safetensors file
+ //! - Zero-RAM `pread` PLE n-gram hash table lookup
+ //! - GatedDeltaNet linear attention (`mlx::fast::gated_delta_update`)
+ //! - Full attention with QSA sparse block indexer and partial RoPE
+ //! - Low-rank gated HyperConnections (`hc_count = 4`)
+ 
+-use crate::experts::{ExpertLayerSpec, ExpertProjKeys, LayerExpertCache};
++use crate::experts::{ExpertLayerSpec, ExpertProjKeys, LayerExperts};
+ use crate::kv_cache::{AttentionCache, LayerCache, LinearCache, ModelCache};
+ use crate::mlx::{Array, Dtype};
+ use crate::safetensors::SafetensorsStore;
+@@ -406,6 +406,9 @@ fn inject_residual(hyper: &Array, x: &Array, inject: &Array) -> Array {
+     hyper.add(&scaled)
+ }
+ 
++/// Prefill chunks from this size on read experts one layer ahead.
++const READ_AHEAD_TOKENS: usize = 512;
++
+ struct PleShardMeta {
+     w_shard: usize,
+     w_offset: u64,
+@@ -597,8 +600,8 @@ impl PleLayer {
+         cache.ple_ngram_prev = Some(Array::from_i32_slice(&prev_i32, &[1, (n - 1) as i32]));
+         cache.ple_ngram_prev_cpu = Some(prev_i32);
+ 
+-        // Read all (s * ngram_heads) rows via `pread`.
+         let total_rows = s * self.ngram_heads;
++        let mut rows = Vec::with_capacity(total_rows); // by position, then head
+         let mut w_buf = vec![0u8; total_rows * self.w_row_bytes];
+         let mut s_buf = vec![0u8; total_rows * self.s_row_bytes];
+         let mut b_buf = vec![0u8; total_rows * self.s_row_bytes];
+@@ -626,32 +629,22 @@ impl PleLayer {
+                     // Python-compatible non-negative modulo (rem_euclid)
+                     let local_in_head = mixed.rem_euclid(sz) as usize;
+                     let global_row = self.offsets[h] as usize + local_in_head;
+-                    let shard = global_row / self.shard_rows;
+-                    let row_in_shard = global_row % self.shard_rows;
+-
+-                    let dst_idx = t * self.ngram_heads + h;
+-                    let w_off = dst_idx * self.w_row_bytes;
+-                    let s_off = dst_idx * self.s_row_bytes;
+-
+-                    let sm = &self.shards[shard];
+-                    self.store.copy_bytes(
+-                        sm.w_shard,
+-                        sm.w_offset + (row_in_shard * self.w_row_bytes) as u64,
+-                        &mut w_buf[w_off..w_off + self.w_row_bytes],
+-                    )?;
+-                    self.store.copy_bytes(
+-                        sm.s_shard,
+-                        sm.s_offset + (row_in_shard * self.s_row_bytes) as u64,
+-                        &mut s_buf[s_off..s_off + self.s_row_bytes],
+-                    )?;
+-                    self.store.copy_bytes(
+-                        sm.b_shard,
+-                        sm.b_offset + (row_in_shard * self.s_row_bytes) as u64,
+-                        &mut b_buf[s_off..s_off + self.s_row_bytes],
+-                    )?;
++                    let sm = &self.shards[global_row / self.shard_rows];
++                    let row = (global_row % self.shard_rows) as u64;
++                    rows.push([
++                        (sm.w_shard, sm.w_offset + row * self.w_row_bytes as u64, self.w_row_bytes),
++                        (sm.s_shard, sm.s_offset + row * self.s_row_bytes as u64, self.s_row_bytes),
++                        (sm.b_shard, sm.b_offset + row * self.s_row_bytes as u64, self.s_row_bytes),
++                    ]);
+                 }
+             }
+         }
++        self.store.read_missing_ranges(rows.iter().flatten().copied().collect());
++        for (i, [w, s, b]) in rows.iter().enumerate() {
++            self.store.copy_bytes(w.0, w.1, &mut w_buf[i * w.2..][..w.2])?;
++            self.store.copy_bytes(s.0, s.1, &mut s_buf[i * s.2..][..s.2])?;
++            self.store.copy_bytes(b.0, b.1, &mut b_buf[i * b.2..][..b.2])?;
++        }
+ 
+         let w_arr = Array::from_bytes(&w_buf, &[total_rows as i32, self.w_cols], self.w_dtype);
+         let mut s_arr = Array::from_bytes(&s_buf, &[total_rows as i32, self.s_cols], self.s_dtype);
+@@ -1197,7 +1190,7 @@ impl SharedMlp {
+ struct SparseMoeBlock {
+     top_k: i32,
+     gate: Linear,
+-    experts: LayerExpertCache,
++    experts: LayerExperts,
+     shared_expert: SharedMlp,
+     shared_expert_gate: Linear,
+ }
+@@ -1208,7 +1201,6 @@ impl SparseMoeBlock {
+         qmap: &QuantMap,
+         prefix: &str,
+         cfg: &TextConfig,
+-        initial_slots: usize,
+     ) -> io::Result<Self> {
+         let gate = Linear::load(&store, qmap, &format!("{prefix}.gate"))?;
+         let shared_expert = SharedMlp::load(&store, qmap, &format!("{prefix}.shared_expert"))?;
+@@ -1231,7 +1223,7 @@ impl SparseMoeBlock {
+             up: proj_keys("up_proj"),
+             down: proj_keys("down_proj"),
+         };
+-        let experts = LayerExpertCache::new(store, spec, initial_slots)?;
++        let experts = LayerExperts::new(store, spec)?;
+ 
+         Ok(Self {
+             top_k: cfg.num_experts_per_tok as i32,
+@@ -1301,7 +1293,6 @@ impl MtpHead {
+         store: Arc<SafetensorsStore>,
+         qmap: &QuantMap,
+         cfg: &TextConfig,
+-        initial_slots: usize,
+         fold_one: bool,
+     ) -> io::Result<Option<Self>> {
+         if !store.contains("mtp.fc_embedding.weight") {
+@@ -1335,7 +1326,6 @@ impl MtpHead {
+             qmap,
+             "mtp.layers.0.mlp",
+             cfg,
+-            initial_slots,
+         )?;
+         let final_mixer = GatedResidual::load(
+             &store,
+@@ -1419,12 +1409,11 @@ pub struct Qwen4Model {
+     mtp: Option<MtpHead>,
+     pub last_hidden: Option<Array>,
+     layer_is_full: Vec<bool>,
+-    current_expert_slots: usize,
+-    bytes_per_slot_all_layers: u64,
++    expert_bytes: u64,
+ }
+ 
+ impl Qwen4Model {
+-    pub fn load(model_dir: &Path, initial_expert_slots: usize) -> io::Result<Self> {
++    pub fn load(model_dir: &Path) -> io::Result<Self> {
+         let cfg_text = std::fs::read_to_string(model_dir.join("config.json"))?;
+         let file_cfg: ModelConfigFile = serde_json::from_str(&cfg_text)
+             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+@@ -1474,7 +1463,7 @@ impl Qwen4Model {
+ 
+         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
+         let mut layer_is_full = Vec::with_capacity(cfg.num_hidden_layers);
+-        let mut bytes_per_slot_all_layers: u64 = 0;
++        let mut expert_bytes: u64 = 0;
+ 
+         for i in 0..cfg.num_hidden_layers {
+             let lp = format!("{model_prefix}.layers.{i}");
+@@ -1530,9 +1519,8 @@ impl Qwen4Model {
+                 &qmap,
+                 &format!("{lp}.mlp"),
+                 &cfg,
+-                initial_expert_slots,
+             )?;
+-            bytes_per_slot_all_layers += mlp.experts.bytes_per_slot();
++            expert_bytes += mlp.experts.bytes();
+ 
+             layers.push(DecoderLayer {
+                 ple,
+@@ -1547,14 +1535,12 @@ impl Qwen4Model {
+             Arc::clone(&store),
+             &qmap,
+             &cfg,
+-            initial_expert_slots,
+             fold_one,
+         )?;
+         if let Some(ref m) = mtp {
+-            bytes_per_slot_all_layers += m.mlp.experts.bytes_per_slot();
++            expert_bytes += m.mlp.experts.bytes();
+         }
+ 
+-        let current_expert_slots = initial_expert_slots.clamp(1, cfg.num_experts);
+         Ok(Self {
+             config: cfg,
+             vision_config: file_cfg.vision_config,
+@@ -1569,8 +1555,7 @@ impl Qwen4Model {
+             mtp,
+             last_hidden: None,
+             layer_is_full,
+-            current_expert_slots,
+-            bytes_per_slot_all_layers,
++            expert_bytes,
+         })
+     }
+ 
+@@ -1602,32 +1587,18 @@ impl Qwen4Model {
+         ModelCache::new(&self.layer_is_full)
+     }
+ 
+-    pub fn current_expert_slots(&self) -> usize {
+-        self.current_expert_slots
++    /// Size of all routed experts in the model file.
++    pub fn expert_bytes(&self) -> u64 {
++        self.expert_bytes
+     }
+ 
+-    pub fn bytes_per_slot_all_layers(&self) -> u64 {
+-        self.bytes_per_slot_all_layers
++    fn experts_mut(&mut self) -> impl Iterator<Item = &mut LayerExperts> {
++        let mtp = self.mtp.iter_mut().map(|m| &mut m.mlp.experts);
++        self.layers.iter_mut().map(|l| &mut l.mlp.experts).chain(mtp)
+     }
+ 
+-    /// Resize all MoE layers' routed-expert slot pools (shrink under pressure or restore on demand).
+-    pub fn resize_experts(&mut self, new_slots: usize) -> io::Result<()> {
+-        let target = new_slots.clamp(1, self.config.num_experts);
+-        if target == self.current_expert_slots {
+-            return Ok(());
+-        }
+-        for (i, layer) in self.layers.iter_mut().enumerate() {
+-            layer.mlp.experts.resize(target)?;
+-            if (i + 1) % 4 == 0 {
+-                crate::mlx::clear_cache();
+-            }
+-        }
+-        if let Some(ref mut mtp) = self.mtp {
+-            mtp.mlp.experts.resize(target)?;
+-        }
+-        self.current_expert_slots = target;
+-        crate::mlx::clear_cache();
+-        Ok(())
++    pub fn resident_expert_bytes(&mut self) -> u64 {
++        self.experts_mut().map(|e| e.resident_bytes()).sum()
+     }
+ 
+     /// Forward pass for `ids: &[i32]` (batch size 1). When `compute_logits` is true,
+@@ -1696,7 +1667,16 @@ impl Qwen4Model {
+ 
+         let mut h = h0.tile(&[1, 1, self.config.hc_count as i32]);
+ 
++        // A long chunk uses most experts of every layer, so read the next layer's while the GPU
++        // works on this one.
++        let ahead = ids.len() >= READ_AHEAD_TOKENS;
++        let mut reading: Option<std::thread::JoinHandle<()>> = None;
++        let mut upcoming: Vec<_> = if ahead { self.layers.iter().skip(1).rev().map(|l| l.mlp.experts.reader()).collect() } else { Vec::new() };
+         for (layer, lcache) in self.layers.iter_mut().zip(cache.layers.iter_mut()) {
++            if let Some(r) = reading.take() {
++                let _ = r.join();
++            }
++            reading = upcoming.pop().map(std::thread::spawn);
+             if let (Some(ple), LayerCache::Linear(lc)) = (&layer.ple, lcache.borrow_mut()) {
+                 let ple_out = ple.forward(&h, ids, lc, None)?;
+                 h = h.add(&ple_out);
+diff --git a/src/safetensors.rs b/src/safetensors.rs
+index 0ab6edf..2321d40 100644
+--- a/src/safetensors.rs
++++ b/src/safetensors.rs
+@@ -1,6 +1,6 @@
+ //! Read-only sharded SafeTensors store using `mmap` + `pread` fallback (zero disk copies, thread-safe).
+ 
+-use crate::mlx::{Array, Dtype};
++use crate::mlx::{Array, Dtype, PAGE};
+ use serde::Deserialize;
+ use std::collections::HashMap;
+ use std::fs::File;
+@@ -8,14 +8,27 @@ use std::io;
+ use std::os::unix::fs::FileExt;
+ use std::os::unix::io::AsRawFd;
+ use std::path::Path;
++use std::sync::atomic::{AtomicUsize, Ordering};
+ use std::sync::Arc;
+ 
++const READ_THREADS: usize = 16;
++const READ_BYTES: usize = 1 << 20;
++
++/// How many of these mapped bytes are in RAM, counting whole pages.
++fn resident(ptr: *const u8, n: usize) -> usize {
++    let lead = ptr as usize % PAGE;
++    let mut pages = vec![0 as libc::c_char; (lead + n).div_ceil(PAGE)];
++    let ok = unsafe { libc::mincore(ptr.sub(lead) as *const libc::c_void, lead + n, pages.as_mut_ptr()) } == 0;
++    if !ok { return 0; }
++    pages.iter().filter(|&&p| p as i32 & libc::MINCORE_INCORE != 0).count() * PAGE
++}
++
+ struct MappedShard {
+     ptr: *const u8,
+     len: usize,
+ }
+ 
+-// Read-only private mapping of an immutable SafeTensors shard.
++// Read-only mapping of an immutable SafeTensors shard.
+ unsafe impl Send for MappedShard {}
+ unsafe impl Sync for MappedShard {}
+ 
+@@ -30,7 +43,7 @@ impl MappedShard {
+                 std::ptr::null_mut(),
+                 len,
+                 libc::PROT_READ,
+-                libc::MAP_PRIVATE,
++                libc::MAP_SHARED,
+                 file.as_raw_fd(),
+                 0,
+             )
+@@ -241,44 +254,83 @@ impl SafetensorsStore {
+         Ok(Array::from_bytes(&buf, &meta.shape, meta.dtype))
+     }
+ 
+-    /// Return `(raw_fd, file_offset, row_bytes)` for a single row along axis 0 so callers
+-    /// can issue one contiguous `pread` directly into a unified-memory Metal buffer instead
+-    /// of faulting individual pages through an `MADV_RANDOM` mmap.
+-    #[inline]
+-    pub fn row_file_loc(
+-        &self,
+-        name: &str,
+-        row: usize,
+-    ) -> Option<(std::os::unix::io::RawFd, u64, usize)> {
+-        let meta = self.tensors.get(name)?;
+-        let file = self.shards.get(meta.shard_idx)?;
+-        let total_rows = meta.shape[0] as usize;
+-        let row_bytes = meta.nbytes / total_rows;
+-        let offset = meta.file_offset + (row * row_bytes) as u64;
+-        Some((file.as_raw_fd(), offset, row_bytes))
++    /// Address, byte length and shape of a tensor, or of one row of it, inside the file mapping.
++    fn mapped_range(&self, name: &str, row: Option<usize>) -> io::Result<(*const u8, usize, &[i32])> {
++        let missing = || io::Error::new(io::ErrorKind::NotFound, format!("missing tensor: {name}"));
++        let meta = self.tensors.get(name).ok_or_else(missing)?;
++        let map = self.maps[meta.shard_idx].as_ref().ok_or_else(missing)?;
++        let (skip, n, shape) = match row {
++            None => (0, meta.nbytes, &meta.shape[..]),
++            Some(r) => {
++                let n = meta.nbytes / meta.shape[0] as usize;
++                (r * n, n, &meta.shape[1..])
++            }
++        };
++        let start = meta.file_offset as usize + skip;
++        let bytes = map.as_slice().get(start..start + n).ok_or_else(missing)?;
++        Ok((bytes.as_ptr(), n, shape))
+     }
+ 
+-    /// Zero-copy view of a single row along axis 0 when the shard is memory-mapped.
+-    #[inline]
+-    pub fn row_slice(&self, name: &str, row: usize) -> Option<&[u8]> {
+-        let meta = self.tensors.get(name)?;
+-        let m = self.maps.get(meta.shard_idx)?.as_ref()?;
+-        let total_rows = meta.shape[0] as usize;
+-        let row_bytes = meta.nbytes / total_rows;
+-        let start = meta.file_offset as usize + row * row_bytes;
+-        let end = start + row_bytes;
+-        m.as_slice().get(start..end)
++    /// Array over one row of a tensor. `true` means it reads the file mapping in place and
++    /// must not outlive this store; `false` means the file is not aligned and the data was copied.
++    pub fn view(&self, name: &str, row: usize) -> io::Result<(Array, bool)> {
++        let (ptr, n, shape) = self.mapped_range(name, Some(row))?;
++        let dtype = self.tensors[name].dtype;
++        if ptr as usize % 16 == 0 {
++            if let Some(a) = unsafe { Array::from_mapped(ptr, n, shape, dtype) } {
++                return Ok((a, true));
++            }
++        }
++        Ok((Array::from_bytes(unsafe { std::slice::from_raw_parts(ptr, n) }, shape, dtype), false))
+     }
+ 
+-    /// Read a single row along axis 0 into a pre-allocated buffer.
+-    pub fn read_row_into(&self, name: &str, row: usize, dst: &mut [u8]) -> io::Result<()> {
+-        let meta = self.tensors.get(name).ok_or_else(|| {
+-            io::Error::new(io::ErrorKind::NotFound, format!("missing tensor: {name}"))
+-        })?;
+-        let total_rows = meta.shape[0] as usize;
+-        let row_bytes = meta.nbytes / total_rows;
+-        debug_assert_eq!(dst.len(), row_bytes);
+-        let offset = meta.file_offset + (row * row_bytes) as u64;
+-        self.copy_bytes(meta.shard_idx, offset, dst)
++    /// Bring rows of tensors into the file cache before the GPU needs them. Page faults would
++    /// fetch the missing parts one after another; this reads them in large pieces in parallel.
++    pub fn read_missing<'a>(&self, rows: impl Iterator<Item = (&'a String, usize)>) {
++        self.read_missing_ranges(rows.filter_map(|(name, row)| {
++            let meta = self.tensors.get(name)?;
++            let n = meta.nbytes / meta.shape[0] as usize;
++            Some((meta.shard_idx, meta.file_offset + (row * n) as u64, n))
++        }).collect());
++    }
++
++    /// The same for (shard, file offset, length) ranges.
++    pub fn read_missing_ranges(&self, mut pieces: Vec<(usize, u64, usize)>) {
++        pieces.sort_unstable();
++        pieces.dedup();
++        pieces.retain(|&(shard, at, n)| {
++            let bytes = self.maps[shard].as_ref().and_then(|m| m.as_slice().get(at as usize..at as usize + n));
++            bytes.is_some_and(|b| resident(b.as_ptr(), n) < n)
++        });
++        if pieces.is_empty() {
++            return;
++        }
++        // Join neighbours, up to one buffer.
++        let mut jobs: Vec<(usize, u64, usize)> = Vec::with_capacity(pieces.len());
++        for (shard, at, n) in pieces {
++            match jobs.last_mut() {
++                Some(j) if j.0 == shard && j.1 + j.2 as u64 == at && j.2 + n <= READ_BYTES => j.2 += n,
++                _ => jobs.push((shard, at, n)),
++            }
++        }
++        let next = AtomicUsize::new(0);
++        std::thread::scope(|scope| {
++            for _ in 0..jobs.len().min(READ_THREADS) {
++                scope.spawn(|| {
++                    let mut buf = Vec::new();
++                    while let Some(&(shard, at, n)) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
++                        buf.resize(buf.len().max(n), 0u8);
++                        // Only the cache matters. After a failed read the mapping reports the error.
++                        let _ = self.shards[shard].read_exact_at(&mut buf[..n], at);
++                    }
++                });
++            }
++        });
++    }
++
++    /// Bytes of a tensor that are in RAM right now.
++    pub fn resident_bytes(&self, name: &str) -> u64 {
++        let Ok((ptr, n, _)) = self.mapped_range(name, None) else { return 0 };
++        resident(ptr, n) as u64
+     }
+ }
+diff --git a/src/server.rs b/src/server.rs
+index 5a27eb0..d34c6c2 100644
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -1,12 +1,12 @@
+ //! OpenAI-compatible HTTP/SSE server + dedicated single-engine worker with live
+-//! memory pressure relief, expert slot adaptation, SSD prefix caching, and telemetry.
++//! memory pressure relief, expert mapping, SSD prefix caching, and telemetry.
+ 
+ use crate::generic::GenericModel;
+ use crate::kv_cache::{ModelCache, PrefixCache};
+ use crate::media;
+ use crate::memory::{
+-    initial_expert_slots, target_expert_slots_with_reserves, MemoryMonitor, MemorySample,
+-    PressureLevel, ReliefAction, ReliefLadder, GIB, MIN_EXPERT_SLOTS,
++    MemoryMonitor, MemorySample,
++    PressureLevel, ReliefAction, ReliefLadder, GIB,
+ };
+ use crate::mlx::{self, Array};
+ use crate::qwen4::Qwen4Model;
+@@ -27,7 +27,7 @@ use std::convert::Infallible;
+ use std::fs::OpenOptions;
+ use std::io::Write;
+ use std::path::PathBuf;
+-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+ use std::sync::Arc;
+ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+ use tokio::sync::{mpsc, oneshot};
+@@ -175,7 +175,6 @@ pub struct EngineConfig {
+     pub port: u16,
+     pub ssd_cache_dir: Option<PathBuf>,
+     pub ssd_max_gb: u64,
+-    pub pinned_expert_slots: Option<usize>,
+     pub idle_unload_secs: u64,
+     pub vision_mode: VisionMode,
+ }
+@@ -237,6 +236,9 @@ pub struct ChatCompletionRequest {
+ 
+ #[derive(Serialize)]
+ struct TelemetryRecord {
++    /// Experts macOS held in RAM when the request ended, out of all experts in the model file.
++    expert_resident_bytes: u64,
++    expert_bytes: u64,
+     thinking_tokens: usize,
+     longest_decode_step_ms: u64,
+     recomputed_tokens: usize,
+@@ -274,7 +276,6 @@ struct SharedState {
+     model_id: String,
+     max_context_tokens: usize,
+     mlx_version: String,
+-    expert_slots: Arc<AtomicUsize>,
+     learned_swap_onset: Arc<std::sync::atomic::AtomicU64>,
+     job_tx: mpsc::Sender<WorkerJob>,
+ }
+@@ -681,7 +682,7 @@ enum EngineModel {
+ }
+ 
+ impl EngineModel {
+-    fn load(model_dir: &std::path::Path, initial_slots: usize) -> std::io::Result<Self> {
++    fn load(model_dir: &std::path::Path) -> std::io::Result<Self> {
+         let cfg_text = std::fs::read_to_string(model_dir.join("config.json"))?;
+         let cfg: serde_json::Value = serde_json::from_str(&cfg_text)
+             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+@@ -690,7 +691,8 @@ impl EngineModel {
+             .or_else(|| cfg["model_type"].as_str())
+             .unwrap_or("qwen4_moe");
+         if mt == "qwen4_moe" || mt == "qwen4_moe_text" {
+-            Ok(Self::Qwen4(Qwen4Model::load(model_dir, initial_slots)?))
++            crate::align::align_model(model_dir);
++            Ok(Self::Qwen4(Qwen4Model::load(model_dir)?))
+         } else {
+             Ok(Self::Generic(GenericModel::load(model_dir)?))
+         }
+@@ -717,44 +719,26 @@ impl EngineModel {
+         }
+     }
+ 
+-    fn num_experts(&self) -> usize {
+-        match self {
+-            Self::Qwen4(m) => m.config.num_experts,
+-            Self::Generic(_) => 0,
+-        }
+-    }
+-
+-    fn supports_expert_offload(&self) -> bool {
+-        matches!(self, Self::Qwen4(_))
+-    }
+-
+     fn unload_vision_tower(&mut self) {
+         if let Self::Qwen4(m) = self {
+             m.unload_vision_tower();
+         }
+     }
+ 
+-    fn current_expert_slots(&self) -> usize {
++    fn expert_bytes(&self) -> u64 {
+         match self {
+-            Self::Qwen4(m) => m.current_expert_slots(),
++            Self::Qwen4(m) => m.expert_bytes(),
+             Self::Generic(_) => 0,
+         }
+     }
+ 
+-    fn bytes_per_slot_all_layers(&self) -> u64 {
++    fn resident_expert_bytes(&mut self) -> u64 {
+         match self {
+-            Self::Qwen4(m) => m.bytes_per_slot_all_layers(),
++            Self::Qwen4(m) => m.resident_expert_bytes(),
+             Self::Generic(_) => 0,
+         }
+     }
+ 
+-    fn resize_experts(&mut self, new_slots: usize) -> std::io::Result<()> {
+-        match self {
+-            Self::Qwen4(m) => m.resize_experts(new_slots),
+-            Self::Generic(_) => Ok(()),
+-        }
+-    }
+-
+     fn make_cache(&self) -> ModelCache {
+         match self {
+             Self::Qwen4(m) => m.make_cache(),
+@@ -785,10 +769,8 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
+         cfg.port
+     );
+ 
+-    let (ready_tx, ready_rx) = oneshot::channel::<Result<(usize, usize), String>>();
++    let (ready_tx, ready_rx) = oneshot::channel::<Result<usize, String>>();
+     let (job_tx, mut job_rx) = mpsc::channel::<WorkerJob>(32);
+-    let expert_slots_atomic = Arc::new(AtomicUsize::new(MIN_EXPERT_SLOTS));
+-    let expert_slots_worker = Arc::clone(&expert_slots_atomic);
+     let learned_swap_onset_atomic = Arc::new(std::sync::atomic::AtomicU64::new(0));
+     let learned_swap_onset_worker = Arc::clone(&learned_swap_onset_atomic);
+ 
+@@ -798,11 +780,6 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
+         // unified memory and trigger false macOS Soft memory pressure.
+         mlx::set_cache_limit(METAL_CACHE_LIMIT_BYTES);
+         let sampling_defaults = SamplingDefaults::load(&worker_cfg.model_dir);
+-        let initial_slots = initial_expert_slots(
+-            MemorySample::sample_macos(),
+-            256,
+-            worker_cfg.pinned_expert_slots,
+-        );
+         let tokenizer = match Tokenizer::load(&worker_cfg.model_dir) {
+             Ok(t) => t,
+             Err(e) => {
+@@ -811,7 +788,7 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
+             }
+         };
+         let mut model: Option<EngineModel> =
+-            match EngineModel::load(&worker_cfg.model_dir, initial_slots) {
++            match EngineModel::load(&worker_cfg.model_dir) {
+                 Ok(m) => Some(m),
+                 Err(e) => {
+                     let _ = ready_tx.send(Err(format!("model load failed: {e}")));
+@@ -819,8 +796,7 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
+                 }
+             };
+         let max_ctx = model.as_ref().unwrap().max_position_embeddings();
+-        expert_slots_worker.store(model.as_ref().unwrap().current_expert_slots(), Ordering::Relaxed);
+-        let _ = ready_tx.send(Ok((max_ctx, model.as_ref().unwrap().current_expert_slots())));
++        let _ = ready_tx.send(Ok(max_ctx));
+ 
+         // Warm up MLX Metal shaders with a single dummy token while idle right after
+         // reporting `/health` ready so the user's first prompt does not pay one-time
+@@ -865,7 +841,6 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
+                         model = None;
+                         mlx::clear_cache();
+                         release_heap_memory();
+-                        expert_slots_worker.store(0, Ordering::Relaxed);
+                         idle_ladder.reset();
+                         last_idle_check = Instant::now();
+                     } else if last_idle_check.elapsed() >= Duration::from_secs(2) {
+@@ -879,24 +854,14 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
+                         );
+                         if level == PressureLevel::Normal {
+                             idle_ladder.reset();
+-                            // Do not speculatively grow expert slots while idle;
+-                            // slots scale up on demand when a request arrives.
+-                        } else if let Some(m) = model.as_mut() {
+-                            if apply_relief(
+-                                &mut idle_ladder,
+-                                level,
+-                                m,
+-                                &mut prefix_cache,
+-                                worker_cfg.pinned_expert_slots.is_some(),
+-                                &expert_slots_worker,
+-                            ) {
+-                                // Sustained Hard pressure while idle even at MIN_EXPERT_SLOTS:
++                        } else if model.is_some() {
++                            if apply_relief(&mut idle_ladder, level, &mut prefix_cache) {
++                                // Sustained Hard pressure while idle with nothing left to free:
+                                 // release the model and reload automatically on the next request.
+                                 prefix_cache.evict_ram();
+                                 model = None;
+                                 mlx::clear_cache();
+                                 release_heap_memory();
+-                                expert_slots_worker.store(0, Ordering::Relaxed);
+                                 idle_ladder.reset();
+                             }
+                         }
+@@ -909,16 +874,8 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
+             let Some(job) = maybe_job else { continue };
+             idle_ladder.reset();
+             if model.is_none() {
+-                let reload_slots = initial_expert_slots(
+-                    MemorySample::sample_macos(),
+-                    256,
+-                    worker_cfg.pinned_expert_slots,
+-                );
+-                match EngineModel::load(&worker_cfg.model_dir, reload_slots) {
+-                    Ok(m) => {
+-                        expert_slots_worker.store(m.current_expert_slots(), Ordering::Relaxed);
+-                        model = Some(m);
+-                    }
++                match EngineModel::load(&worker_cfg.model_dir) {
++                    Ok(m) => model = Some(m),
+                     Err(e) => {
+                         let _ = job.tx.blocking_send(StreamItem::Error(format!(
+                             "model reload failed: {e}"
+@@ -937,7 +894,6 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
+                         &worker_cfg,
+                         sampling_defaults,
+                         telemetry_path.as_ref(),
+-                        &expert_slots_worker,
+                         job,
+                     );
+                 }
+@@ -963,21 +919,20 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
+         }
+     });
+ 
+-    let (max_context_tokens, init_slots) = ready_rx
++    let max_context_tokens = ready_rx
+         .await
+         .map_err(|_| "worker exited during startup")?
+         .map_err(|e| format!("engine init error: {e}"))?;
+ 
+     eprintln!(
+-        "microMLX ready on http://{}:{} (max_context={}, initial_expert_slots={})",
+-        cfg.host, cfg.port, max_context_tokens, init_slots
++        "microMLX ready on http://{}:{} (max_context={})",
++        cfg.host, cfg.port, max_context_tokens
+     );
+ 
+     let state = Arc::new(SharedState {
+         model_id: cfg.model_id,
+         max_context_tokens,
+         mlx_version: mlx_ver,
+-        expert_slots: expert_slots_atomic,
+         learned_swap_onset: learned_swap_onset_atomic,
+         job_tx,
+     });
+@@ -1036,7 +991,6 @@ fn handle_job(
+     cfg: &EngineConfig,
+     sampling_defaults: SamplingDefaults,
+     telemetry_path: Option<&PathBuf>,
+-    expert_slots_atomic: &AtomicUsize,
+     job: WorkerJob,
+ ) {
+     if job.cancelled.load(Ordering::Relaxed) || job.tx.is_closed() {
+@@ -1051,13 +1005,6 @@ fn handle_job(
+         model.unload_vision_tower();
+         mlx::clear_cache();
+         prefix_cache.evict_ram();
+-        if model.supports_expert_offload()
+-            && cfg.pinned_expert_slots.is_none()
+-            && model.current_expert_slots() > MIN_EXPERT_SLOTS
+-        {
+-            let _ = model.resize_experts(MIN_EXPERT_SLOTS);
+-            expert_slots_atomic.store(model.current_expert_slots(), Ordering::Relaxed);
+-        }
+         release_heap_memory();
+         let recheck = monitor.evaluate(MemorySample::sample_macos(), Instant::now());
+         if recheck == PressureLevel::Hard {
+@@ -1066,25 +1013,7 @@ fn handle_job(
+             ));
+             return;
+         }
+-    } else if model.supports_expert_offload() {
+-        // Demand-driven expert slot sizing at request start using learned swap-onset reserves.
+-        let target = target_expert_slots_with_reserves(
+-            sample,
+-            model.current_expert_slots(),
+-            model.bytes_per_slot_all_layers(),
+-            model.num_experts(),
+-            monitor.growth_allowed(now),
+-            cfg.pinned_expert_slots,
+-            monitor.soft_headroom_bytes(),
+-            monitor.grow_reserve_bytes(),
+-        );
+-        if target != model.current_expert_slots() {
+-            if model.resize_experts(target).is_ok() {
+-                expert_slots_atomic.store(model.current_expert_slots(), Ordering::Relaxed);
+-            }
+-        }
+     }
+-
+     if job.tx.blocking_send(StreamItem::Admitted).is_err() {
+         return;
+     }
+@@ -1286,17 +1215,10 @@ fn handle_job(
+     let mut processed = 0usize;
+     let mut should_persist_ssd = false;
+     let mut should_persist_system_ssd = false;
+-    // Larger prefill chunks amortize expert reloads when running below full residency,
+-    // while keeping chunks <= 2048 so mid-prefill cancellation and live memory pressure
+-    // checks stay responsive.
+-    let prefill_chunk = if model.supports_expert_offload()
+-        && model.current_expert_slots() < model.num_experts()
+-    {
+-        if sample.available_bytes >= 8 * GIB && sample.kernel_pressure < 2 {
+-            2048
+-        } else {
+-            1024
+-        }
++    // When the experts do not all fit in RAM, every chunk reads most of them from disk again, so
++    // use few large chunks. Otherwise smaller ones keep cancellation and pressure checks prompt.
++    let prefill_chunk = if sample.available_bytes < model.expert_bytes() {
++        4096
+     } else if sample.available_bytes >= 4 * GIB {
+         1024
+     } else {
+@@ -1319,6 +1241,8 @@ fn handle_job(
+                 flush_telemetry(
+                     telemetry_path,
+                     &TelemetryRecord {
++                        expert_resident_bytes: model.resident_expert_bytes(),
++                        expert_bytes: model.expert_bytes(),
+                         thinking_tokens: 0,
+                         longest_decode_step_ms: 0,
+                         recomputed_tokens: processed,
+@@ -1355,14 +1279,7 @@ fn handle_job(
+             // Mid-prefill live pressure check.
+             let s = MemorySample::sample_macos();
+             let lvl = monitor.evaluate(s, Instant::now());
+-            if apply_relief(
+-                &mut ladder,
+-                lvl,
+-                model,
+-                prefix_cache,
+-                cfg.pinned_expert_slots.is_some(),
+-                expert_slots_atomic,
+-            ) {
++            if apply_relief(&mut ladder, lvl, prefix_cache) {
+                 drop(cache);
+                 mlx::clear_cache();
+                 release_heap_memory();
+@@ -1584,14 +1501,7 @@ fn handle_job(
+             last_pressure_check = Instant::now();
+             let s = MemorySample::sample_macos();
+             let lvl = monitor.evaluate(s, last_pressure_check);
+-            if apply_relief(
+-                &mut ladder,
+-                lvl,
+-                model,
+-                prefix_cache,
+-                cfg.pinned_expert_slots.is_some(),
+-                expert_slots_atomic,
+-            ) {
++            if apply_relief(&mut ladder, lvl, prefix_cache) {
+                 drop(cache);
+                 mlx::clear_cache();
+                 release_heap_memory();
+@@ -1601,6 +1511,8 @@ fn handle_job(
+                 flush_telemetry(
+                     telemetry_path,
+                     &TelemetryRecord {
++                        expert_resident_bytes: model.resident_expert_bytes(),
++                        expert_bytes: model.expert_bytes(),
+                         thinking_tokens: think_tokens,
+                         longest_decode_step_ms,
+                         recomputed_tokens,
+@@ -1707,6 +1619,8 @@ fn handle_job(
+     flush_telemetry(
+         telemetry_path,
+         &TelemetryRecord {
++            expert_resident_bytes: model.resident_expert_bytes(),
++            expert_bytes: model.expert_bytes(),
+             thinking_tokens: think_tokens,
+             longest_decode_step_ms,
+             recomputed_tokens,
+@@ -1900,6 +1814,8 @@ fn admit_generic_slot(
+                 flush_telemetry(
+                     telemetry_path,
+                     &TelemetryRecord {
++                        expert_resident_bytes: 0,
++                        expert_bytes: 0,
+                         thinking_tokens: 0,
+                         longest_decode_step_ms: 0,
+                         recomputed_tokens: processed,
+@@ -2036,6 +1952,8 @@ fn finish_generic_slot(
+     flush_telemetry(
+         telemetry_path,
+         &TelemetryRecord {
++            expert_resident_bytes: 0,
++            expert_bytes: 0,
+             thinking_tokens: slot.think_tokens,
+             longest_decode_step_ms: slot.longest_decode_step_ms,
+             recomputed_tokens: slot.recomputed_tokens,
+@@ -2269,17 +2187,9 @@ fn handle_generic_batch(
+ fn apply_relief(
+     ladder: &mut ReliefLadder,
+     level: PressureLevel,
+-    model: &mut EngineModel,
+     prefix_cache: &mut PrefixCache,
+-    experts_pinned: bool,
+-    expert_slots_atomic: &AtomicUsize,
+ ) -> bool {
+-    match ladder.step(
+-        level,
+-        model.current_expert_slots(),
+-        experts_pinned || !model.supports_expert_offload(),
+-        Instant::now(),
+-    ) {
++    match ladder.step(level, Instant::now()) {
+         ReliefAction::None => false,
+         ReliefAction::CacheFlush => {
+             mlx::clear_cache();
+@@ -2296,13 +2206,6 @@ fn apply_relief(
+             mlx::clear_cache();
+             false
+         }
+-        ReliefAction::HalveExperts => {
+-            let halved = (model.current_expert_slots() / 2).max(MIN_EXPERT_SLOTS);
+-            if model.resize_experts(halved).is_ok() {
+-                expert_slots_atomic.store(model.current_expert_slots(), Ordering::Relaxed);
+-            }
+-            false
+-        }
+         ReliefAction::AbortOverloaded => true,
+     }
+ }
+@@ -2316,7 +2219,6 @@ async fn health_handler(State(st): State<Arc<SharedState>>) -> Json<serde_json::
+         "mlx_version": st.mlx_version,
+         "model": st.model_id,
+         "max_context_tokens": st.max_context_tokens,
+-        "expert_slots": st.expert_slots.load(Ordering::Relaxed),
+         "gpu_active_bytes": mlx::get_active_memory(),
+         "gpu_cache_bytes": mlx::get_cache_memory(),
+         "footprint_bytes": sample.footprint_bytes,

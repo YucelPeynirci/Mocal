@@ -13,7 +13,7 @@ Checked 2026-12-17 against upstream default branches. Sources were built and run
 ## microMLX (MIT)
 
 - Replaced the external Oxil server with the standalone Rust crate [microMLX](https://github.com/YucelPeynirci/microMLX) (MIT), pinned in `scripts/build-micromlx.sh` and built directly against the bundled macOS 14.0 `libmlx.dylib` (`scripts/build-mlx.sh` + `scripts/build-micromlx.sh`).
-- Implements the `mlx-lm` `qwen4_moe` architecture (HyperConnections, zero-RAM `pread` PLE n-gram lookups, GatedDeltaNet via `mx::fast::gated_delta_update`, FullAttention + QSA, SwitchMLP with bounded LRFU in-place unified-memory expert offload), live macOS memory pressure & swap-growth relief, RAM + bounded SSD prefix caching, and per-turn flushed `telemetry.jsonl` for ZeroStack Auto context compaction. See [microMLX architecture](MICROMLX.md).
+- Implements the `mlx-lm` `qwen4_moe` architecture (HyperConnections, zero-RAM `pread` PLE n-gram lookups, GatedDeltaNet via `mx::fast::gated_delta_update`, FullAttention + QSA, SwitchMLP with routed experts read in place from the memory-mapped model file), live macOS memory pressure & swap-growth relief, RAM + bounded SSD prefix caching, and per-turn flushed `telemetry.jsonl` for ZeroStack Auto context compaction. See [microMLX architecture](MICROMLX.md).
 
 ## Model licenses
 

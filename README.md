@@ -43,7 +43,7 @@ Launch **Mocal** from `~/Applications/Mocal.app` (or run `open ~/Applications/Mo
 - **Background downloads & per-chat models:** Download optional models in the background while you keep working, then pick any downloaded model per chat from the composer. Mocal checks memory readiness and switches the shared engine automatically on send.
 
 ### Adaptive memory, context & SSD cache
-- **Live memory adaptation:** Instead of fixed RAM tiers or silently downgrading quantization, **microMLX** on MLX responds to live macOS memory pressure and available headroom—keeping hot experts resident, streaming cold weights from read-only SafeTensors shards via `pread`, and releasing or restoring capacity in bounded steps as other apps compete for RAM.
+- **Live memory adaptation:** Instead of fixed RAM tiers or silently downgrading quantization, **microMLX** on MLX responds to live macOS memory pressure and available headroom—model experts are read in place from the model file, so macOS keeps them in otherwise unused RAM and takes that RAM back when other apps need it.
 - **Auto context compaction:** Context defaults to **Auto** (with `32K`–`512K` and `Maximum` options). Auto compacts early only when context growth itself slows repeated uncached prefills, without false triggers when other apps use your GPU or memory.
 - **Configurable SSD KV cache:** Reusable prompt prefixes are cached on SSD so long chats stay responsive. Adjust the cache limit (default **20 GiB**), inspect live usage, or clear the cache in **Settings → Cache & Storage**.
 
@@ -62,7 +62,7 @@ Launch **Mocal** from `~/Applications/Mocal.app` (or run `open ~/Applications/Mo
 
 One shared **microMLX + MLX** process (pure Rust + thin C++ MLX FFI bridge) serves independent **ZeroStack** agent sessions across all open tabs, reusing prompt prefixes on SSD. The agent can read the same file again whenever needed.
 
-- **Real-model verification (`Qwen4-35B-A3B-oQ3e-mtp`):** On a 32 GiB `Mac18,5` (macOS 27.2.1, AC power, Low Power Mode on), microMLX starts in ~1.8–2.1 s with live headroom-sized expert slots (`32` slots ≈ 3.0 GiB resident; `64` pinned slots ≈ 6.3–6.5 GiB resident), reuses prompt prefixes across turns from RAM/SSD (`110/175` tokens cached on turn 2), and flushes per-turn `telemetry.jsonl` for Auto context compaction. ([Architecture & benchmarks](docs/MICROMLX.md))
+- **Real-model verification (`Qwen4-35B-A3B-oQ3e-mtp`):** On a 32 GiB `Mac18,5` (macOS 27.2.1, AC power, Low Power Mode on), microMLX starts in ~0.6–1.8 s with a 3.1–3.3 GiB footprint (experts stay in reclaimable file cache), reuses prompt prefixes across turns from RAM/SSD (`110/175` tokens cached on turn 2), and flushes per-turn `telemetry.jsonl` for Auto context compaction. ([Architecture & benchmarks](docs/MICROMLX.md))
 - **Long-horizon investigations:** In a 225K-line repository study, the updated agent completed the investigation in **3 of 3 runs**, where the baseline stalled in **2 of 2** (generated fixes still missed three upstream edge cases). ([Workload & limits](docs/RELEASE.md#v0011-pre-release-evidence-long-investigation-on-a-large-repository))
 
 ---

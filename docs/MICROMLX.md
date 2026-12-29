@@ -6,26 +6,27 @@ Mocal reserves a kernel-selected loopback listener for the lifetime of its engin
 
 Patch 0002 adds aggregate `thinking_tokens` and `longest_decode_step_ms` fields to local inference telemetry. The latter measures wall time between generated tokens including scheduling, backpressure and initial sampling. It cannot identify the cause of a pause by itself. No prompt or response text is recorded by these counters.
 
-Patch 0003 adds `expert_slots`, the per-layer expert residency when the request ended (0 for models without offload), so a slowdown can be compared with residency changes.
+Patch 0003 replaces microMLX's own expert pool with experts read in place from the model file (see "Experts in the macOS file cache"). Telemetry reports `expert_resident_bytes` out of `expert_bytes`, the experts macOS held in RAM when the request ended.
 
 The pinned engine switches thinking on or off. Low, High and Extra high additionally receive distinct effort guidance in the app prompt. The levels do not impose token budgets or guarantee a duration.
 
 ## Architecture
 
-- **MLX FFI bridge (`csrc/mlx_bridge.{h,cpp}`, `src/mlx.rs`):** Thin C ABI wrapping `mlx::core::array`, `quantized_matmul`, `gather_qmm`, `dequantize`, `conv1d`, `fast::rms_norm`, `fast::rope`, `fast::scaled_dot_product_attention`, `fast::gated_delta_update`, in-place unified-memory slot writes, and Metal cache control.
+- **MLX FFI bridge (`csrc/mlx_bridge.{h,cpp}`, `src/mlx.rs`):** Thin C ABI wrapping `mlx::core::array`, `quantized_matmul`, `gather_qmm`, `dequantize`, `conv1d`, `fast::rms_norm`, `fast::rope`, `fast::scaled_dot_product_attention`, `fast::gated_delta_update`, no-copy Metal buffers over mapped file pages, and Metal cache control.
 - **Qwen4 MoE (`src/qwen4.rs`):** Full `qwen4_moe` forward pass matching `mlx-lm`:
   - 4-stream HyperConnections (`hc_norm`, `h_pre`/`h_post`/`h_res`)
-  - Zero-RAM `pread` Per-Layer Embeddings (PLE) n-gram hash table lookups across sharded quantized tables + causal dilated `conv1d` + sigmoid-gated projection
+  - Per-Layer Embeddings (PLE) n-gram hash table lookups from the mapped file (missing pages read in parallel) across sharded quantized tables + causal dilated `conv1d` + sigmoid-gated projection
   - Hybrid layers: GatedDeltaNet linear attention (`mx::fast::gated_delta_update`) and FullAttention with Query-Shared Attention (QSA) + partial RoPE
   - Routed SwitchMLP (`256` experts, `top-8`) + shared expert
-- **Bounded MoE Expert Offload (`src/experts.rs`):** Per-layer LRFU slot pool (`32..256` slots). Immutable quantized weights (`weight`, `scales`, `biases`) are read directly from read-only SafeTensors shards via `pread` in bounded batches (`<= 16`) and written in-place into pre-allocated unified-memory Metal buffers (zero disk copies, zero GPU reallocation on cache miss).
+- **Experts in the macOS file cache (`src/experts.rs`, `src/align.rs`):** microMLX has no expert pool and no residency policy. The model file is mapped read-only and the GPU receives no-copy Metal buffers for just the experts the current tokens use. macOS keeps recently used experts in otherwise unused RAM and drops them when another application needs it; these pages are never written to swap. Missing pages are read by parallel threads into the file cache before the GPU starts, joined up to 1 MiB. Prefill chunks of 512 tokens or more also read the next layer's experts while the GPU works on the current one.
+  - A Metal buffer must start on a 16 KiB page, so on the first start `align_model` rewrites each SafeTensors shard with its tensors ordered by size alignment and the header padded to a page. The result is still a valid SafeTensors file, at most about 16 KiB larger. The new shard is synced, read back and compared before it replaces the original, one shard at a time; an interrupted run continues at the next start. This needs free disk space for one shard (about 5 GB) plus 1 GiB. Without it, or for a linked file, the original stays and experts are copied on use.
 - **Live Memory & Pressure Adaptation (`src/memory.rs`):**
   - Samples live macOS available headroom (`host_statistics64`), kernel VM pressure (`kern.memorystatus_vm_pressure_level`), and swap usage (`vm.swapusage`) with no installed-RAM tiers.
   - Admission check releases non-active caches before refusing with retryable HTTP `503` (`Retry-After: 5`) if `Hard` pressure persists.
-  - In-generation relief ladder (250 ms throttle): Metal cache flush -> RAM prefix eviction -> halve routed expert slots down to the 32-slot floor -> retryable `503` after 3 consecutive `Hard` samples.
-  - Idle relief (5 s idle) flushes the Metal cache and trims RAM prefix snapshots; demand-driven expert growth requires a 30 s cooldown and `>= 25%` step.
+  - In-generation relief ladder (250 ms throttle): Metal cache flush -> RAM prefix eviction -> retryable `503` after 3 consecutive `Hard` samples.
+  - Idle relief (5 s idle) flushes the Metal cache and trims RAM prefix snapshots. Prefill uses 4,096-token chunks when the experts do not fit in available RAM, so each is read from disk fewer times.
 - **RAM + Bounded SSD Prefix Cache (`src/kv_cache.rs`):** Snapshots attention KV + GatedDeltaNet recurrent + PLE states at the last `<|im_end|>` boundary in RAM and under `--ssd-cache-dir/chunks/` (LRU-evicted to `--ssd-max-gb`).
-- **Auto Context Compaction Telemetry (`src/server.rs`):** Serves OpenAI `/v1/chat/completions` (streaming & non-streaming, `usage`, `reasoning_content`, `tool_calls`), `/health` (`max_context_tokens`, `expert_slots`, `footprint_bytes`, `available_bytes`, `kernel_pressure`), `/v1/models`, and flushes per-turn `telemetry.jsonl` (`recomputed_tokens`, `prefill_ms`, `decode_tok_s`, `completion_tokens`, `cancelled`).
+- **Auto Context Compaction Telemetry (`src/server.rs`):** Serves OpenAI `/v1/chat/completions` (streaming & non-streaming, `usage`, `reasoning_content`, `tool_calls`), `/health` (`max_context_tokens`, `footprint_bytes`, `available_bytes`, `kernel_pressure`), `/v1/models`, and flushes per-turn `telemetry.jsonl` (`recomputed_tokens`, `prefill_ms`, `decode_tok_s`, `completion_tokens`, `cancelled`).
 
 ## Build & Unit Tests
 
@@ -38,6 +39,22 @@ MLX_DIR=/path/to/mlx-install MACOSX_DEPLOYMENT_TARGET=14.0 \
 ```
 
 ## Real-Model Verification (`Qwen4-35B-A3B-oQ3e-mtp`)
+
+### Experts in the file cache
+
+`Mac18,5` (Apple M6), 32 GiB RAM, macOS 27.2.1, AC power, Low Power Mode **on**, model on the internal SSD, live desktop session, one client, prompts of 3,489 and 3,243 tokens without a reusable prefix, 128 output tokens, temperature 0. Expert slots do not apply. Single runs, so small differences are noise.
+
+| Condition | Prefill tok/s | Decode tok/s | Total s | Experts in RAM | Engine footprint | Swap written |
+|---|---|---|---|---|---|---|
+| Model evicted from the file cache | 325 / 453 | 23.0 / 20.1 | 16.6 / 13.8 | 13.4 GiB | 3.2-3.3 GiB | 0 |
+| Model in the file cache | 402 / 482 | 24.8 / 19.8 | 14.1 / 13.6 | 13.4 GiB | 3.1-3.3 GiB | 0 |
+| 12 GiB competing memory load | 279 / 294 | 13.0 / 14.1 | 23.1 / 20.4 | 11.0-11.4 GiB | 3.2 GiB | 2.3 / 1.7 GiB (whole system) |
+
+- **Answers:** 28 of 32 exact-answer questions matched, including all 8 lookups in a long text. Three misses were wording or spelling; one was a wrong answer (a sorted list without its first number, correct with thinking on).
+- **Conversion:** a `kill -9` in the middle recovered at the next start.
+- **Not yet tested:** Macs with less than 32 GiB, macOS 14/15/26.
+
+### Earlier engine with expert slots
 
 - **Machine:** `Mac18,5` (Apple Silicon), 32 GiB RAM, `macOS 27.2.1` (`26B131`), AC power, Low Power Mode **on** (`pmset -g custom`: `lowpowermode 1`, `pmset -g ps`: AC Power).
 - **Competing load:** Live desktop session with ~4.0–6.5 GiB available headroom (`kernel_pressure` 1–2); single-client sequential turns.

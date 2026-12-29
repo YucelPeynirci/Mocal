@@ -96,7 +96,8 @@ final class Engine: ObservableObject {
             process = p
             // The reserved listener can accept a connection while the model is
             // loading. Bound elapsed time even when every health request times out.
-            let deadline = ContinuousClock.now + .seconds(300)
+            // The first start of a model also rewrites its files for in-place GPU reads.
+            let deadline = ContinuousClock.now + .seconds(1800)
             while ContinuousClock.now < deadline {
                 let responding = await healthy()
                 guard process === p else { return }

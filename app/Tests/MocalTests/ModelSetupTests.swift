@@ -47,6 +47,28 @@ final class ReadinessTests: XCTestCase {
         XCTAssertTrue(m.model.files.contains { $0.path == "config.json" })
         XCTAssertGreaterThan(m.model.totalBytes, 20 << 30)
     }
+
+    /// The engine rewrites weight files once; only their header size may change.
+    func testWeightsRewrittenByTheEngineStayInstalled() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let size: Int64 = 1 << 20
+        func installed(_ path: String, bytes: Int64) throws -> Bool {
+            let model = Manifest.Model(repo: "r/t", revision: "v", license: nil, min_working_set_gib: 0,
+                                       files: [.init(path: path, size: size, sha256: "")])
+            let dir = ModelDownloader.directory(of: model, in: root)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try Data(count: Int(bytes)).write(to: dir.appendingPathComponent(path))
+            let result = ModelDownloader.isInstalled(model, in: root)
+            XCTAssertEqual(ModelDownloader.remainingBytes(of: model, in: root), result ? 0 : size)
+            return result
+        }
+        XCTAssertTrue(try installed("a.safetensors", bytes: size))
+        XCTAssertTrue(try installed("a.safetensors", bytes: size + 16_384))
+        XCTAssertFalse(try installed("a.safetensors", bytes: size + 100_000))
+        XCTAssertFalse(try installed("a.safetensors", bytes: size / 2))
+        XCTAssertFalse(try installed("config.json", bytes: size + 1))
+    }
 }
 
 /// Needs tests/support/range_server.py on 127.0.0.1:18998 serving a directory with

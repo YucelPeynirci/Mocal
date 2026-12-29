@@ -835,6 +835,10 @@ struct SetupView: View {
             case .checking, .starting:
                 ProgressView()
                 Text(store.setup == .starting ? "Getting the assistant ready…" : "Checking…")
+                if store.setup == .starting {
+                    Text("The first start after a download or update can take a few minutes.")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
             case .needsConsent(let total, let remaining, let free):
                 let short = Readiness.diskShortfall(remaining: remaining, free: free)
                 heading("Download the AI model", icon: "arrow.down.to.line")
