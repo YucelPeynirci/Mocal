@@ -251,8 +251,20 @@ microMLX pinned to `555783d` with patches `0001-0003` (40/40 unit tests), ZeroSt
 
 Fixes slow generation in v0.0.34. On a Mac with an M5 Pro and 48 GB, a user saw generation fall from about 50 to about 20 tokens/s with free RAM, no disk reads and about 125% CPU. v0.0.34 made the CPU wait for the GPU in every layer even when all experts were in RAM. Patch `0004` removes that wait while RAM has room for them.
 
-microMLX pinned to `555783d` with patches `0001-0004` (40/40 unit tests). ZeroStack and MLX are the same builds as in v0.0.34. Swift tests: 76 run, 9 skipped, 0 failures. `audit-app.py` strict passes (`14.0`), `codesign --verify --deep --strict` passes, the update signature verifies with the bundled key, and install and reinstall pass in an empty home folder. `Mocal.zip` SHA-256 `768f5cc38ceca1e33e4d96ee0e1a9d2cc6c1e7fbfe66042a9ab968b1344d86f8`.
+It also fixes the findings of a security and UI review:
+
+- A lasting "allow" for a file no longer reaches files outside the project or inside `.git`, also through links. Each button names what it allows.
+- Approving one command outside the sandbox no longer takes later commands outside it. A lasting answer covers that exact command only.
+- The sandbox now also protects the Git settings of submodules and worktrees (`0014` in [ZeroStack](ZEROSTACK.md)).
+- The permission prompt for a file change shows the proposed text.
+- A lock left by an interrupted update no longer blocks later updates.
+- The engine refuses requests from web pages (`0005`) and waits longer before it reads the whole model again after repeated memory pressure (`0006`).
+- After compaction the engine drops the snapshot of the chat from before it, about 0.7 GB each time (`0007`). Summaries aim for a length that fits the window, so they take less time and leave more room (`0015` in [ZeroStack](ZEROSTACK.md)).
+
+microMLX pinned to `555783d` with patches `0001-0007` (42/42 unit tests). ZeroStack pinned to `fe51d38` with patches `0001-0015` (1,175 unit tests pass, 4 ignored; the scripted ACP tests, including the new `acp_permissions.py` in the real macOS sandbox, pass). MLX is the same build as in v0.0.34. Swift tests with the real agent: 77 run, 3 skipped, 0 failures. `audit-app.py` strict passes (`14.0`), `codesign --verify --deep --strict` passes, the update signature verifies with the bundled key, and install and reinstall pass in an empty home folder. `Mocal.zip` SHA-256 `8f0176ca0fcddd5f85eb8b74e66a46fcd9aaa87c750eb77f3d4d3d6c78b74fa0`.
 
 - **Machine & conditions:** `Mac18,5` (Apple M6, 32 GiB), macOS 27.2.1, AC power, Low Power Mode **on**, live desktop session, model on the internal SSD. Expert slots do not apply.
-- **Speed and memory pressure:** 34-39 tokens/s instead of 22-26. Details are in [microMLX](MICROMLX.md).
-- **Not tested:** the fix on the M5 Pro where the problem was seen, a full long coding session, and everything listed as not tested for v0.0.34.
+- **Speed and memory pressure:** 18-20 to 26-30 tokens/s with default chat settings on the otherwise idle Mac, and 22-26 to 34-39 tokens/s at temperature 0, where the engine also drafts tokens. Details are in [microMLX](MICROMLX.md).
+- **Long coding session:** passed with the packaged app in 83 minutes: six stages, a Stop and continue, a final review turn and five compactions at 26,000-28,000 tokens of context. The checks after every stage found no error, no tool call was lost and the saved plan and note were kept. Median decode speed was 26 tokens/s (24.6-26.8). The engine footprint was mostly 4-5.5 GB, with short peaks of 7-7.8 GB around some compactions, and did not grow over the session. Memory pressure stayed normal and nothing was swapped out. An earlier build passed the same six stages but ran out of its 90 minutes in a longer final turn; it showed the growing summaries and stale snapshots that `0015` and `0007` fix.
+- **Known limits:** the engine listens on loopback without a token, so another program running on the same Mac can use it. Some MLX evaluation errors are not reported to the caller.
+- **Not tested:** the fix on the M5 Pro where the problem was seen, and everything listed as not tested for v0.0.34.
