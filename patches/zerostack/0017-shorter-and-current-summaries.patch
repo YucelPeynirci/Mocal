@@ -1,0 +1,93 @@
+diff --git a/src/agent/prompt.rs b/src/agent/prompt.rs
+index 0172a67..f0f1c15 100644
+--- a/src/agent/prompt.rs
++++ b/src/agent/prompt.rs
+@@ -36,28 +36,28 @@ On failure rtk may print the path to a tee log with the full raw output — read
+ that file when you need the details. Never prefix commands with `rtk` yourself; \
+ rewriting is automatic.";
+ 
++// The rules come last: ahead of a long conversation the model followed them less and copied the
++// previous summary, including work that was already done.
+ pub const COMPACTION_PROMPT: &str = "\
+-You are a conversation summarizer for a coding session. Distill the following conversation into a concise summary.
++You are a conversation summarizer for a coding session. Below are the summary of the earlier work and the messages that came after it.
+ 
+-Focus on:
+-- The user's goal and what they are trying to accomplish
+-- Key decisions that were made and why
+-- What work has been completed
+-- What is currently in progress or blocked
+-- Files that were read or modified
+-- Important context needed to continue working seamlessly
+-
+-Previous summary (for iterative context):
++Summary of the earlier work:
++---
+ {previous_summary}
++---
+ 
+-Additional instructions: {instructions}
+-
+-Conversation to summarize:
++Messages after that summary:
+ ---
+ {conversation}
+ ---
+ 
+-Format the summary as structured text covering: Goal, Progress, Key Decisions, Next Steps, and Critical Context. Be concise but include all essential details.";
++Write one new summary that replaces the summary above and covers these messages too. Start from the current state of the work:
++- The messages are newer than the summary. Where they differ, the messages are right.
++- Work that the messages finished, fixed or answered is done. Do not list it as open.
++- Use each of these headings once, in this order: Goal, Progress, Key Decisions, Critical Context, Next Steps. State each fact once, under the heading where it helps most.
++- Include the files that were read or modified, and what is in progress or blocked.
++
++{instructions}";
+ 
+ #[cfg(feature = "memory")]
+ pub const MEMORY_TOOLS_PROMPT: &str = "
+diff --git a/src/extras/acp/compaction.rs b/src/extras/acp/compaction.rs
+index 755d410..efd75b9 100644
+--- a/src/extras/acp/compaction.rs
++++ b/src/extras/acp/compaction.rs
+@@ -153,8 +153,12 @@ impl AgentHook for LiveCompaction {
+             let mut kept = summarize_message(event.prompt).estimated_tokens;
+             let mut cut = event.history.len();
+             while cut > progress.cut && kept < self.keep_recent {
++                let next = summarize_message(&event.history[cut - 1]).estimated_tokens;
++                if overshoots(kept, next, self.keep_recent) {
++                    break;
++                }
+                 cut -= 1;
+-                kept += summarize_message(&event.history[cut]).estimated_tokens;
++                kept += next;
+             }
+             // The next prompt can be a tool result. Keep its call and never
+             // leave an orphan result at the beginning of the retained suffix.
+@@ -312,6 +316,12 @@ pub(super) fn summarize_message(message: &Message) -> SessionMessage {
+     }
+ }
+ 
++/// Whether one more message takes the kept part well past its size although enough is kept already.
++/// A single large file read could otherwise use up most of the room a compaction makes.
++fn overshoots(kept: u64, next: u64, keep_recent: u64) -> bool {
++    kept >= keep_recent / 2 && kept + next > keep_recent + keep_recent / 4
++}
++
+ fn shrinks(previous: u64, removed: u64, replacement: u64) -> bool {
+     replacement < previous.saturating_add(removed)
+ }
+@@ -323,6 +333,14 @@ fn rolling_merge_accounts_for_previous_recap() {
+     assert!(!shrinks(8000, 4000, 12000));
+ }
+ 
++#[cfg(test)]
++#[test]
++fn a_large_message_does_not_use_up_the_room_a_compaction_makes() {
++    assert!(overshoots(5000, 6000, 8000));
++    assert!(!overshoots(5000, 5000, 8000)); // a little more is fine
++    assert!(!overshoots(1000, 20_000, 8000)); // too little kept so far
++}
++
+ #[cfg(test)]
+ #[test]
+ fn summary_length_follows_the_window() {

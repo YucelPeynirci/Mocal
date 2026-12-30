@@ -1,0 +1,74 @@
+diff --git a/src/server.rs b/src/server.rs
+index 67dec12..e818f67 100644
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -1426,14 +1426,14 @@ fn handle_job(
+         }
+     };
+ 
+-    let use_mtp = temperature <= 1e-4
+-        && presence_penalty <= 1e-4
+-        && max_new >= 4
++    let use_mtp = max_new >= 4
+         && matches!(model, EngineModel::Qwen4(q) if q.has_mtp());
+     let mut mtp_cache = crate::kv_cache::AttentionCache::new();
+     let mut mtp_pending_h: Vec<Array> = Vec::new();
+     let mut mtp_pending_ids: Vec<i32> = Vec::new();
+     let mut pending_verified_tok: Option<i32> = None;
++    // The token chosen instead of a rejected draft. Choosing again would favor the draft.
++    let mut chosen_tok: Option<i32> = None;
+     let mut last_h: Option<Array> = match model {
+         EngineModel::Qwen4(q) if use_mtp => q.last_hidden.take(),
+         _ => None,
+@@ -1464,7 +1464,7 @@ fn handle_job(
+         // Single fused GPU evaluation: `logits` is still lazy from the previous
+         // `model.forward()`, so `argmax` / top-K executes in the same eval roundtrip.
+         let came_from_pending = pending_verified_tok.is_some();
+-        let mut next_id = if let Some(tok) = pending_verified_tok.take() {
++        let mut next_id = if let Some(tok) = pending_verified_tok.take().or_else(|| chosen_tok.take()) {
+             tok
+         } else {
+             let logits_1d = logits.reshape(&[model.vocab_size() as i32]);
+@@ -1489,6 +1489,8 @@ fn handle_job(
+             && tokenizer.has_think_tokens
+             && next_id as u32 != tokenizer.think_end_id
+             && think_looping
++            // The model has already read an accepted draft; end the loop at the next token.
++            && !came_from_pending
+         {
+             next_id = tokenizer.think_end_id as i32;
+             think_closed_by_loop = true;
+@@ -1598,7 +1600,8 @@ fn handle_job(
+             continue;
+         }
+ 
+-        // Next decode step: use lossless 1-step MTP speculative decode for greedy Qwen4.
++        // Next decode step: draft one token with MTP and verify both in one pass. The next token is
++        // chosen from the model's own logits as always; the draft only counts when it is that token.
+         if use_mtp && completion_tokens + 1 < max_new {
+             if let (EngineModel::Qwen4(qwen), Some(h_cur)) = (&mut *model, last_h.take()) {
+                 mtp_pending_h.push(h_cur);
+@@ -1624,7 +1627,14 @@ fn handle_job(
+                             let vocab = qwen.config.vocab_size as i32;
+                             let wide_d = (qwen.config.hc_count * qwen.config.hidden_size) as i32;
+                             let l0 = logits_2.slice(&[0, 0, 0], &[1, 1, vocab]);
+-                            let verified_tok = l0.reshape(&[vocab]).argmax(-1).item_i32();
++                            let verified_tok = sample_token(
++                                &l0.reshape(&[vocab]),
++                                temperature,
++                                top_p,
++                                top_k,
++                                presence_penalty,
++                                &recent_tokens,
++                            );
+                             if verified_tok == draft_id {
+                                 // ACCEPT: both `next_id` and `draft_id` verified in one pass!
+                                 pending_verified_tok = Some(draft_id);
+@@ -1635,6 +1645,7 @@ fn handle_job(
+                             } else {
+                                 // REJECT: O(1) rollback, zero recompute, emit exact `verified_tok`.
+                                 rollback.apply(&mut cache);
++                                chosen_tok = Some(verified_tok);
+                                 logits = l0;
+                                 last_h = Some(h_2.slice(&[0, 0, 0], &[1, 1, wide_d]));
+                             }
