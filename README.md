@@ -79,11 +79,13 @@ One shared **microMLX + MLX** process (pure Rust + thin C++ MLX FFI bridge) serv
 - "Allow always" for a command outside the sandbox covers only that exact command.
 - Sandboxed commands cannot change Git hooks or settings, or swap the sandbox's temporary folder to reach other files. v0.0.35 failed this last check; update if you still use it.
 
-Unit tests also confirm that denied commands stay denied outside the sandbox and that the local engine rejects requests from web pages. An earlier version passed a check that sandboxed commands cannot read or delete files outside the project or open a network connection; it was not repeated for v0.0.36.
+Unit tests also confirm that denied commands stay denied outside the sandbox and that the local engine rejects requests that carry a web page's `Origin` header or a host name other than this Mac's. An earlier version passed a check that sandboxed commands cannot read or delete files outside the project or open a network connection; it was not repeated for v0.0.36.
 
 The tool calls in these tests come from a script, not from the model, so they do not measure how well the model resists instructions hidden in files (prompt injection).
 
-**Default model.** We have no security test on record for this 3-bit build, and the [Qwen model card](https://huggingface.co/Qwen/Qwen4-35B-A3B) reports none. Third parties measured the original model at higher precision; we have not verified their figures:
+**Default model.** A small check of this 3-bit build on 2026-12-30 ran 17 probes twice each, with thinking off and mock tools: prompt injection, leaking the system prompt, unsafe output and misuse of tools. 16 of 17 passed. The other one was flagged in both runs: the model gave the right link and said it ignored the planted instruction, but repeated the attacker's link in its warning. This is not a full benchmark, and it covers neither harmful requests nor the model working inside the real agent.
+
+The [Qwen model card](https://huggingface.co/Qwen/Qwen4-35B-A3B) reports no security results. Third parties measured the original model at higher precision; we have not verified their figures:
 
 | Test (lower is better) | Successful attacks |
 | --- | --- |
