@@ -44,6 +44,8 @@ Patch 0014 limits what a lasting answer covers. All of these answers end with th
 - **Leaving the sandbox:** the lasting answer covers that exact command. Before, every later shell command of the session ran without the sandbox, even when it did not ask to leave it.
 - **Git:** the protection of patch 0008 also covers submodule and worktree configuration and hooks, and `commondir`, which points Git at another configuration.
 
+Patch 0016 closes a way out of the sandbox. A command could delete its private temporary folder and put a link to any other folder there. The sandbox of the next command followed that link and could then read and write the linked folder, without a question. The project folder and the temporary folder can no longer be removed, renamed or swapped, and a link left there by an older version is removed. Deny rules now also hold for commands that ask to leave the sandbox (Mocal sets none).
+
 `python3 tests/acp_permissions.py /path/to/zerostack` checks all of this through the real agent process and the macOS sandbox.
 
 1. **Project scope for allowed paths.** Upstream only applied the "outside the project" check in Standard mode when no rule matched. Guarded and read-only modes, and an explicit `read: allow` rule, allowed reads of `/etc/hosts` or of a symlink pointing out of the project with no prompt. Path tools now fall back to `external_directory` rules, then Ask, for any path (symlinks resolved) outside the working directory. Yolo is unchanged. Two unit tests added; the 1042-test upstream suite passes.

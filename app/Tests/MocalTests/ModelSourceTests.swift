@@ -139,6 +139,18 @@ final class ModelSourceTests: XCTestCase {
         XCTAssertEqual(added.map(\.directoryName), [model.directoryName])
         XCTAssertEqual(ModelLibrary.load(in: modelsDir).map(\.directoryName), [model.directoryName])
 
+        // An edited library cannot point "Delete" at a folder outside the models.
+        let outside = Manifest.Model(repo: "a/b", revision: "x/../../victim", license: nil, min_working_set_gib: 6,
+                                     files: model.files, experimental: true)
+        let victim = root.appendingPathComponent("victim", isDirectory: true)
+        for dir in [victim, modelsDir.appendingPathComponent("experiment-a@b@x", isDirectory: true)] {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        try Data("test".utf8).write(to: victim.appendingPathComponent("config.json"))
+        XCTAssertTrue(ModelDownloader.isInstalled(outside, in: modelsDir))
+        try ModelLibrary.save([model, outside], in: modelsDir)
+        XCTAssertEqual(ModelLibrary.load(in: modelsDir).map(\.directoryName), [model.directoryName])
+
         let afterRemove = try ModelLibrary.remove(model, in: modelsDir, supportRoot: root)
         XCTAssertTrue(afterRemove.isEmpty)
         XCTAssertFalse(FileManager.default.fileExists(atPath: modelDir.path))

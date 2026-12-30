@@ -74,7 +74,10 @@ enum ModelLibrary {
         let url = modelsRoot.appendingPathComponent(filename)
         guard let data = try? Data(contentsOf: url),
               let models = try? JSONDecoder().decode([Manifest.Model].self, from: data) else { return [] }
-        return models.filter { $0.experimental == true && ModelDownloader.isInstalled($0, in: modelsRoot) }
+        // The name becomes a folder that "Delete" removes, so it must stay a single path component.
+        return models.filter {
+            $0.experimental == true && !$0.directoryName.contains("/") && ModelDownloader.isInstalled($0, in: modelsRoot)
+        }
     }
 
     static func save(_ models: [Manifest.Model], in modelsRoot: URL) throws {

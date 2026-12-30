@@ -51,6 +51,9 @@ def main(binary):
             (bash("echo ../evil > .git/commondir"), False, None),
             (bash("git add tracked.txt && git -c user.name=t -c user.email=t@localhost commit -qm t"
                   " && git branch a/b && git branch -d a/b && echo committed > done.txt"), False, None),
+            # The temporary folder cannot be swapped for a link that widens the next command's sandbox.
+            (bash(f'rm -rf "$TMPDIR"; mv "$TMPDIR" gone; ln -s {root} "$TMPDIR"; true'), False, None),
+            (bash('touch "$TMPDIR/left-4"; mktemp && echo ok > temp.txt'), False, None),
         ]
         lasting = {0, 6, 7}   # answered with "allow always"; every other question is refused
         asked, step = {}, [0]
@@ -128,7 +131,7 @@ api_style = "completions"
         for index, (call, asks, label) in enumerate(steps):
             assert (index in asked) == asks, (call, "asked" if index in asked else "not asked")
             assert asked.get(index) == label, (call, asked.get(index))
-        for path in ("README.md", "src/new.txt", "inside.txt", "done.txt"):
+        for path in ("README.md", "src/new.txt", "inside.txt", "done.txt", "temp.txt"):
             assert (project / path).exists(), path
         assert sorted(p.name for p in root.iterdir()) == ["config", "data", "left-1", "project"]
         assert (module / "config").read_text() == "[core]\n"

@@ -1,0 +1,97 @@
+diff --git a/src/agent/tools/bash.rs b/src/agent/tools/bash.rs
+index 05430cc..8c8e99c 100644
+--- a/src/agent/tools/bash.rs
++++ b/src/agent/tools/bash.rs
+@@ -1097,6 +1097,17 @@ impl Tool for BashTool {
+         // prompts too. A command that does not ask to leave stays sandboxed.
+         let left_sandbox = args.outside_sandbox;
+         if left_sandbox {
++            // Deny rules hold there too, so the user is not even asked.
++            if let Some(perm) = &self.permission {
++                let mut guard = perm.lock().unwrap_or_else(|e| e.into_inner());
++                for check in &checks {
++                    if let CheckResult::Denied(reason) =
++                        decide_bash_check(&mut guard, &check.key, check.force, &check.write_targets)
++                    {
++                        return Err(ToolError::Msg(format!("Permission denied: {reason}")));
++                    }
++                }
++            }
+             ask_outside_sandbox(
+                 &self.permission,
+                 &self.ask_tx,
+diff --git a/src/sandbox.rs b/src/sandbox.rs
+index 573c3f6..38cab03 100644
+--- a/src/sandbox.rs
++++ b/src/sandbox.rs
+@@ -540,6 +540,8 @@ impl Sandbox {
+     (regex #"/[.][gG][iI][tT]/([mM][oO][dD][uU][lL][eE][sS]|[wW][oO][rR][kK][tT][rR][eE][eE][sS])/(.*/)?([cC][oO][nN][fF][iI][gG]([.][wW][oO][rR][kK][tT][rR][eE][eE])?|[hH][oO][oO][kK][sS](/.*)?)$"))
+ (deny file-write-unlink (require-all (vnode-type DIRECTORY)
+     (regex #"/[.][gG][iI][tT]/([mM][oO][dD][uU][lL][eE][sS]|[wW][oO][rR][kK][tT][rR][eE][eE][sS])(/.*)?$")))
++; A command must not swap its own root folders for links: the next sandbox would follow them.
++(deny file-write-unlink (literal (param "PROJECT")) (literal (param "TMPD")))
+ "#;
+         let cwd = std::env::current_dir()?.canonicalize()?;
+         if cwd.parent().is_none() || dirs::home_dir()
+@@ -580,6 +582,10 @@ impl Sandbox {
+             let dir = crate::session::storage::data_dir()
+                 .join("tool-tmp")
+                 .join(format!("{:016x}", workspace.finish()));
++            // Older versions let a command replace this folder with a link; never follow one.
++            if std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_symlink()) {
++                std::fs::remove_file(&dir)?;
++            }
+             std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+             dir.canonicalize()?
+         };
+diff --git a/src/tests/bash_tests.rs b/src/tests/bash_tests.rs
+index 526d8bb..30e3224 100644
+--- a/src/tests/bash_tests.rs
++++ b/src/tests/bash_tests.rs
+@@ -749,6 +749,46 @@ async fn outside_sandbox_without_a_way_to_ask_is_refused_and_does_not_run() {
+     assert!(!marker.exists());
+ }
+ 
++#[tokio::test]
++async fn deny_rules_hold_outside_the_sandbox_and_nobody_is_asked() {
++    let configs = PermissionConfigs {
++        glob: PermissionConfig {
++            deny_entries: Some([("bash".to_string(), vec!["touch **".to_string()])].into()),
++            ..PermissionConfig::default()
++        },
++        ..Default::default()
++    };
++    let permission: PermCheck = Arc::new(Mutex::new(PermissionChecker::new(
++        &configs,
++        SecurityMode::Guarded,
++        Some(std::path::PathBuf::from("/home/user/project")),
++        None,
++    )));
++    let (tx, mut rx) = tokio::sync::mpsc::channel::<crate::permission::ask::AskRequest>(1);
++    let tool = BashTool::new(
++        Some(permission),
++        Some(tx),
++        Sandbox::new(false, "bwrap"),
++        None,
++        #[cfg(feature = "rtk")]
++        None,
++    );
++    let err = tool
++        .call(
++            &mut rig::tool::ToolContext::new(),
++            BashArgs {
++                command: "true && touch /nonexistent/zs-denied".to_string(),
++                timeout: None,
++                outside_sandbox: true,
++                reason: Some("needs its own cache".to_string()),
++            },
++        )
++        .await
++        .unwrap_err();
++    assert!(err.to_string().contains("Permission denied: "), "{err}");
++    assert!(rx.try_recv().is_err());
++}
++
+ #[tokio::test]
+ async fn allowing_a_command_outside_the_sandbox_covers_only_that_command() {
+     let permission: PermCheck = Arc::new(Mutex::new(checker(SecurityMode::Guarded)));
