@@ -76,5 +76,23 @@ final class MarkdownRenderTests: XCTestCase {
         let bold = s.attribute(.font, at: 12, effectiveRange: nil) as? NSFont
         XCTAssertTrue(bold?.fontDescriptor.symbolicTraits.contains(.bold) ?? false)
     }
+    @MainActor
+    func testGrowingReplyLooksTheSameAsOneShownAtOnce() {
+        func view() -> WrappingTextView {
+            let v = WrappingTextView(usingTextLayoutManager: false)
+            v.textContainer?.widthTracksTextView = false
+            return v
+        }
+        let full = "Title 👩‍💻\n===\n\nHello **bold 日本** `x`.\n\n- one\n- two\n  - three\n\n```swift\nlet a = 1\n\nlet b = 2\n```\n\n| a | b |\n|---|---|\n| 1 | long cell |\n\n> quote 🎉\n\n[ok](https://example.com) end"
+        let growing = view(), replaced = view()   // `replaced` gets the whole text every time
+        for text in (0...full.count).map({ String(full.prefix($0)) }) + [String(full.prefix(40)), "other", "", full] {
+            let rendered = Markdown.attributed(text, live: true)
+            XCTAssertEqual(rendered, Markdown.attributed(text), "live and finished replies render alike")
+            growing.show(rendered)
+            replaced.textStorage?.setAttributedString(rendered)
+            XCTAssertEqual(growing.height(for: 300), replaced.height(for: 300), text)
+            XCTAssertEqual(growing.textStorage, replaced.textStorage, text)
+        }
+    }
     func testEmptyReplyIsEmpty() { XCTAssertEqual(Markdown.attributed("").length, 0) }
 }

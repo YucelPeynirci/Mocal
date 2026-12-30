@@ -71,6 +71,16 @@ final class UXTests: XCTestCase {
         XCTAssertEqual(rate2 ?? 0, 1_300_000, accuracy: 1_000)
     }
 
+    func testDownloadProgressIsShownAboutTenTimesASecond() {
+        let meter = TransferMeter()
+        let t0 = Date(timeIntervalSince1970: 1000)
+        let shown = (0..<1_000).filter { meter.shouldShow(delta: 1, now: t0.addingTimeInterval(Double($0) / 1_000)) }.count
+        XCTAssertTrue((9...10).contains(shown), "\(shown) updates in one second")
+        XCTAssertTrue(meter.shouldShow(delta: -5, now: t0.addingTimeInterval(1)), "a correction is never held back")
+        XCTAssertFalse(meter.shouldShow(delta: 1, now: t0.addingTimeInterval(1.05)))
+        XCTAssertTrue(meter.shouldShow(delta: 1, now: t0), "a clock set back must not freeze the progress")
+    }
+
     func testContextLabelWithChoice() {
         XCTAssertEqual(contextLabel(nil, choice: .auto), "Context: Auto")
         XCTAssertEqual(contextLabel(nil, choice: .maximum), "Context: Max")

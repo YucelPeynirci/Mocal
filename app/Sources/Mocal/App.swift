@@ -478,6 +478,7 @@ final class Store: ObservableObject {
         downloader.onBytes = { n in
             let done = received.add(n)
             let rate = meter.record(delta: n)
+            guard meter.shouldShow(delta: n) || rate != nil else { return }
             Task { @MainActor in
                 switch self.optionalDownload {
                 case .downloading, .verifying:
@@ -559,6 +560,7 @@ final class Store: ObservableObject {
         downloader.onBytes = { n in
             let done = received.add(n)
             let rate = meter.record(delta: n)
+            guard meter.shouldShow(delta: n) || rate != nil else { return }
             Task { @MainActor in
                 self.setup = Setup.afterBytes(self.setup, received: base + done, total: m.totalBytes)
                 if let rate { self.downloadRateBytesPerSec = rate }
@@ -809,6 +811,16 @@ final class TransferMeter: @unchecked Sendable {
     private var lastSample = Date()
     private var windowBytes: Int64 = 0
     private var ewma: Double?
+    private var lastShown: Date?
+
+    /// Data arrives hundreds of times a second; the screen needs about ten updates.
+    /// Corrections always pass. The caller's byte count is exact either way.
+    func shouldShow(delta: Int64, now: Date = Date()) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        if delta > 0, let lastShown, (0..<0.1).contains(now.timeIntervalSince(lastShown)) { return false }
+        lastShown = now
+        return true
+    }
 
     func record(delta: Int64, now: Date = Date()) -> Double? {
         lock.lock(); defer { lock.unlock() }

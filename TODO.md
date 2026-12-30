@@ -21,7 +21,7 @@
 - [ ] Audit dependencies, model licenses, source distribution obligations and repository privacy before release. _Status: locked arm64 crate inventory and repository privacy scan recorded. Complete native and Rust component license texts and notices plus corresponding source before distributing binaries._
 - [ ] Verify the release installer's signature in the one-command install before running it.
 - [ ] Tighten the checks on model folder names in the saved model list and on web requests to the local engine (defense in depth).
-- [ ] Profile two UI costs in an optimized build before changing them: Markdown re-rendering and its caches while a long reply streams, and main-thread updates for every received chunk during model downloads.
+- [ ] Very long replies: each refresh while writing still parses the whole reply (about 20 ms at 32,000 characters, 5.5 ms at 8,000). Parse only the unfinished part if this is noticeable in use.
 
 ## Resource policy
 

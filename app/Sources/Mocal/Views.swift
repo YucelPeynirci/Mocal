@@ -569,7 +569,7 @@ struct ItemView: View {
                         }
                     }
                 }
-                SelectableText(text: Markdown.attributed(item.text))
+                SelectableText(text: Markdown.attributed(item.text, live: live))
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
         case .notice:

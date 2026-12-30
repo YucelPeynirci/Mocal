@@ -133,7 +133,9 @@ extension Markdown {
 
     /// The whole reply as one attributed string, so a single text view can select and copy
     /// across paragraphs, lists, code and tables.
-    static func attributed(_ source: String) -> NSAttributedString {
+    /// A reply still being written changes many times a second; those versions are not kept.
+    static func attributed(_ source: String, live: Bool = false) -> NSAttributedString {
+        if live { return render(parse(source)) }
         if let hit = attributedCache.object(forKey: source as NSString) { return hit }
         let result = render(blocks(source))
         attributedCache.setObject(result, forKey: source as NSString)
@@ -250,9 +252,7 @@ struct SelectableText: NSViewRepresentable {
     }
 
     func updateNSView(_ view: WrappingTextView, context: Context) {
-        guard !(view.textStorage?.isEqual(to: text) ?? false) else { return }
-        view.textStorage?.setAttributedString(text)
-        view.invalidateIntrinsicContentSize()
+        view.show(text)
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: WrappingTextView, context: Context) -> CGSize? {
@@ -262,6 +262,42 @@ struct SelectableText: NSViewRepresentable {
 }
 
 final class WrappingTextView: NSTextView {
+    /// The text as given; the storage itself may substitute fonts.
+    private var shown = NSAttributedString()
+
+    /// Replaces only the paragraphs from the first difference on, so a growing reply
+    /// does not lay out everything above it again.
+    func show(_ text: NSAttributedString) {
+        guard let storage = textStorage else { return }
+        let same = Self.commonPrefix(shown, text)
+        guard same < shown.length || same < text.length else { return }
+        let start = (text.string as NSString).paragraphRange(for: NSRange(location: same, length: 0)).location
+        storage.replaceCharacters(in: NSRange(location: start, length: storage.length - start),
+                                  with: text.attributedSubstring(from: NSRange(location: start, length: text.length - start)))
+        shown = text
+        invalidateIntrinsicContentSize()
+    }
+
+    /// UTF-16 length of the shared beginning with equal characters and attributes.
+    private static func commonPrefix(_ a: NSAttributedString, _ b: NSAttributedString) -> Int {
+        let limit = min(a.length, b.length)
+        let x = a.string as NSString, y = b.string as NSString
+        var i = 0
+        while i < limit {
+            var ra = NSRange(), rb = NSRange()
+            guard (a.attributes(at: i, effectiveRange: &ra) as NSDictionary)
+                .isEqual(to: b.attributes(at: i, effectiveRange: &rb)) else { return i }
+            let end = min(NSMaxRange(ra), NSMaxRange(rb), limit)
+            let run = NSRange(location: i, length: end - i)
+            if x.substring(with: run) != y.substring(with: run) {
+                while i < end, x.character(at: i) == y.character(at: i) { i += 1 }
+                return i
+            }
+            i = end
+        }
+        return limit
+    }
+
     func height(for width: CGFloat) -> CGFloat {
         guard let container = textContainer, let layout = layoutManager else { return 0 }
         container.containerSize = NSSize(width: width, height: .greatestFiniteMagnitude)
