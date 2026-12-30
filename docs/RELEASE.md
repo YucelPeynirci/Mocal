@@ -287,3 +287,17 @@ microMLX is the same binary as in v0.0.35 (`555783d`, patches `0001-0007`). Zero
 - **Dropped:** drafting with normal sampling in the engine. A long run with it had three answers that only thought until the output limit, and slower decoding (see [microMLX](MICROMLX.md)).
 - **Known limits:** reasoning levels guide the model but set no token limit, so long thinking can still happen. The engine listens on loopback without a token, so another program running on the same Mac can use it. Some MLX evaluation errors are not reported to the caller.
 - **Not tested:** Auto under real memory pressure, contexts above 72,000 tokens in a coding session, an in-app update between two signed releases, a clean non-admin Mac, Macs with less than 32 GiB, macOS 14/15/26, and the speed fix of v0.0.35 on the M5 Pro.
+
+## v0.0.37 pre-release evidence
+
+Less work on the main thread while a reply is written and while a model downloads. Only the Swift app changed.
+
+- **Download progress:** the screen is updated about ten times a second instead of once per received chunk. Main-thread load with simulated updates: 63-74% before (1,000-3,000 chunks/s), 4-5% after (600-3,000 chunks/s). A real transfer delivered 592 chunks/s at 22 MB/s.
+- **Replies being written:** earlier versions of an unfinished reply are no longer kept, and only the changed paragraphs are laid out again. Over 200 refreshes at about 8,000 / 32,000 characters: median 9.0 to 6.3 ms / 32 to 22 ms per refresh, memory growth 54 to 1 MB / 205 to 3 MB.
+- **Long runs of tool calls and thoughts:** grouping 2,048 consecutive entries takes 0.02 ms instead of 14.6 ms.
+- **Starting a download:** model files are checked once per attempt instead of twice.
+
+These are isolated measurements of the optimized app code, not of a whole session. microMLX, ZeroStack, MLX and the model manifest in the package are byte-identical to v0.0.36. Swift tests with the packaged agent: 80 run, 1 skipped, 0 failures; the skipped real-model test passes separately with the packaged engine (two starts, replies and stops). `audit-app.py` strict passes (`14.0`), `codesign --verify --deep --strict` passes, the update signature verifies with the bundled key, install and reinstall pass in an empty home folder, and the packaged app stays open when started with an empty home folder. `Mocal.zip` SHA-256 `0c80bde256a01ebac575ff442d22384b850f8a0346406c61ec2430c641e1fcca`.
+
+- **Machine & conditions:** `Mac18,5` (Apple M6, 32 GiB), macOS 27.2.1, AC power, Low Power Mode **on**, live desktop session, load average 2-3.5, another local model server running (its activity unknown). Expert slots do not apply.
+- **Not tested:** a long chat or a full model download in the packaged app, an in-app update between two signed releases, a clean non-admin Mac, Macs with less than 32 GiB and macOS 14/15/26.
