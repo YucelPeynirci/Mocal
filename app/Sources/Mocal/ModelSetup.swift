@@ -220,7 +220,11 @@ final class ModelDownloader: NSObject, URLSessionDataDelegate, @unchecked Sendab
     /// Bytes still to transfer: files not yet verified, minus what `.part` files already hold.
     static func remainingBytes(of model: Manifest.Model, in root: URL) -> Int64 {
         let dir = directory(of: model, in: root)
-        return model.files.filter { !isComplete($0, in: dir) }.reduce(Int64(0)) { sum, f in
+        return remainingBytes(ofMissing: model.files.filter { !isComplete($0, in: dir) }, in: dir)
+    }
+
+    private static func remainingBytes(ofMissing files: [Manifest.File], in dir: URL) -> Int64 {
+        files.reduce(Int64(0)) { sum, f in
             let part = dir.appendingPathComponent(f.path).appendingPathExtension("part")
             let have = (try? FileManager.default.attributesOfItem(atPath: part.path)[.size] as? Int64) ?? 0
             return sum + f.size - min(have, f.size)
@@ -239,7 +243,7 @@ final class ModelDownloader: NSObject, URLSessionDataDelegate, @unchecked Sendab
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
         let missing = model.files.filter { !Self.isComplete($0, in: dir) }
-        let needed = Self.remainingBytes(of: model, in: root)
+        let needed = Self.remainingBytes(ofMissing: missing, in: dir)
         let free = Self.free(at: dir)
         let shortfall = Readiness.diskShortfall(remaining: needed, free: free)
         if shortfall > 0 { throw ModelSetupError.insufficientDisk(needed: shortfall, free: free) }

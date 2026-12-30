@@ -587,20 +587,21 @@ struct ActivityView: View {
     let open: Bool
     let toggle: (UUID) -> Void
     var body: some View {
+        let summary = group.summary(live: live)
         VStack(alignment: .leading, spacing: 6) {
             Button { toggle(group.id) } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "chevron.right").rotationEffect(.degrees(open ? 90 : 0)).font(.caption2.bold())
                     if live { ProgressView().controlSize(.small) }
                     else { Image(systemName: "checkmark.circle").foregroundStyle(Color.secondary) }
-                    Text(group.summary(live: live)).lineLimit(1).truncationMode(.middle)
+                    Text(summary).lineLimit(1).truncationMode(.middle)
                         .foregroundStyle(Color.secondary)
                     Spacer(minLength: 0)
                 }
                 .font(.callout).contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(group.summary(live: live))
+            .accessibilityLabel(summary)
             .accessibilityValue(open ? "expanded" : "collapsed")
             .accessibilityHint(open ? "Hides the details" : "Shows each action and its output")
             if open {

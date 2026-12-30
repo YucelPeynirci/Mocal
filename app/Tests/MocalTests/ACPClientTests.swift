@@ -295,6 +295,17 @@ final class ActivityGroupingTests: XCTestCase {
         XCTAssertEqual(first.tools.map(\.output), ["out-1", "out-2"], "details stay reachable")
     }
 
+    func testFoldingHandlesEmptyMixedAndLongRuns() {
+        XCTAssertEqual(chatRows([]), [])
+        let text = ChatItem(kind: .assistant, text: "hi"), notice = ChatItem(kind: .notice, text: "n")
+        XCTAssertEqual(chatRows([text, notice]), [.item(text), .item(notice)], "no empty group between texts")
+        let long = (0..<2_048).map { $0 % 2 == 0 ? ChatItem(kind: .thought, text: "t\($0)") : tool("\($0)", "completed") }
+        XCTAssertEqual(chatRows(long), [.activity(ActivityGroup(entries: long))], "a run at the end is kept")
+        XCTAssertEqual(chatRows(long + [text] + [long[1]]),
+                       [.activity(ActivityGroup(entries: long)), .item(text), .activity(ActivityGroup(entries: [long[1]]))])
+        XCTAssertEqual(chatRows(long).first?.id, long[0].id, "the row keeps the id of its first entry")
+    }
+
     func testSummariesStateCountsFailuresAndLiveWork() {
         let done = ActivityGroup(entries: (1...6).map { tool("\($0)", "completed") })
         XCTAssertEqual(done.summary(live: false), "Completed 6 actions")

@@ -90,19 +90,22 @@ enum ChatRow: Identifiable, Equatable {
 /// the assistant ends a run, so chronological order is kept.
 func chatRows(_ items: [ChatItem]) -> [ChatRow] {
     var rows: [ChatRow] = []
+    var run: [ChatItem] = []   // kept outside `rows`, so appending never copies the group
+    func endRun() {
+        guard !run.isEmpty else { return }
+        rows.append(.activity(ActivityGroup(entries: run)))
+        run = []
+    }
     for item in items {
         switch item.kind {
         case .tool, .thought:
-            if case .activity(var g)? = rows.last {
-                g.entries.append(item)
-                rows[rows.count - 1] = .activity(g)
-            } else {
-                rows.append(.activity(ActivityGroup(entries: [item])))
-            }
+            run.append(item)
         default:
+            endRun()
             rows.append(.item(item))
         }
     }
+    endRun()
     return rows
 }
 
