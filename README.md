@@ -46,7 +46,7 @@ Launch **Mocal** from `~/Applications/Mocal.app` (or run `open ~/Applications/Mo
 
 ### Adaptive memory, context & SSD cache
 - **Live memory adaptation:** Instead of fixed RAM tiers or silently downgrading quantization, **microMLX** on MLX reads the model's experts directly from the model file. macOS keeps recently used experts in otherwise unused RAM and takes that RAM back when other apps need it, without writing them to swap.
-- **Auto context compaction:** Context defaults to **Auto** (with `32K`–`512K` and `Maximum` options). Auto shortens the history early only when rereading it has cost more time than compacting would.
+- **Auto context compaction:** Context defaults to **Auto** (with `32K`–`512K` and `Maximum` options). Auto shortens a long history early only when rereading it has cost more time than compacting would, or when macOS runs short of memory. The agent can read files again afterwards.
 - **Configurable SSD KV cache:** Reusable prompt prefixes are cached on SSD so long chats stay responsive. Adjust the cache limit (default **20 GiB**), inspect live usage, or clear the cache in **Settings → Cache & Storage**.
 
 ---

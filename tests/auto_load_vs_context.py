@@ -21,8 +21,8 @@ enable-context7-mcp = false
 enable-grepapp-mcp = false
 compact_enabled = true
 compact_on_slowdown = true
+mid_turn_compact_threshold = 0.80
 context_window = 1048576
-keep_recent_tokens = 6000
 [custom_providers.local]
 provider_type = "openai"
 base_url = "http://127.0.0.1:{port}/v1"
