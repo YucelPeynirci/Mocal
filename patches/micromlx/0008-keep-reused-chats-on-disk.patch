@@ -1,0 +1,709 @@
+--- a/src/kv_cache.rs
++++ b/src/kv_cache.rs
+@@ -5,6 +5,7 @@ use std::collections::VecDeque;
+ use std::fs::{self, File};
+ use std::io::{self, Read, Write};
+ use std::path::{Path, PathBuf};
++use std::time::{Duration, SystemTime};
+ 
+ /// Pre-allocation step size along the sequence axis for KV and QSA indexer caches,
+ /// avoiding O(N^2) full-tensor copies on every single decode token.
+@@ -13,6 +14,13 @@ const KV_STEP: i32 = 256;
+ const SAME_CHAT_TOKENS: usize = 64;
+ /// A prompt that repeats this much of the end of a snapshot is the same chat after compaction.
+ const COMPACTED_TAIL_TOKENS: usize = 256;
++/// A chat is written to disk again only after it grew by this much and by a quarter of its length.
++const SSD_MIN_NEW_TOKENS: usize = 6144;
++/// Reading a longer snapshot from disk instead of using the one in RAM must save this much prefill.
++const SSD_OVER_RAM_TOKENS: usize = 1024;
++/// A disk snapshot needed again after this pause counts as reused.
++const REUSE_PAUSE: Duration = Duration::from_secs(600);
++const MAX_USES: u32 = 8;
+ 
+ /// Full-attention KV cache for one layer (plus QSA indexer keys/block_keys).
+ #[derive(Clone)]
+@@ -277,33 +285,36 @@ impl ModelCache {
+         }
+     }
+ 
++    fn arrays(&self) -> Vec<&Array> {
++        self.layers
++            .iter()
++            .flat_map(|l| match l {
++                LayerCache::Full(c) => [&c.keys, &c.values, &c.idx_keys, &c.idx_values],
++                LayerCache::Linear(c) => [&c.conv_state, &c.ssm_state, &c.ple_conv_state, &c.ple_ngram_prev],
++            })
++            .flatten()
++            .collect()
++    }
++
+     pub fn eval_all(&self) {
+-        let mut refs: Vec<&Array> = Vec::new();
+-        for l in &self.layers {
+-            match l {
+-                LayerCache::Full(c) => {
+-                    if let Some(a) = &c.keys { refs.push(a); }
+-                    if let Some(a) = &c.values { refs.push(a); }
+-                    if let Some(a) = &c.idx_keys { refs.push(a); }
+-                    if let Some(a) = &c.idx_values { refs.push(a); }
+-                }
+-                LayerCache::Linear(c) => {
+-                    if let Some(a) = &c.conv_state { refs.push(a); }
+-                    if let Some(a) = &c.ssm_state { refs.push(a); }
+-                    if let Some(a) = &c.ple_conv_state { refs.push(a); }
+-                    if let Some(a) = &c.ple_ngram_prev { refs.push(a); }
+-                }
+-            }
+-        }
++        let refs = self.arrays();
+         if !refs.is_empty() {
+             Array::eval_many(&refs);
+         }
+     }
++
++    /// Size of this snapshot as a file, with room for the header of each array.
++    fn disk_bytes(&self) -> u64 {
++        let arrays: usize = self.arrays().iter().map(|a| a.nbytes() + 64).sum();
++        (arrays + self.tokens.len() * 4 + self.layers.len() * 8 + 64) as u64
++    }
+ }
+ 
+ /// RAM + bounded SSD prefix cache (stores reusable prompt-prefix snapshots under `chunks/`).
+ pub struct PrefixCache {
+     ram: VecDeque<ModelCache>,
++    /// How many of the newest chats in RAM were added since the last save to disk.
++    unsaved: usize,
+     /// Shared system-prompt + tools prefixes reused across tabs/sessions (never evicted by
+     /// conversation-level prefix deduplication).
+     system_prefixes: VecDeque<ModelCache>,
+@@ -320,9 +331,11 @@ impl PrefixCache {
+         let ssd_dir = ssd_cache_dir.map(|d| d.join("chunks"));
+         if let Some(ref dir) = ssd_dir {
+             let _ = fs::create_dir_all(dir);
++            remove_unfinished(dir);
+         }
+         Self {
+             ram: VecDeque::new(),
++            unsaved: 0,
+             system_prefixes: VecDeque::new(),
+             system_tokens: Vec::new(),
+             max_ram_entries: 4,
+@@ -367,13 +380,6 @@ impl PrefixCache {
+         self.system_prefixes.iter().any(|e| e.tokens == tokens)
+     }
+ 
+-    /// Persist the most recently inserted shared system prefix to SSD so new sessions stay fast across restarts.
+-    pub fn persist_system_prefix_to_ssd(&self) {
+-        if let Some(sys) = self.system_prefixes.front() {
+-            self.persist_to_ssd(sys);
+-        }
+-    }
+-
+     /// Find an exact prefix match in RAM (or on SSD) where `cached.tokens` is a strict prefix
+     /// of `prompt_tokens` (leaving at least 1 token to process for logits).
+     pub fn lookup(&mut self, prompt_tokens: &[i32]) -> Option<ModelCache> {
+@@ -397,19 +403,34 @@ impl PrefixCache {
+                 best = Some(entry);
+             }
+         }
+-        if let Some(hit) = best {
+-            return Some(hit.clone());
+-        }
+-
+-        // Check SSD cache for exact prefix boundary hashes.
+-        if let Some(ref dir) = self.ssd_dir {
+-            if self.ssd_max_bytes > 0 {
+-                if let Some(hit) = load_best_ssd_prefix(dir, prompt_tokens) {
+-                    return Some(hit);
++        // Then look for a clearly longer one on disk. The longest one there is marked as used even
++        // when RAM serves the request, so an active chat does not look abandoned.
++        if let Some(dir) = self.ssd_dir.as_ref().filter(|_| self.ssd_max_bytes > 0) {
++            let mut found = disk_prefixes(dir, prompt_tokens);
++            found.retain(|e| e.len < prompt_tokens.len());
++            for entry in found {
++                if best.is_some() && entry.len < best_len + SSD_OVER_RAM_TOKENS {
++                    entry.mark_used();
++                    break;
++                }
++                match read_ssd_file(&entry.path, prompt_tokens) {
++                    Ok(cache) => {
++                        entry.mark_used();
++                        return Some(cache);
++                    }
++                    // A damaged file would otherwise keep this prefix from being saved again.
++                    Err(_) => drop(fs::remove_file(&entry.path)),
+                 }
+             }
+         }
+-        None
++        best.cloned()
++    }
++
++    /// Length of the shared system prompt at the start of `tokens`.
++    fn system_len(&self, tokens: &[i32]) -> usize {
++        self.system_prefixes.iter().map(|s| &s.tokens).chain([&self.system_tokens])
++            .filter(|s| tokens.starts_with(s))
++            .map(|s| s.len()).max().unwrap_or(0)
+     }
+ 
+     /// Store a prefix snapshot in RAM and optionally persist to SSD.
+@@ -427,9 +448,7 @@ impl PrefixCache {
+         // matches (a new user message drops earlier thinking from the prompt). Chats that share
+         // only the system prompt differ in their first message. Compaction replaces the start of a
+         // chat but keeps its latest messages.
+-        let system = self.system_prefixes.iter().map(|s| &s.tokens).chain([&self.system_tokens])
+-            .filter(|s| cache.tokens.starts_with(s))
+-            .map(|s| s.len()).max().unwrap_or(0);
++        let system = self.system_len(&cache.tokens);
+         self.ram.retain(|e| {
+             let shared = e.tokens.iter().zip(&cache.tokens).take_while(|(a, b)| a == b).count();
+             let compacted = e.tokens.len() >= system + COMPACTED_TAIL_TOKENS
+@@ -440,15 +459,26 @@ impl PrefixCache {
+             self.persist_to_ssd(&cache);
+         }
+         self.ram.push_front(cache);
++        self.unsaved += 1;
+         while self.ram.len() > self.max_ram_entries {
+             self.ram.pop_back();
+         }
+     }
+ 
+-    /// Persist the most recently inserted RAM snapshot to SSD (avoids cloning during decode).
+-    pub fn persist_latest_to_ssd(&self) {
+-        if let Some(latest) = self.ram.front() {
+-            self.persist_to_ssd(latest);
++    /// Save the shared system prompts, and the chats that changed since the last save once enough
++    /// of them is new on disk. Every write holds the whole chat, so the step grows with it.
++    pub fn persist_to_ssd_when_idle(&mut self) {
++        let unsaved = std::mem::take(&mut self.unsaved);
++        let Some(dir) = &self.ssd_dir else { return };
++        for system in &self.system_prefixes {
++            self.persist_to_ssd(system);
++        }
++        for chat in self.ram.iter().take(unsaved).rev() {
++            let len = chat.tokens.len();
++            let saved = disk_prefixes(dir, &chat.tokens).first().map_or(0, |e| e.len);
++            if len - saved >= SSD_MIN_NEW_TOKENS.max(len / 4) {
++                self.persist_to_ssd(chat);
++            }
+         }
+     }
+ 
+@@ -456,21 +486,95 @@ impl PrefixCache {
+     pub fn persist_to_ssd(&self, cache: &ModelCache) {
+         if let Some(ref dir) = self.ssd_dir {
+             if self.ssd_max_bytes > 0 && cache.tokens.len() >= 32 {
+-                let _ = save_ssd_prefix(dir, cache, self.ssd_max_bytes);
++                let _ = save_ssd_prefix(dir, cache, self.ssd_max_bytes, self.system_len(&cache.tokens));
+             }
+         }
+     }
+ }
+ 
+-fn fnv1a_tokens(tokens: &[i32]) -> u64 {
+-    let mut h: u64 = 0xcbf29ce484222325;
+-    for &t in tokens {
+-        for b in t.to_le_bytes() {
+-            h ^= b as u64;
+-            h = h.wrapping_mul(0x100000001b3);
++const FNV_START: u64 = 0xcbf29ce484222325;
++
++fn fnv1a(h: u64, token: i32) -> u64 {
++    token.to_le_bytes().iter().fold(h, |h, &b| (h ^ b as u64).wrapping_mul(0x100000001b3))
++}
++
++/// A snapshot on disk, named `<token hash>_<token count>[_<uses>].kv`. Its modification time is
++/// its last use, so no separate index is needed.
++struct DiskEntry {
++    path: PathBuf,
++    hash: u64,
++    len: usize,
++    uses: u32,
++    last_used: SystemTime,
++    bytes: u64,
++}
++
++impl DiskEntry {
++    fn idle(&self) -> Duration {
++        self.last_used.elapsed().unwrap_or_default()
++    }
++
++    /// Time since the last use, shortened for snapshots that proved useful before. The largest
++    /// value is evicted first; old favorites still leave when they are no longer used.
++    fn staleness(&self) -> Duration {
++        self.idle() / (1 + self.uses)
++    }
++
++    /// Changes only the file's name and time, never its contents.
++    fn mark_used(&self) {
++        if let Ok(f) = File::open(&self.path) {
++            let _ = f.set_modified(SystemTime::now());
++        }
++        if self.idle() >= REUSE_PAUSE && self.uses < MAX_USES {
++            let _ = fs::rename(&self.path, self.path.with_file_name(entry_name(self.hash, self.len, self.uses + 1)));
++        }
++    }
++}
++
++fn entry_name(hash: u64, len: usize, uses: u32) -> String {
++    format!("{hash:016x}_{len}_{uses}.kv")
++}
++
++fn disk_entries(dir: &Path) -> Vec<DiskEntry> {
++    let Ok(files) = fs::read_dir(dir) else { return Vec::new() };
++    files
++        .flatten()
++        .filter_map(|f| {
++            let name = f.file_name().into_string().ok()?;
++            let mut parts = name.strip_suffix(".kv")?.split('_');
++            let hash = u64::from_str_radix(parts.next()?, 16).ok()?;
++            let len = parts.next()?.parse().ok()?;
++            let uses = parts.next().and_then(|u| u.parse().ok()).unwrap_or(0).min(MAX_USES);
++            let meta = f.metadata().ok().filter(|m| m.is_file())?;
++            Some(DiskEntry { path: f.path(), hash, len, uses, last_used: meta.modified().ok()?, bytes: meta.len() })
++        })
++        .collect()
++}
++
++/// Snapshots on disk that hold the start of `tokens`, longest first.
++fn disk_prefixes(dir: &Path, tokens: &[i32]) -> Vec<DiskEntry> {
++    let mut entries = disk_entries(dir);
++    entries.sort_by_key(|e| e.len);
++    let (mut hash, mut done) = (FNV_START, 0);
++    entries.retain(|e| {
++        if e.len == 0 || e.len > tokens.len() {
++            return false;
++        }
++        hash = tokens[done..e.len].iter().fold(hash, |h, &t| fnv1a(h, t));
++        done = e.len;
++        hash == e.hash
++    });
++    entries.reverse();
++    entries
++}
++
++/// Files left behind by a write that was cut off.
++fn remove_unfinished(dir: &Path) {
++    for f in fs::read_dir(dir).into_iter().flatten().flatten() {
++        if f.path().extension().is_some_and(|e| e == "tmp") {
++            let _ = fs::remove_file(f.path());
+         }
+     }
+-    h
+ }
+ 
+ fn write_opt_arr(w: &mut impl Write, arr: Option<&Array>) -> io::Result<()> {
+@@ -516,14 +620,31 @@ fn read_opt_arr(r: &mut impl Read) -> io::Result<Option<Array>> {
+ 
+ const SSD_MAGIC: &[u8; 8] = b"MMLXKV01";
+ 
+-fn save_ssd_prefix(dir: &Path, cache: &ModelCache, max_bytes: u64) -> io::Result<()> {
+-    let hash = fnv1a_tokens(&cache.tokens);
+-    let path = dir.join(format!("{:016x}_{}.kv", hash, cache.tokens.len()));
+-    if path.exists() {
++fn save_ssd_prefix(dir: &Path, cache: &ModelCache, max_bytes: u64, system_len: usize) -> io::Result<()> {
++    let mut older = disk_prefixes(dir, &cache.tokens);
++    if older.first().is_some_and(|e| e.len == cache.tokens.len()) {
++        return Ok(());
++    }
++    // Shorter snapshots of this chat are the first to go, and the new one takes over their uses.
++    older.retain(|e| e.len > system_len);
++    let bytes = cache.disk_bytes();
++    if bytes > max_bytes {
+         return Ok(());
+     }
+-    let tmp = dir.join(format!("{:016x}_{}.tmp", hash, cache.tokens.len()));
+-    let mut f = io::BufWriter::new(File::create(&tmp)?);
++    make_room(dir, max_bytes - bytes, &older);
++    let uses = older.iter().map(|e| e.uses).max().unwrap_or(0);
++    let hash = cache.tokens.iter().fold(FNV_START, |h, &t| fnv1a(h, t));
++    let path = dir.join(entry_name(hash, cache.tokens.len(), uses));
++    let tmp = path.with_extension("tmp");
++    let written = write_ssd_file(&tmp, cache).and_then(|()| fs::rename(&tmp, &path));
++    if written.is_err() {
++        let _ = fs::remove_file(&tmp);
++    }
++    written
++}
++
++fn write_ssd_file(path: &Path, cache: &ModelCache) -> io::Result<()> {
++    let mut f = io::BufWriter::new(File::create(path)?);
+     f.write_all(SSD_MAGIC)?;
+     f.write_all(&(cache.tokens.len() as u64).to_le_bytes())?;
+     for &t in &cache.tokens {
+@@ -549,40 +670,7 @@ fn save_ssd_prefix(dir: &Path, cache: &ModelCache, max_bytes: u64) -> io::Result
+             }
+         }
+     }
+-    f.flush()?;
+-    drop(f);
+-    fs::rename(&tmp, &path)?;
+-    enforce_ssd_limit(dir, max_bytes);
+-    Ok(())
+-}
+-
+-fn load_best_ssd_prefix(dir: &Path, prompt_tokens: &[i32]) -> Option<ModelCache> {
+-    let entries = fs::read_dir(dir).ok()?;
+-    let mut candidates: Vec<(usize, PathBuf)> = Vec::new();
+-    for e in entries.flatten() {
+-        let name = e.file_name().to_string_lossy().into_owned();
+-        if !name.ends_with(".kv") {
+-            continue;
+-        }
+-        let stem = name.trim_end_matches(".kv");
+-        let mut parts = stem.split('_');
+-        let (Some(hex_h), Some(len_s)) = (parts.next(), parts.next()) else {
+-            continue;
+-        };
+-        let (Ok(file_hash), Ok(len)) = (u64::from_str_radix(hex_h, 16), len_s.parse::<usize>()) else {
+-            continue;
+-        };
+-        if len > 0 && len < prompt_tokens.len() && fnv1a_tokens(&prompt_tokens[..len]) == file_hash {
+-            candidates.push((len, e.path()));
+-        }
+-    }
+-    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+-    for (_, path) in candidates {
+-        if let Ok(cache) = read_ssd_file(&path, prompt_tokens) {
+-            return Some(cache);
+-        }
+-    }
+-    None
++    f.flush()
+ }
+ 
+ fn read_ssd_file(path: &Path, prompt_tokens: &[i32]) -> io::Result<ModelCache> {
+@@ -649,30 +737,17 @@ fn read_ssd_file(path: &Path, prompt_tokens: &[i32]) -> io::Result<ModelCache> {
+     Ok(ModelCache { layers, tokens, rope_delta: 0 })
+ }
+ 
+-fn enforce_ssd_limit(dir: &Path, max_bytes: u64) {
+-    let Ok(entries) = fs::read_dir(dir) else { return };
+-    let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
+-    let mut total: u64 = 0;
+-    for e in entries.flatten() {
+-        let Ok(meta) = e.metadata() else { continue };
+-        if !meta.is_file() {
+-            continue;
+-        }
+-        let len = meta.len();
+-        let mtime = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+-        total += len;
+-        files.push((mtime, len, e.path()));
+-    }
+-    if total <= max_bytes {
+-        return;
+-    }
+-    files.sort_by_key(|(t, _, _)| *t);
+-    for (_, len, path) in files {
++/// Delete snapshots until at most `max_bytes` remain: those in `first`, then the stalest.
++fn make_room(dir: &Path, max_bytes: u64, first: &[DiskEntry]) {
++    let mut entries = disk_entries(dir);
++    let mut total: u64 = entries.iter().map(|e| e.bytes).sum();
++    entries.sort_by_key(|e| std::cmp::Reverse((first.iter().any(|f| f.path == e.path), e.staleness())));
++    for e in entries {
+         if total <= max_bytes {
+             break;
+         }
+-        if fs::remove_file(path).is_ok() {
+-            total = total.saturating_sub(len);
++        if fs::remove_file(&e.path).is_ok() {
++            total -= e.bytes;
+         }
+     }
+ }
+@@ -731,23 +806,143 @@ mod tests {
+             fs::write(e.path(), b"CORRUPT").unwrap();
+         }
+         assert!(pc.lookup(&query).is_none());
++        // and the file must not block saving that prefix again.
++        pc.persist_to_ssd(&make_dummy_cache(prefix));
++        assert_eq!(pc.lookup(&query).expect("saved again").seq_len(), 40);
+ 
+         let _ = fs::remove_dir_all(&dir);
+     }
+ 
++    fn disk_cache(name: &str, max_bytes: u64) -> (PathBuf, PrefixCache) {
++        let dir = std::env::temp_dir().join(format!("mmlx_kv_{name}_{}", std::process::id()));
++        let _ = fs::remove_dir_all(&dir);
++        let mut pc = PrefixCache::new(Some(dir.clone()), 1);
++        pc.ssd_max_bytes = max_bytes;
++        (dir, pc)
++    }
++
++    /// Token counts and uses of the snapshots on disk.
++    fn on_disk(dir: &Path) -> Vec<(usize, u32)> {
++        let mut found: Vec<_> = disk_entries(&dir.join("chunks")).iter().map(|e| (e.len, e.uses)).collect();
++        found.sort();
++        found
++    }
++
++    /// Let time pass for every snapshot on disk.
++    fn pass(dir: &Path, secs: u64) {
++        for e in disk_entries(&dir.join("chunks")) {
++            File::open(&e.path).unwrap().set_modified(e.last_used - Duration::from_secs(secs)).unwrap();
++        }
++    }
++
++    fn with_next(tokens: &[i32]) -> Vec<i32> {
++        tokens.iter().copied().chain([-1]).collect()
++    }
++
+     #[test]
+-    fn ssd_limit_evicts_oldest_files() {
+-        let dir = std::env::temp_dir().join(format!("mmlx_kv_evict_{}", std::process::id()));
++    fn reused_disk_snapshots_outlive_newer_unused_ones() {
++        let chat = |n: i32| -> Vec<i32> { (n * 1000..n * 1000 + 100 + n).collect() };
++        let size = make_dummy_cache(chat(9)).disk_bytes();
++        let (dir, mut pc) = disk_cache("reuse", size * 3);
++        pc.persist_to_ssd(&make_dummy_cache(chat(1)));
++        pass(&dir, 3600);
++        assert_eq!(pc.lookup(&with_next(&chat(1))).unwrap().seq_len(), 101);
++        assert_eq!(on_disk(&dir), [(101, 1)]);
++        // A quick second request is the same visit.
++        pc.lookup(&with_next(&chat(1))).unwrap();
++        assert_eq!(on_disk(&dir), [(101, 1)]);
++        for n in 2..=4 {
++            pass(&dir, 60);
++            pc.persist_to_ssd(&make_dummy_cache(chat(n)));
++        }
++        assert_eq!(on_disk(&dir), [(101, 1), (103, 0), (104, 0)]);
++        // Not used for long enough, it leaves too.
++        pass(&dir, 60);
++        pc.lookup(&with_next(&chat(3))).unwrap();
++        pc.lookup(&with_next(&chat(4))).unwrap();
++        pass(&dir, 60);
++        pc.persist_to_ssd(&make_dummy_cache(chat(5)));
++        assert_eq!(on_disk(&dir), [(103, 0), (104, 0), (105, 0)]);
+         let _ = fs::remove_dir_all(&dir);
+-        fs::create_dir_all(&dir).unwrap();
+-        let p1 = dir.join("a.kv");
+-        let p2 = dir.join("b.kv");
+-        fs::write(&p1, vec![1u8; 200]).unwrap();
+-        std::thread::sleep(std::time::Duration::from_millis(20));
+-        fs::write(&p2, vec![2u8; 200]).unwrap();
+-        enforce_ssd_limit(&dir, 250);
+-        assert!(!p1.exists());
+-        assert!(p2.exists());
++    }
++
++    #[test]
++    fn a_full_disk_cache_drops_older_copies_of_the_same_chat_first() {
++        let sys: Vec<i32> = (1..=40).collect();
++        let chat = |len: i32| -> Vec<i32> { sys.iter().copied().chain(1000..1000 + len).collect() };
++        let other: Vec<i32> = (5000..5100).collect();
++        let bytes = |t: Vec<i32>| make_dummy_cache(t).disk_bytes();
++        let (dir, mut pc) = disk_cache("same_chat", bytes(sys.clone()) + bytes(other.clone()) + bytes(chat(200)));
++        pc.system_tokens = sys.clone();
++        pc.persist_to_ssd(&make_dummy_cache(sys.clone()));
++        pc.persist_to_ssd(&make_dummy_cache(other));
++        pass(&dir, 3600);
++        pc.persist_to_ssd(&make_dummy_cache(chat(100)));
++        pass(&dir, 3600);
++        pc.lookup(&with_next(&chat(100))).unwrap();
++        pc.persist_to_ssd(&make_dummy_cache(chat(200)));
++        assert_eq!(on_disk(&dir), [(40, 0), (100, 0), (240, 1)]);
++        // One that can never fit must not empty the cache.
++        pc.persist_to_ssd(&make_dummy_cache((9000..12000).collect()));
++        assert_eq!(on_disk(&dir).len(), 3);
++        let _ = fs::remove_dir_all(&dir);
++    }
++
++    #[test]
++    fn a_growing_chat_is_written_again_only_after_it_grew_enough() {
++        let (dir, mut pc) = disk_cache("growth", 1 << 30);
++        let mut written = Vec::new();
++        for len in (2000..=60_000).step_by(2000) {
++            pc.insert_with_policy(make_dummy_cache((0..len).collect()), false);
++            let before = on_disk(&dir).len();
++            pc.persist_to_ssd_when_idle();
++            if on_disk(&dir).len() > before { written.push(len); }
++        }
++        assert_eq!(written, [8000, 16_000, 24_000, 32_000, 44_000, 60_000]);
++        let _ = fs::remove_dir_all(&dir);
++    }
++
++    #[test]
++    fn a_pause_does_not_write_unchanged_chats_again() {
++        let chat = |n: i32| make_dummy_cache((n * 10_000..n * 10_000 + 7000).collect());
++        // Room for one of the two chats.
++        let (dir, mut pc) = disk_cache("unchanged", chat(1).disk_bytes() * 3 / 2);
++        pc.insert_with_policy(chat(1), false);
++        pc.persist_to_ssd_when_idle();
++        pc.insert_with_policy(chat(2), false);
++        pc.persist_to_ssd_when_idle();
++        let second = disk_entries(&dir.join("chunks")).pop().unwrap().path;
++        pc.persist_to_ssd_when_idle();
++        let left: Vec<_> = disk_entries(&dir.join("chunks")).into_iter().map(|e| e.path).collect();
++        assert_eq!(left, [second]);
++        let _ = fs::remove_dir_all(&dir);
++    }
++
++    #[test]
++    fn a_longer_disk_snapshot_beats_the_system_prompt_in_ram() {
++        let (dir, mut pc) = disk_cache("longer", 1 << 30);
++        let sys: Vec<i32> = (0..100).collect();
++        let chat: Vec<i32> = (0..4000).collect();
++        pc.insert_system_prefix(make_dummy_cache(sys));
++        pc.persist_to_ssd(&make_dummy_cache(chat.clone()));
++        assert_eq!(pc.lookup(&with_next(&chat)).unwrap().seq_len(), 4000);
++        // A small gain is not worth reading the file.
++        pc.insert_with_policy(make_dummy_cache(chat[..3500].to_vec()), false);
++        assert_eq!(pc.lookup(&with_next(&chat)).unwrap().seq_len(), 3500);
++        let _ = fs::remove_dir_all(&dir);
++    }
++
++    #[test]
++    fn files_from_earlier_versions_are_used_and_unfinished_ones_removed() {
++        let (dir, pc) = disk_cache("earlier", 1 << 30);
++        let tokens: Vec<i32> = (0..50).collect();
++        pc.persist_to_ssd(&make_dummy_cache(tokens.clone()));
++        let e = disk_entries(&dir.join("chunks")).pop().unwrap();
++        fs::rename(&e.path, dir.join(format!("chunks/{:016x}_50.kv", e.hash))).unwrap();
++        fs::write(dir.join("chunks/x.tmp"), b"cut off").unwrap();
++        let mut pc = PrefixCache::new(Some(dir.clone()), 1);
++        assert!(!dir.join("chunks/x.tmp").exists());
++        assert_eq!(pc.lookup(&with_next(&tokens)).unwrap().seq_len(), 50);
+         let _ = fs::remove_dir_all(&dir);
+     }
+ 
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -37,11 +37,8 @@ const PREFILL_CHUNK_SIZE: usize = 512;
+ const DEFAULT_MAX_NEW_TOKENS: usize = 32_768;
+ const MAX_BATCH_SLOTS: usize = 8;
+ const METAL_CACHE_LIMIT_BYTES: usize = 1024 * 1024 * 1024;
+-/// Persist prefix snapshots to SSD only after substantial new prefill work in a
+-/// multi-turn conversation, avoiding multi-hundred-MB disk writes on one-shot
+-/// summarizer calls or short incremental turns.
+-const SSD_PERSIST_MIN_NEW_TOKENS: usize = 6144;
+-/// Return freed GPU and heap memory to macOS after this much time without a request.
++/// Return freed GPU and heap memory to macOS, and save chats to disk, after this much time without
++/// a request.
+ const IDLE_TRIM: Duration = Duration::from_secs(5);
+ const TOOL_CALL_OPEN_TAG: &str = "<tool_call>";
+ 
+@@ -852,6 +849,7 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
+         let mut last_idle_check = Instant::now();
+         let mut last_activity = Instant::now();
+         let mut trimmed_idle = true;
++        let mut saved_idle = true;
+ 
+         loop {
+             // While idle, keep RAM warm under Normal pressure and release via the exact
+@@ -889,6 +887,14 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
+                         }
+                         if level == PressureLevel::Normal {
+                             idle_ladder.reset();
++                            // Write chats to disk only in a pause and without memory pressure. A
++                            // run of tool calls then writes its last state instead of every step.
++                            if !saved_idle && last_activity.elapsed() >= IDLE_TRIM {
++                                saved_idle = true;
++                                if matches!(model, Some(EngineModel::Qwen4(_))) {
++                                    prefix_cache.persist_to_ssd_when_idle();
++                                }
++                            }
+                         } else if model.is_some() {
+                             if apply_relief(&mut idle_ladder, level, &mut prefix_cache) {
+                                 // Sustained Hard pressure while idle with nothing left to free:
+@@ -909,6 +915,7 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
+             let Some(job) = maybe_job else { continue };
+             idle_ladder.reset();
+             trimmed_idle = false;
++            saved_idle = false;
+             if model.is_none() {
+                 match EngineModel::load(&worker_cfg.model_dir) {
+                     Ok(m) => model = Some(m),
+@@ -1091,8 +1098,6 @@ fn handle_job(
+         mut cache,
+         last_logits,
+         prefill_ms,
+-        should_persist_ssd,
+-        should_persist_system_ssd,
+     ) = if has_media {
+         if cfg.vision_mode == VisionMode::Off {
+             let _ = job.tx.blocking_send(StreamItem::Error(
+@@ -1195,7 +1200,7 @@ fn handle_job(
+         cache.eval_all();
+         mlx::clear_cache();
+         let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
+-        (prompt_len, 0usize, prompt_len, cache, logits, prefill_ms, false, false)
++        (prompt_len, 0usize, prompt_len, cache, logits, prefill_ms)
+     } else {
+     let prompt_str = format_chat_prompt_for(
+         &effective_messages,
+@@ -1277,8 +1282,6 @@ fn handle_job(
+     // A single question without tools, such as a compaction summary, has no next turn.
+     let reusable = multi_turn_chat || job.req.tools.as_ref().is_some_and(|t| !t.is_empty());
+     let mut processed = 0usize;
+-    let mut should_persist_ssd = false;
+-    let mut should_persist_system_ssd = false;
+     // When the experts do not all fit in RAM, every chunk reads most of them from disk again, so
+     // use few large chunks. Otherwise smaller ones keep cancellation and pressure checks prompt.
+     let prefill_chunk = if sample.available_bytes < model.expert_bytes() {
+@@ -1356,19 +1359,9 @@ fn handle_job(
+         }
+         if snapshot_system {
+             prefix_cache.insert_system_prefix(cache.trimmed_clone());
+-            if cache.tokens.len() >= 256 {
+-                should_persist_system_ssd = true;
+-            }
+         }
+         if snapshot_chat && reusable {
+-            let snap = cache.trimmed_clone();
+-            if multi_turn_chat
+-                && (recomputed_tokens >= SSD_PERSIST_MIN_NEW_TOKENS
+-                    || (cached_len == 0 && snap.tokens.len() >= SSD_PERSIST_MIN_NEW_TOKENS))
+-            {
+-                should_persist_ssd = true;
+-            }
+-            prefix_cache.insert_with_policy(snap, false);
++            prefix_cache.insert_with_policy(cache.trimmed_clone(), false);
+         }
+     }
+     if processed >= 1024 {
+@@ -1378,14 +1371,7 @@ fn handle_job(
+ 
+     // Also save full prompt snapshot when there was no earlier boundary.
+     if stable_boundary.is_none() && reusable {
+-        let snap = cache.trimmed_clone();
+-        if multi_turn_chat
+-            && (recomputed_tokens >= SSD_PERSIST_MIN_NEW_TOKENS
+-                || (cached_len == 0 && snap.tokens.len() >= SSD_PERSIST_MIN_NEW_TOKENS))
+-        {
+-            should_persist_ssd = true;
+-        }
+-        prefix_cache.insert_with_policy(snap, false);
++        prefix_cache.insert_with_policy(cache.trimmed_clone(), false);
+     }
+     (
+         prompt_len,
+@@ -1394,8 +1380,6 @@ fn handle_job(
+         cache,
+         last_logits,
+         prefill_ms,
+-        should_persist_ssd,
+-        should_persist_system_ssd,
+     )
+     };
+ 
+@@ -1739,19 +1723,6 @@ fn handle_job(
+         clean_content,
+         tool_calls,
+     });
+-
+-    // Persist reusable prefix snapshots to SSD after the client already received `[DONE]`
+-    // and only under Normal memory pressure, so disk writes never delay responses or worsen pressure.
+-    if (should_persist_ssd || should_persist_system_ssd)
+-        && monitor.evaluate(MemorySample::sample_macos(), Instant::now()) == PressureLevel::Normal
+-    {
+-        if should_persist_system_ssd {
+-            prefix_cache.persist_system_prefix_to_ssd();
+-        }
+-        if should_persist_ssd {
+-            prefix_cache.persist_latest_to_ssd();
+-        }
+-    }
+ }
+ 
+ struct ActiveSlot {
