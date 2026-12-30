@@ -19,6 +19,8 @@
 - [ ] Package a prebuilt native arm64 app with bundled runtime dependencies and automatic model setup; install with one command using macOS utilities. _Status: local clean-HOME/PATH install, reinstall, update and rejection cases pass. One-line install flow documented as a pre-release example; `scripts/make-release-installer.sh` pins URL and SHA-256 into the installer (tested against an unresolvable host only: no GitHub release exists). MLX is now built from the pinned source for macOS 14.0 (`scripts/build-mlx.sh`, no JACCL); the Neural Accelerator kernels sit in a separate `mlx_nax.metallib` (patch `patches/mlx`) loaded only on macOS 26.2+ with a supporting GPU. One engine, package minimum 14.0, runtime verified on macOS 27 only. v0.0.1 test pre-release published (ad-hoc signed, curl-installed, not notarized); a browser-downloaded copy is refused by design. See docs/RELEASE.md._
 - [ ] Release gate: install and launch from a clean supported Mac using a standard non-admin account, without sudo, Homebrew, developer tools, package managers or separately installed runtimes. Test repeat installation and ensure no system-wide changes or security bypasses. _Status: open: needs a clean non-admin Mac or VM.__
 - [ ] Audit dependencies, model licenses, source distribution obligations and repository privacy before release. _Status: locked arm64 crate inventory and repository privacy scan recorded. Complete native and Rust component license texts and notices plus corresponding source before distributing binaries._
+- [ ] Verify the release installer's signature in the one-command install before running it.
+- [ ] Tighten the checks on model folder names in the saved model list and on web requests to the local engine (defense in depth).
 
 ## Resource policy
 
