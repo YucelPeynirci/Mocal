@@ -1,0 +1,187 @@
+diff --git a/src/extras/acp/auto.rs b/src/extras/acp/auto.rs
+index e70b96b..b7296ba 100644
+--- a/src/extras/acp/auto.rs
++++ b/src/extras/acp/auto.rs
+@@ -1,7 +1,39 @@
+ use super::{LOAD_SPEED_FRACTION_PCT, prefill_rate_tps};
+ 
+-/// Output of a compaction call: a long summary on the default model.
+-const SUMMARY_TOKENS: f64 = 2_000.0;
++/// Words asked of a summary for `context` tokens in a window of `window`: notes about code take
++/// about 3 tokens per word, so this is about a tenth of the smaller one. A quarter is added to the
++/// context because compaction near the limit starts at 80% of the window.
++pub(super) fn summary_words(context: u64, window: u64) -> u64 {
++    (context.saturating_add(context / 4).min(window) / 3600).clamp(5, 30) * 100
++}
++
++/// Expected length of that summary, measured on the default model.
++pub(super) fn summary_tokens(context: u64, window: u64) -> u64 {
++    summary_words(context, window) * 3
++}
++
++/// macOS reports memory pressure (warning or critical). The engine keeps the read context in
++/// memory, about 50 MB per 1,000 tokens, so a shorter history gives some of it back.
++#[cfg(target_os = "macos")]
++#[allow(unsafe_code)]
++pub(super) fn memory_is_tight() -> bool {
++    use std::ffi::{c_char, c_int, c_void};
++    unsafe extern "C" {
++        fn sysctlbyname(name: *const c_char, old: *mut c_void, old_len: *mut usize, new: *mut c_void, new_len: usize) -> c_int;
++    }
++    let mut level: c_int = 0;
++    let mut len = size_of::<c_int>();
++    // SAFETY: the name is NUL-terminated and `len` is the size of `level`.
++    let status = unsafe {
++        sysctlbyname(c"kern.memorystatus_vm_pressure_level".as_ptr(), (&raw mut level).cast(), &mut len, std::ptr::null_mut(), 0)
++    };
++    status == 0 && level >= 2
++}
++
++#[cfg(not(target_os = "macos"))]
++pub(super) fn memory_is_tight() -> bool {
++    false
++}
+ 
+ /// Per-run, measured work. Compaction pays off once the time lost to the
+ /// history (reading it again, or reading new text slower because of it)
+@@ -44,7 +76,7 @@ impl AutoCost {
+         self.peak_prefill > 0.0
+             && self.peak_decode > 0.0
+             && self.lost_ms / 1000.0
+-                >= (self.prompt + keep_recent) as f64 / self.peak_prefill + SUMMARY_TOKENS / self.peak_decode
++                >= (self.prompt + keep_recent) as f64 / self.peak_prefill + summary_tokens(self.prompt, u64::MAX) as f64 / self.peak_decode
+     }
+ 
+     pub(super) fn reset(&mut self) {
+@@ -56,6 +88,16 @@ impl AutoCost {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn summary_length_follows_the_context_and_the_window() {
++        let max = 1_048_576;
++        // Near the limit of a small window it is a tenth of that window.
++        assert_eq!([0, 26_300, 52_500].map(|c| summary_words(c, 32_768)), [500, 900, 900]);
++        assert_eq!(summary_words(52_500, 65_536), 1800);
++        // In a very large window it follows what there is to summarize.
++        assert_eq!([26_300, 52_500, 400_000].map(|c| summary_words(c, max)), [900, 1800, 3000]);
++    }
++
+     #[test]
+     fn one_reread_and_new_tool_results_do_not_pay_for_a_compaction() {
+         // Measured: a run of 24-32K tokens that was compacted for about 190 s.
+@@ -76,10 +118,10 @@ mod tests {
+         let mut calls = 0;
+         while !cost.due(10000) {
+             calls += 1;
+-            assert!(calls < 6);
++            assert!(calls < 8);
+             cost.observe(60000 + calls * 100, 58000, 140000, 200, 11000, false);
+         }
+-        assert_eq!(calls, 4); // The first call only sets the size.
++        assert_eq!(calls, 5); // The first call only sets the size.
+         cost.reset();
+         assert!(!cost.due(10000));
+     }
+diff --git a/src/extras/acp/compaction.rs b/src/extras/acp/compaction.rs
+index efd75b9..85b9083 100644
+--- a/src/extras/acp/compaction.rs
++++ b/src/extras/acp/compaction.rs
+@@ -148,6 +148,7 @@ impl AgentHook for LiveCompaction {
+         let near_limit = progress.input_tokens >= self.trigger;
+         let early = self.auto.as_ref().is_some_and(|auto| {
+             auto.lock().unwrap_or_else(|e| e.into_inner()).due(self.keep_recent)
++                || (progress.input_tokens >= super::EARLY_MIN_TOKENS && super::auto::memory_is_tight())
+         });
+         if (near_limit || early) && event.history.len() > progress.cut {
+             let mut kept = summarize_message(event.prompt).estimated_tokens;
+@@ -182,7 +183,7 @@ impl AgentHook for LiveCompaction {
+                 let minimum = progress.input_tokens.saturating_mul(super::EARLY_MIN_GAIN_PCT);
+                 let worthwhile = |gain: u64| gain.saturating_mul(100) >= minimum;
+                 if removed >= self.keep_recent / 2
+-                    && (near_limit || worthwhile(removed.saturating_sub(1000)))
++                    && (near_limit || worthwhile(removed.saturating_sub(super::auto::summary_tokens(progress.input_tokens, self.window))))
+                 {
+                     if let Some(auto) = &self.auto {
+                         auto.lock().unwrap_or_else(|e| e.into_inner()).reset();
+@@ -196,7 +197,7 @@ impl AgentHook for LiveCompaction {
+                             &self.model,
+                             &messages,
+                             progress.summary.as_deref(),
+-                            Some(&acp_compact_instructions(self.window)),
++                            Some(&acp_compact_instructions(progress.input_tokens, self.window)),
+                         )
+                         .await
+                     {
+@@ -340,13 +341,3 @@ fn a_large_message_does_not_use_up_the_room_a_compaction_makes() {
+     assert!(!overshoots(5000, 5000, 8000)); // a little more is fine
+     assert!(!overshoots(1000, 20_000, 8000)); // too little kept so far
+ }
+-
+-#[cfg(test)]
+-#[test]
+-fn summary_length_follows_the_window() {
+-    let words = |window| {
+-        let text = acp_compact_instructions(window);
+-        text.split("about ").nth(1).unwrap().split(' ').next().unwrap().parse::<u64>().unwrap()
+-    };
+-    assert_eq!([0, 32_768, 65_536, 1_048_576].map(words), [500, 900, 1800, 3000]);
+-}
+diff --git a/src/extras/acp/mod.rs b/src/extras/acp/mod.rs
+index 54426ee..7f4a2ec 100644
+--- a/src/extras/acp/mod.rs
++++ b/src/extras/acp/mod.rs
+@@ -1775,9 +1775,8 @@ pub(super) const ACP_RECAP_HEADER: &str = "[Recap of prior work and active plan
+ 
+ /// What a summary must keep, with a length to aim for. Without one, each summary grew past the last
+ /// until a small window had little room left between compactions. It is guidance, not a token limit.
+-fn acp_compact_instructions(window: u64) -> String {
+-    // Notes about code take 3-4 tokens per word, so this is about a tenth of the window.
+-    let words = (window / 3600).clamp(5, 30) * 100;
++fn acp_compact_instructions(context: u64, window: u64) -> String {
++    let words = auto::summary_words(context, window);
+     format!("Write a handoff of about {words} words or less, including everything kept from the previous summary. Merge the previous summary instead of copying it. Preserve: (1) the active goal and plan (exact plan IDs, numbered steps, which are done and which remain), (2) key paths, symbols, constants, line numbers and findings that the remaining steps need, (3) exact IDs, ports, commit hashes, numbers, constraints and user decisions, (4) verified test and command outcomes, so completed side effects are never repeated, and (5) permission boundaries and the newest instructions. Reduce finished steps to their outcome. Leave out file contents and details that can be read again; name where to find them.")
+ }
+ 
+@@ -1973,7 +1972,11 @@ async fn maybe_compact_acp(
+             return;
+         }
+         let near_limit = effective > trigger;
++        let tight = state.cfg.resolve_compact_on_slowdown()
++            && effective >= EARLY_MIN_TOKENS
++            && auto::memory_is_tight();
+         if !near_limit
++            && !tight
+             && (!state.cfg.resolve_compact_on_slowdown()
+                 || sess.slow_prefills < EARLY_SLOW_CALLS
+                 || sess.last_prefill_loaded)
+@@ -1985,14 +1988,16 @@ async fn maybe_compact_acp(
+             return;
+         }
+         if !near_limit {
+-            // Measured context-caused slowdown: only when it pays off.
++            // Measured context-caused slowdown or memory pressure: only when it pays off.
+             let overhead =
+                 effective.saturating_sub(acp_effective_tokens(0, 0, &sess.messages));
+             let kept = acp_effective_tokens(0, 0, &sess.messages[cut_idx..]);
+-            // The summary replaces the cut part; allow ~1000 tokens for it.
+-            let after = overhead.saturating_add(kept).saturating_add(1_000);
++            // The summary replaces the cut part.
++            let after = overhead
++                .saturating_add(kept)
++                .saturating_add(auto::summary_tokens(effective, context_window));
+             if !early_compaction_due(
+-                sess.slow_prefills,
++                if tight { EARLY_SLOW_CALLS } else { sess.slow_prefills },
+                 sess.turns_since_compaction,
+                 effective,
+                 after,
+@@ -2027,7 +2032,7 @@ async fn maybe_compact_acp(
+             model_str,
+             &to_summarize,
+             prev_summary.as_deref(),
+-            Some(&acp_compact_instructions(context_window)),
++            Some(&acp_compact_instructions(effective, context_window)),
+         )
+         .await
+     {

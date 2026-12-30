@@ -33,6 +33,13 @@ Patch 0017 improves what a summary says and how much room it makes:
 - **Rules after the conversation.** They used to come before it, and the summarizer partly copied the previous summary, with whole sections twice and finished work still listed as open. The prompt now ends with the rules, says that the messages win over the previous summary, and asks for each heading and fact once. On the inputs of two real compactions, two runs each with the same engine, repeated text (six-word sequences that occur again) fell from 5.2% to 2.3% on average and the length from 2,776 to 2,411 tokens. It was lower in each of the four pairs. Repeated headings still occur.
 - **Kept messages stay near their size.** A single large file read could take the kept part several thousand tokens past a quarter of the window. A message that would take it more than a quarter past that size is now summarized instead, once half of the size is kept.
 
+Patch 0018 changes when Auto compacts and what it expects to pay. Fixed sizes and Maximum are unchanged.
+
+- **Memory pressure.** The engine keeps the read context in memory. In a real session its footprint went from 4.4 GB at 8,000 tokens to 7.5 GB at 70,000, about 50 MB per 1,000 tokens (Mac18,5, 32 GiB, macOS 27.2.1, AC power, Low Power Mode on). Auto had no rule for that. It now also compacts when macOS reports memory pressure (warning or critical), the context has at least 24,576 tokens, and at least 40% of it would go. Under lasting pressure the context must first grow back past that size, so it does not compact again and again. Without pressure nothing changes. This replaces the earlier rule that memory state is never an input.
+- **Summary size and cost.** Auto uses the model's full window, so it asked for 3,000 words even for a short history, while the cost estimate assumed 2,000 tokens. Both now follow the context that is there: about a tenth of it, 500 to 3,000 words, at three tokens per word. At 32K this asks for the same 900 words as before.
+
+`python3 tests/acp_memory_pressure.py /path/to/zerostack` checks this with a reported pressure level, without loading the Mac.
+
 Two variants were tried and dropped: temperature 0 was fast but gave repeated sections and stale open points, and removing the headings from the previous summary gave very uneven results.
 
 - `todo_write` replaces this conversation's checklist. `session_note` upserts one named checkpoint or removes it with empty text. Guarded mode asks permission for note changes.
