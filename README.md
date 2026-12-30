@@ -71,6 +71,31 @@ One shared **microMLX + MLX** process (pure Rust + thin C++ MLX FFI bridge) serv
 
 ---
 
+## Security testing
+
+**Agent (v0.0.36).** A scripted test drives the real agent process inside the real macOS sandbox. All 20 steps passed:
+
+- Writes outside the project, through a link that leads out of it, or into Git hooks ask first, even after "allow always" for project files.
+- "Allow always" for a command outside the sandbox covers only that exact command.
+- Sandboxed commands cannot change Git hooks or settings, or swap the sandbox's temporary folder to reach other files. v0.0.35 failed this last check; update if you still use it.
+
+Unit tests also confirm that denied commands stay denied outside the sandbox and that the local engine rejects requests from web pages. An earlier version passed a check that sandboxed commands cannot read or delete files outside the project or open a network connection; it was not repeated for v0.0.36.
+
+The tool calls in these tests come from a script, not from the model, so they do not measure how well the model resists instructions hidden in files (prompt injection).
+
+**Default model.** We have no security test on record for this 3-bit build, and the [Qwen model card](https://huggingface.co/Qwen/Qwen4-35B-A3B) reports none. Third parties measured the original model at higher precision; we have not verified their figures:
+
+| Test (lower is better) | Successful attacks |
+| --- | --- |
+| AgentDojo, 1,898 attacks ([source](https://huggingface.co/soumyarupsarkar/Qwen4-35B-A3B-OBLITERATED-Penance-GGUF)) | 2.5% |
+| SEP, 1,024 cases in each of two setups (same source) | **89% and 95%** |
+
+Treat the model as able to follow hidden instructions. Read each request before you approve it, above all for commands outside the sandbox.
+
+**Known limit.** The local engine asks for no token, so other programs on the same Mac can use it. Details: [agent](docs/ZEROSTACK.md) · [engine](docs/MICROMLX.md) · [release evidence](docs/RELEASE.md).
+
+---
+
 ## Use Mocal’s Backend with Another Harness
 
 Mocal exposes two clean local interfaces if you want to pair its engine or agent with your own tools:
