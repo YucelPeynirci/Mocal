@@ -64,9 +64,9 @@ Launch **Mocal** from `~/Applications/Mocal.app` (or run `open ~/Applications/Mo
 
 One shared **microMLX + MLX** process (pure Rust + thin C++ MLX FFI bridge) serves independent **ZeroStack** agent sessions across all open tabs, reusing prompt prefixes on SSD. The agent can read the same file again whenever needed.
 
-- **Memory:** On a 32 GiB `Mac18,5` (macOS 27.2.1, AC power, Low Power Mode on), microMLX itself used 3.1–3.3 GiB in short requests and about 4–4.7 GiB in a 20-minute coding session. The experts, up to 13.4 GiB, stay in file cache that macOS can reclaim.
+- **Memory:** On a 32 GiB `Mac18,5` (macOS 27.2.1, AC power, Low Power Mode on), microMLX itself used 3.1–3.3 GiB in short requests and about 4–4.7 GiB in a 20-minute coding session. It grows with the chat: up to 7.5 GB at 70,000 tokens of context. The experts, up to 13.4 GiB, stay in file cache that macOS can reclaim.
 - **Speed:** On the same Mac, prompts of about 3,400 tokens were read at 402–482 tokens/s. With default chat settings on the otherwise idle Mac, v0.0.34 answered at 18–20 tokens/s and v0.0.35 at 26–30 tokens/s while RAM has room for the whole model. This holds about 10 GiB more RAM while an answer is being written and gives it back to macOS within a second afterwards. It falls back to the slower path when other apps need the memory. ([Architecture and measurements](docs/MICROMLX.md))
-- **Auto compaction:** In one session that grew to 32,000 tokens, compaction ran once, cut the history to about 8,000 tokens and kept both facts it was checked for. A turn that had to reread the whole history then took 20.5 s instead of 83.4 s.
+- **Auto compaction:** In one session that grew to 32,000 tokens, compaction ran once, cut the history to about 10,000 tokens and kept both facts it was checked for. A turn that had to reread the whole history then took 25 s instead of 84 s.
 - **Long-horizon investigations:** In a 225K-line repository study, the updated agent completed the investigation in **3 of 3 runs**, where the baseline stalled in **2 of 2** (generated fixes still missed three upstream edge cases). ([Workload & limits](docs/RELEASE.md#v0011-pre-release-evidence-long-investigation-on-a-large-repository))
 
 ---
