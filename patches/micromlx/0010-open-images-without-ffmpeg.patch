@@ -1,0 +1,321 @@
+diff --git a/build.rs b/build.rs
+index e98e5e9..2553429 100644
+--- a/build.rs
++++ b/build.rs
+@@ -45,6 +45,15 @@ fn main() {
+ 
+     build.compile("mlx_bridge");
+ 
++    println!("cargo:rerun-if-changed=csrc/image_decode.c");
++    let mut image = cc::Build::new();
++    image.file("csrc/image_decode.c");
++    if let Ok(target) = env::var("MACOSX_DEPLOYMENT_TARGET") {
++        image.flag(format!("-mmacosx-version-min={target}"));
++    }
++    image.compile("image_decode");
++    println!("cargo:rustc-link-lib=framework=ApplicationServices");
++
+     println!("cargo:rustc-link-search=native={}", lib_dir.display());
+     println!("cargo:rustc-link-lib=dylib=mlx");
+     println!("cargo:rustc-link-lib=c++");
+diff --git a/csrc/image_decode.c b/csrc/image_decode.c
+new file mode 100644
+index 0000000..cee2e51
+--- /dev/null
++++ b/csrc/image_decode.c
+@@ -0,0 +1,75 @@
++// Still images through macOS ImageIO, so no separately installed tool is needed.
++#include <ApplicationServices/ApplicationServices.h>
++#include <stdlib.h>
++
++static CGImageSourceRef open_source(const uint8_t *bytes, size_t len) {
++    CFDataRef data = CFDataCreate(NULL, bytes, (CFIndex)len);
++    if (!data) return NULL;
++    CGImageSourceRef src = CGImageSourceCreateWithData(data, NULL);
++    CFRelease(data);
++    if (src && CGImageSourceGetCount(src) == 0) { CFRelease(src); src = NULL; }
++    return src;
++}
++
++static int number(CFDictionaryRef d, CFStringRef key) {
++    int v = 0;
++    CFNumberRef n = CFDictionaryGetValue(d, key);
++    if (n) CFNumberGetValue(n, kCFNumberIntType, &v);
++    return v;
++}
++
++// Size as displayed, with the camera orientation applied. Returns 1 on success.
++int mm_image_size(const uint8_t *bytes, size_t len, int *width, int *height) {
++    CGImageSourceRef src = open_source(bytes, len);
++    if (!src) return 0;
++    CFDictionaryRef props = CGImageSourceCopyPropertiesAtIndex(src, 0, NULL);
++    CFRelease(src);
++    if (!props) return 0;
++    int w = number(props, kCGImagePropertyPixelWidth), h = number(props, kCGImagePropertyPixelHeight);
++    int turned = number(props, kCGImagePropertyOrientation) >= 5;
++    CFRelease(props);
++    *width = turned ? h : w;
++    *height = turned ? w : h;
++    return w > 0 && h > 0;
++}
++
++// Scale to width x height as sRGB bytes (3 per pixel); transparent parts become white. Returns 1 on success.
++int mm_image_decode(const uint8_t *bytes, size_t len, int width, int height, uint8_t *rgb) {
++    CGImageSourceRef src = open_source(bytes, len);
++    if (!src) return 0;
++    int limit = 2 * (width > height ? width : height); // the last step below stays a small reduction
++    CFNumberRef max = CFNumberCreate(NULL, kCFNumberIntType, &limit);
++    const void *keys[] = {kCGImageSourceCreateThumbnailFromImageAlways, kCGImageSourceCreateThumbnailWithTransform,
++                          kCGImageSourceThumbnailMaxPixelSize};
++    const void *values[] = {kCFBooleanTrue, kCFBooleanTrue, max};
++    CFDictionaryRef opts = CFDictionaryCreate(NULL, keys, values, 3, &kCFTypeDictionaryKeyCallBacks,
++                                              &kCFTypeDictionaryValueCallBacks);
++    CGImageRef image = CGImageSourceCreateThumbnailAtIndex(src, 0, opts);
++    CFRelease(opts);
++    CFRelease(max);
++    CFRelease(src);
++    if (!image) return 0;
++    size_t row = (size_t)width * 4;
++    uint8_t *rgbx = calloc((size_t)height, row);
++    CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
++    CGContextRef ctx = rgbx ? CGBitmapContextCreate(rgbx, width, height, 8, row, space,
++                                                    (CGBitmapInfo)kCGImageAlphaNoneSkipLast) : NULL;
++    if (ctx) {
++        CGRect all = CGRectMake(0, 0, width, height);
++        CGContextSetRGBFillColor(ctx, 1, 1, 1, 1);
++        CGContextFillRect(ctx, all);
++        CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
++        CGContextDrawImage(ctx, all, image);
++        CGContextFlush(ctx);
++        for (size_t i = 0, n = (size_t)width * height; i < n; i++) {
++            rgb[i * 3] = rgbx[i * 4];
++            rgb[i * 3 + 1] = rgbx[i * 4 + 1];
++            rgb[i * 3 + 2] = rgbx[i * 4 + 2];
++        }
++        CGContextRelease(ctx);
++    }
++    CGColorSpaceRelease(space);
++    CGImageRelease(image);
++    free(rgbx);
++    return ctx != NULL;
++}
+diff --git a/src/media.rs b/src/media.rs
+index 28acbb0..7a1baaf 100644
+--- a/src/media.rs
++++ b/src/media.rs
+@@ -1,4 +1,4 @@
+-//! Image and video decoding + Qwen4/Qwen3-VL patch packing via local `ffmpeg`/`ffprobe`.
++//! Qwen4/Qwen3-VL patch packing. Images are decoded by macOS; videos need a local `ffmpeg`/`ffprobe`.
+ 
+ use std::path::{Path, PathBuf};
+ use std::process::Command;
+@@ -50,21 +50,6 @@ impl PreparedVisual {
+     }
+ }
+ 
+-/// Extract all `image_url` / `video_url` media items from OpenAI chat messages in order.
+-pub fn extract_media_items(messages: &[ChatMessage]) -> Vec<MediaItem> {
+-    let mut items = Vec::new();
+-    for msg in messages {
+-        if let Some(arr) = msg.content.as_array() {
+-            for part in arr {
+-                if let Some(item) = parse_media_part(part) {
+-                    items.push(item);
+-                }
+-            }
+-        }
+-    }
+-    items
+-}
+-
+ pub fn has_media_parts(messages: &[ChatMessage]) -> bool {
+     messages.iter().any(|m| {
+         m.content
+@@ -215,6 +200,54 @@ pub fn smart_resize(
+     ((h_bar as usize).max(factor), (w_bar as usize).max(factor))
+ }
+ 
++extern "C" {
++    fn mm_image_size(bytes: *const u8, len: usize, width: *mut i32, height: *mut i32) -> i32;
++    fn mm_image_decode(bytes: *const u8, len: usize, width: i32, height: i32, rgb: *mut u8) -> i32;
++}
++
++const BAD_IMAGE: &str = "the file is damaged or not a supported image";
++
++/// `(width, height)` as displayed.
++fn image_size(bytes: &[u8]) -> Result<(usize, usize), String> {
++    let (mut w, mut h) = (0, 0);
++    match unsafe { mm_image_size(bytes.as_ptr(), bytes.len(), &mut w, &mut h) } {
++        1 => Ok((w as usize, h as usize)),
++        _ => Err(BAD_IMAGE.into()),
++    }
++}
++
++/// `height * width * 3` RGB bytes.
++fn decode_image(bytes: &[u8], width: usize, height: usize) -> Result<Vec<u8>, String> {
++    let mut rgb = vec![0u8; width * height * 3];
++    match unsafe { mm_image_decode(bytes.as_ptr(), bytes.len(), width as i32, height as i32, rgb.as_mut_ptr()) } {
++        1 => Ok(rgb),
++        _ => Err(BAD_IMAGE.into()),
++    }
++}
++
++/// Prepare every image and video in order. One that cannot be opened becomes a short note: it stays in
++/// the chat history, so an error here would fail every later message of that chat too.
++pub fn prepare_messages(
++    messages: &mut [ChatMessage],
++    patch_size: usize,
++    temporal_patch_size: usize,
++    merge_size: usize,
++) -> Vec<PreparedVisual> {
++    let mut prepared = Vec::new();
++    for part in messages.iter_mut().filter_map(|m| m.content.as_array_mut()).flatten() {
++        let Some(item) = parse_media_part(part) else { continue };
++        match prepare_media_item(&item, patch_size, temporal_patch_size, merge_size) {
++            Ok(v) => prepared.push(v),
++            Err(e) => {
++                let kind = if matches!(item, MediaItem::Image { .. }) { "image" } else { "video" };
++                eprintln!("microMLX: {kind} skipped: {e}");
++                *part = serde_json::json!({"type": "text", "text": format!("[This {kind} could not be opened: {e}]")});
++            }
++        }
++    }
++    prepared
++}
++
+ fn probe_media(path: &Path) -> Result<(usize, usize, Option<f32>), String> {
+     let ffprobe = find_tool("ffprobe");
+     let out = Command::new(&ffprobe)
+@@ -320,44 +353,11 @@ pub fn prepare_media_item(
+     match item {
+         MediaItem::Image { url } => {
+             let src = resolve_media_source(url, "png")?;
+-            let (orig_w, orig_h, _) = probe_media(&src.path)?;
++            let bytes = std::fs::read(&src.path).map_err(|e| format!("cannot read the image: {e}"))?;
++            let (orig_w, orig_h) = image_size(&bytes)?;
+             let (target_h, target_w) = smart_resize(orig_h, orig_w, factor, 56 * 56, 768 * 768);
+-            let ffmpeg = find_tool("ffmpeg");
+-            let vf = format!("scale={target_w}:{target_h}:flags=bicubic");
+-            let out = Command::new(&ffmpeg)
+-                .args([
+-                    "-v",
+-                    "error",
+-                    "-i",
+-                ])
+-                .arg(&src.path)
+-                .args([
+-                    "-frames:v",
+-                    "1",
+-                    "-vf",
+-                    &vf,
+-                    "-f",
+-                    "rawvideo",
+-                    "-pix_fmt",
+-                    "rgb24",
+-                    "-",
+-                ])
+-                .output()
+-                .map_err(|e| format!("Failed to run ffmpeg ({ffmpeg}): {e}"))?;
+-            if !out.status.success() {
+-                return Err(format!(
+-                    "ffmpeg image decode failed: {}",
+-                    String::from_utf8_lossy(&out.stderr).trim()
+-                ));
+-            }
+-            let frame_bytes = target_h * target_w * 3;
+-            if out.stdout.len() < frame_bytes {
+-                return Err(format!(
+-                    "ffmpeg returned {} bytes, expected at least {frame_bytes}",
+-                    out.stdout.len()
+-                ));
+-            }
+-            let frame = &out.stdout[..frame_bytes];
++            let rgb = decode_image(&bytes, target_w, target_h)?;
++            let frame = &rgb[..];
+             let frames: Vec<&[u8]> = (0..temporal_patch_size).map(|_| frame).collect();
+             let (patches_f32, grid_thw) = pack_frames_to_patches(
+                 &frames,
+@@ -481,4 +481,34 @@ mod tests {
+         // First pixel of frame 1 (offset 16*16*3 = 768) = 128 -> ~0.0039
+         assert!((patches[768] - (128.0 * 2.0 / 255.0 - 1.0)).abs() < 1e-4);
+     }
++
++    /// 4x2 picture, left half red and right half transparent, as a PNG data URI.
++    const PNG: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAQAAAACCAYAAAB/qH1jAAAAE0lEQVR4nGP4z8DwH4QZYABdAACnegf5wTo2swAAAABJRU5ErkJggg==";
++
++    fn picture(url: &str) -> serde_json::Value {
++        serde_json::json!({"type": "image_url", "image_url": {"url": url}})
++    }
++
++    #[test]
++    fn images_decode_without_other_tools() {
++        let item = MediaItem::Image { url: PNG.into() };
++        let v = prepare_media_item(&item, 16, 2, 2).unwrap();
++        let (_, h, w) = v.grid_thw;
++        assert_eq!(v.patches_f32.len(), h * w * 2 * 16 * 16 * 3);
++        assert_eq!(v.patches_f32[..3], [1.0, -1.0, -1.0], "red on the left");
++        assert_eq!(v.patches_f32[v.patches_f32.len() - 3..], [1.0, 1.0, 1.0], "transparent becomes white");
++    }
++
++    #[test]
++    fn a_broken_image_becomes_a_note() {
++        let mut messages: Vec<ChatMessage> = serde_json::from_value(serde_json::json!([
++            {"role": "user", "content": [{"type": "text", "text": "look"}, picture("data:image/png;base64,AAAA"), picture(PNG)]},
++            {"role": "user", "content": "and now?"},
++        ]))
++        .unwrap();
++        assert_eq!(prepare_messages(&mut messages, 16, 2, 2).len(), 1);
++        let parts = messages[0].content.as_array().unwrap();
++        assert!(parts[1]["text"].as_str().unwrap().contains("could not be opened"));
++        assert!(parse_media_part(&parts[2]).is_some());
++    }
+ }
+diff --git a/src/server.rs b/src/server.rs
+index 995b188..aa18078 100644
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -1122,6 +1122,19 @@ fn handle_job(
+     let chat_format = tokenizer.chat_format(model.model_type());
+     let mut effective_messages = apply_response_format(&job.req.messages, job.req.response_format.as_ref());
+     add_effort_message(&mut effective_messages, &job.req, model.model_type());
++    let prepared = match &*model {
++        EngineModel::Qwen4(qwen) if cfg.vision_mode != VisionMode::Off => {
++            qwen.vision_config.as_ref().map_or_else(Vec::new, |v| {
++                media::prepare_messages(
++                    &mut effective_messages,
++                    v.patch_size,
++                    v.temporal_patch_size,
++                    v.spatial_merge_size,
++                )
++            })
++        }
++        _ => Vec::new(),
++    };
+     let has_media = media::has_media_parts(&effective_messages);
+ 
+     let (
+@@ -1150,24 +1163,6 @@ fn handle_job(
+             ));
+             return;
+         };
+-        let items = media::extract_media_items(&job.req.messages);
+-        let mut prepared = Vec::with_capacity(items.len());
+-        for item in &items {
+-            match media::prepare_media_item(
+-                item,
+-                vcfg.patch_size,
+-                vcfg.temporal_patch_size,
+-                vcfg.spatial_merge_size,
+-            ) {
+-                Ok(v) => prepared.push(v),
+-                Err(e) => {
+-                    let _ = job
+-                        .tx
+-                        .blocking_send(StreamItem::Error(format!("media decode error: {e}")));
+-                    return;
+-                }
+-            }
+-        }
+         let prefill_start = Instant::now();
+         let tower = match qwen.ensure_vision_tower() {
+             Ok(t) => t,

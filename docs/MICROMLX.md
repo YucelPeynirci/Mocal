@@ -14,6 +14,8 @@ Patch 0005 refuses requests that come from a web page: any request with an `Orig
 
 The model sometimes calls a tool and stops without closing its thinking. Complete calls at the very end of such thinking run instead of being lost and repeated. A call quoted earlier in the thinking, for example from a file, never runs.
 
+Patch 0010 opens images with macOS (ImageIO). Before, the engine ran `ffprobe` and `ffmpeg`, which Mocal does not ship, so on a Mac without them reading an image failed, and so did every later message of that chat. An image that cannot be opened now becomes a short note to the model. Camera rotation is applied and transparent parts become white. Videos still need `ffmpeg`; Mocal's agent does not send videos.
+
 Patch 0009 tells Qwen4 its thinking level. The model learned the levels from a first system message of its own, `Reasoning effort is set to low.` (`low`, `high` or `xhigh`; see `encoding_qwen4.py` in the model folder). Without the patch the engine only switches thinking on or off, so Low, High and Extra high differ only by one sentence of guidance in the app prompt. Other models keep their prompt. The levels do not impose token budgets or guarantee a duration.
 
 Thinking tokens before the first action, for two coding tasks (an expression evaluator and a cron parser) with Mocal's prompt and four tools, stopped at 2,500 by the test:
