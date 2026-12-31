@@ -21,12 +21,14 @@ Thinking tokens before the first action, for two coding tasks (an expression eva
 | Engine | Level | Runs | Median | Range |
 |---|---|---|---|---|
 | v0.0.37 | Low | 3 | 2,500 (all stopped) | at least 2,500 |
-| With patch 0009 | Low | 6 | 435 | 47-1,568 |
-| With patch 0009 | High | 6 | 930 | 556-1,493 |
+| v0.0.38 | Low | 8 | 619 | 11-1,393 |
+| v0.0.38 | High | 8 | 1,447 | 130 to at least 2,500 (2 stopped) |
 
 Conditions: Mac18,5 (M6), 32 GiB, macOS 27.2.1, AC power, Low Power Mode on, two requests at a time, load about 2, another idle engine running, 2026-12-31. Expert residency was not recorded. Whole tasks, Extra high and answer quality were not compared.
 
-The engine still differs from the model's own format in two ways: it leaves out the thinking of earlier steps, and it sends tool results as user messages.
+With thinking off the engine sends no level message. Sending `Reasoning effort is set to off.` made 11 of 50 short requests end in a broken tool call and an empty reply; without it there were none, as in v0.0.37. At Low and High all 80 requests gave valid calls, with and without the message.
+
+The engine still differs from the model's own format in these ways: it leaves out the thinking of earlier steps, it sends tool results as user messages, and it adds line breaks around the thinking marks.
 
 ## Architecture
 

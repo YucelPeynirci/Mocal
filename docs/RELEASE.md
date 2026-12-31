@@ -301,3 +301,17 @@ These are isolated measurements of the optimized app code, not of a whole sessio
 
 - **Machine & conditions:** `Mac18,5` (Apple M6, 32 GiB), macOS 27.2.1, AC power, Low Power Mode **on**, live desktop session, load average 2-3.5, another local model server running (its activity unknown). Expert slots do not apply.
 - **Not tested:** a long chat or a full model download in the packaged app, an in-app update between two signed releases, a clean non-admin Mac, Macs with less than 32 GiB and macOS 14/15/26.
+
+## v0.0.38 pre-release evidence
+
+Two engine changes: Qwen4 is told its thinking level (patch 0009), and the disk cache keeps reused chats and writes less (patch 0008). Swift app code, ZeroStack, MLX and the model manifest are unchanged from v0.0.37.
+
+- **Thinking level:** until v0.0.37 the engine only switched thinking on or off, so Low thought about as long as the other levels. Thinking before the first action on two coding tasks, stopped at 2,500 tokens by the test: v0.0.37 at Low 3 of 3 runs stopped; the packaged v0.0.38 engine at Low median 619 tokens (8 runs, 11-1,393), at High median 1,447 (8 runs, 2 stopped).
+- **Tool calls:** all 80 short requests at Low and High gave valid calls. A first build also sent a level for Off and returned 11 empty replies in 50; the released build does not send it and returned 0 in 50, as v0.0.37.
+- **Disk cache:** a 10,600-token chat repeated after an engine restart: 23.1 s cold, 1.6 s with 10,608 tokens from disk. The eviction simulation and its conditions are in [microMLX](MICROMLX.md).
+
+microMLX `555783d` with patches `0001-0009` (49/49 unit tests). Swift tests with the packaged agent and engine: 80 run, 0 skipped, 0 failures. `audit-app.py` strict passes (`14.0`), `codesign --verify --deep --strict` passes, no build-machine path in the app and engine binaries, the update signature verifies with the bundled key, install and reinstall pass in an empty home folder. `Mocal.zip` SHA-256 `c4441dae8d7dc17674924d9bbb44fbe3c787779de6b544de0b465a6dec5bb5e1`.
+
+- **Machine & conditions:** `Mac18,5` (Apple M6, 32 GiB), macOS 27.2.1, AC power, Low Power Mode **on**, live desktop session, load average about 2, another local model server running (its activity unknown). Expert residency was not recorded.
+- **Known limits:** levels guide the model but set no token limit, so a long thought can still happen, also at Low. A chat closed within about 5 seconds of its last reply is not written to disk.
+- **Not tested:** whole coding tasks from start to end, answer quality per level, Extra high, a full 20 GB cache with the real model, an in-app update between two signed releases, a clean non-admin Mac, Macs with less than 32 GiB and macOS 14/15/26.
