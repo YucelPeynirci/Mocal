@@ -14,7 +14,19 @@ Patch 0005 refuses requests that come from a web page: any request with an `Orig
 
 The model sometimes calls a tool and stops without closing its thinking. Complete calls at the very end of such thinking run instead of being lost and repeated. A call quoted earlier in the thinking, for example from a file, never runs.
 
-The pinned engine switches thinking on or off. Low, High and Extra high additionally receive distinct effort guidance in the app prompt. The levels do not impose token budgets or guarantee a duration.
+Patch 0009 tells Qwen4 its thinking level. The model learned the levels from a first system message of its own, `Reasoning effort is set to low.` (`off`, `low`, `high` or `xhigh`; see `encoding_qwen4.py` in the model folder). Without the patch the engine only switches thinking on or off, so Low, High and Extra high differ only by one sentence of guidance in the app prompt. Other models keep their prompt. The levels do not impose token budgets or guarantee a duration.
+
+Thinking tokens before the first action, for two coding tasks (an expression evaluator and a cron parser) with Mocal's prompt and four tools, stopped at 2,500 by the test:
+
+| Engine | Level | Runs | Median | Range |
+|---|---|---|---|---|
+| v0.0.37 | Low | 3 | 2,500 (all stopped) | at least 2,500 |
+| With patch 0009 | Low | 6 | 435 | 47-1,568 |
+| With patch 0009 | High | 6 | 930 | 556-1,493 |
+
+Conditions: Mac18,5 (M6), 32 GiB, macOS 27.2.1, AC power, Low Power Mode on, two requests at a time, load about 2, another idle engine running, 2026-12-31. Expert residency was not recorded. Whole tasks, Extra high and answer quality were not compared.
+
+The engine still differs from the model's own format in two ways: it leaves out the thinking of earlier steps, and it sends tool results as user messages.
 
 ## Architecture
 

@@ -1,0 +1,135 @@
+diff --git a/src/server.rs b/src/server.rs
+index 190e618..88230db 100644
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -294,6 +294,37 @@ struct SharedState {
+     job_tx: mpsc::Sender<WorkerJob>,
+ }
+ 
++/// Qwen4 learned its thinking levels from a system message of its own that comes first
++/// (`encoding_qwen4.py` in the model folder). Without it, Low thinks as long as any other level.
++fn add_effort_message(messages: &mut Vec<ChatMessage>, req: &ChatCompletionRequest, model_type: &str) {
++    if !model_type.starts_with("qwen4") {
++        return;
++    }
++    let level = match req.reasoning_effort.as_deref() {
++        _ if !should_enable_thinking(req) => "off",
++        Some("minimal") | Some("low") => "low",
++        Some("xhigh") | Some("max") => "xhigh",
++        _ => "high",
++    };
++    messages.insert(
++        0,
++        ChatMessage {
++            role: "system".into(),
++            content: serde_json::Value::String(format!("Reasoning effort is set to {level}.")),
++            tool_calls: None,
++            tool_call_id: None,
++            name: None,
++        },
++    );
++}
++
++/// Length of the part that chats share: every system message at the start, with its `<|im_end|>`.
++fn shared_system_end(messages: &[ChatMessage], prompt: &[i32], im_end_id: u32) -> Option<usize> {
++    let leading = messages.iter().take_while(|m| m.role == "system").count();
++    let mut ends = prompt.iter().enumerate().filter(|(_, &t)| t as u32 == im_end_id);
++    ends.nth(leading.checked_sub(1)?).map(|(i, _)| i + 1)
++}
++
+ fn should_enable_thinking(req: &ChatCompletionRequest) -> bool {
+     if let Some(b) = req.enable_thinking {
+         return b;
+@@ -1088,7 +1119,8 @@ fn handle_job(
+ 
+     let enable_thinking = tokenizer.prompt_uses_think && should_enable_thinking(&job.req);
+     let chat_format = tokenizer.chat_format(model.model_type());
+-    let effective_messages = apply_response_format(&job.req.messages, job.req.response_format.as_ref());
++    let mut effective_messages = apply_response_format(&job.req.messages, job.req.response_format.as_ref());
++    add_effort_message(&mut effective_messages, &job.req, model.model_type());
+     let has_media = media::has_media_parts(&effective_messages);
+ 
+     let (
+@@ -1243,10 +1275,7 @@ fn handle_job(
+         .first()
+         .is_some_and(|m| m.role == "system")
+     {
+-        prompt_tokens
+-            .iter()
+-            .position(|&t| t as u32 == tokenizer.im_end_id)
+-            .map(|idx| idx + 1)
++        shared_system_end(&effective_messages, &prompt_tokens, tokenizer.im_end_id)
+     } else {
+         None
+     };
+@@ -1783,7 +1812,8 @@ fn admit_generic_slot(
+ 
+     let enable_thinking = tokenizer.prompt_uses_think && should_enable_thinking(&job.req);
+     let chat_format = tokenizer.chat_format(&model.model_type);
+-    let effective_messages = apply_response_format(&job.req.messages, job.req.response_format.as_ref());
++    let mut effective_messages = apply_response_format(&job.req.messages, job.req.response_format.as_ref());
++    add_effort_message(&mut effective_messages, &job.req, &model.model_type);
+     let prompt_str = format_chat_prompt_for(
+         &effective_messages,
+         job.req.tools.as_deref(),
+@@ -1820,10 +1850,7 @@ fn admit_generic_slot(
+         .map(|idx| idx + 1)
+         .filter(|&b| b > cached_len && b < prompt_len);
+     let first_im_end = if job.req.messages.first().is_some_and(|m| m.role == "system") {
+-        prompt_tokens
+-            .iter()
+-            .position(|&t| t as u32 == tokenizer.im_end_id)
+-            .map(|idx| idx + 1)
++        shared_system_end(&effective_messages, &prompt_tokens, tokenizer.im_end_id)
+     } else {
+         None
+     };
+@@ -2640,6 +2667,48 @@ mod tests {
+         assert!(should_enable_thinking(&forced));
+     }
+ 
++    #[test]
++    fn qwen4_gets_the_level_as_its_first_system_message() {
++        let req = |effort: Option<&str>| -> ChatCompletionRequest {
++            serde_json::from_value(serde_json::json!({
++                "messages": [{"role": "system", "content": "policy"}, {"role": "user", "content": "hi"}],
++                "reasoning_effort": effort,
++            }))
++            .unwrap()
++        };
++        for (sent, level) in [
++            (Some("off"), "off"),
++            (Some("low"), "low"),
++            (Some("high"), "high"),
++            (Some("xhigh"), "xhigh"),
++            (None, "high"),
++        ] {
++            let req = req(sent);
++            let mut messages = req.messages.clone();
++            add_effort_message(&mut messages, &req, "qwen4_moe");
++            let prompt = format_chat_prompt_for(&messages, None, true, crate::tokenizer::ChatFormat::ChatMLXml, true, None);
++            let start = format!(
++                "<|im_start|>system\nReasoning effort is set to {level}.<|im_end|>\n<|im_start|>system\npolicy<|im_end|>\n"
++            );
++            assert!(prompt.starts_with(&start), "{prompt}");
++
++            let mut other = req.messages.clone();
++            add_effort_message(&mut other, &req, "qwen3_5_moe");
++            assert_eq!(other.len(), 2, "other models keep their prompt");
++        }
++    }
++
++    #[test]
++    fn shared_system_part_covers_every_leading_system_message() {
++        let message = |role: &str| -> ChatMessage {
++            serde_json::from_value(serde_json::json!({"role": role, "content": ""})).unwrap()
++        };
++        let prompt = [1, 9, 2, 9, 3, 9];
++        assert_eq!(shared_system_end(&[message("system"), message("system"), message("user")], &prompt, 9), Some(4));
++        assert_eq!(shared_system_end(&[message("system"), message("user")], &prompt, 9), Some(2));
++        assert_eq!(shared_system_end(&[message("user")], &prompt, 9), None);
++    }
++
+     #[test]
+     fn stop_sequences_and_response_format_work() {
+         let s1: StopSequences = serde_json::from_str(r#""END""#).unwrap();
