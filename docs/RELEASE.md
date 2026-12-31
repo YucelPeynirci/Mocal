@@ -315,3 +315,15 @@ microMLX `555783d` with patches `0001-0009` (49/49 unit tests). Swift tests with
 - **Machine & conditions:** `Mac18,5` (Apple M6, 32 GiB), macOS 27.2.1, AC power, Low Power Mode **on**, live desktop session, load average about 2, another local model server running (its activity unknown). Expert residency was not recorded.
 - **Known limits:** levels guide the model but set no token limit, so a long thought can still happen, also at Low. A chat closed within about 5 seconds of its last reply is not written to disk.
 - **Not tested:** whole coding tasks from start to end, answer quality per level, Extra high, a full 20 GB cache with the real model, an in-app update between two signed releases, a clean non-admin Mac, Macs with less than 32 GiB and macOS 14/15/26.
+
+## v0.0.39 pre-release evidence
+
+Two fixes: images open without `ffmpeg` (microMLX patch 0010), and an in-app update removes its download folder. ZeroStack, MLX and the model manifest are byte-identical to v0.0.38.
+
+- **Images:** reported from another Mac as "failed to run ffprobe". Reproduced with the packaged v0.0.38 engine, the real model and agent, and `ffmpeg`/`ffprobe` blocked: reading a PNG failed and the next message in that chat failed the same way. With v0.0.39 a PNG and a GIF were read correctly, and after a damaged PNG the chat went on. With a JPEG the model first said it saw no image, then read it correctly in the next reply (one run; not explained). Decoded pixels differ from `ffmpeg` by 0.2 to 1.2 of 255 on average (PNG, GIF, JPEG); a rotated JPEG and a WebP file also decode.
+- **Update folder:** every in-app update left a folder of about 97 MB next to the app. In a real update to v0.0.38 started from a v0.0.37 build with the fix (the click was automated), nothing was left and an old leftover folder was removed. An update started from v0.0.38 or older still leaves its folder; v0.0.39 or newer removes it at a start at least a day later.
+
+microMLX `555783d` with patches `0001-0010` (51/51 unit tests). Swift tests with the packaged agent: 81 run, 1 skipped, 0 failures; the skipped real-model test passes separately with the packaged engine. `audit-app.py` strict passes (`14.0`), `codesign --verify --deep --strict` passes, no build-machine path in the app and engine binaries, the update signature verifies with the bundled key, install and reinstall pass in an empty home folder. `Mocal.zip` SHA-256 `0fc4e435b787db04b35fdd4e31970274513d49968fde35ea557fda476208a930`.
+
+- **Machine & conditions:** `Mac18,5` (Apple M6, 32 GiB), macOS 27.2.1, AC power, Low Power Mode **on**, live desktop session. A long coding session with the v0.0.38 engine and another local model server (its activity unknown) ran during the image test; memory pressure reached 2 and swap grew by about 0.9 GB. Expert residency was not recorded.
+- **Not tested:** a physical Mac without `ffmpeg`, an in-app update from v0.0.38 to this version before publication, a clean non-admin Mac, Macs with less than 32 GiB and macOS 14/15/26.
