@@ -1,19 +1,20 @@
 diff --git a/src/server.rs b/src/server.rs
-index 190e618..88230db 100644
+index 190e618..995b188 100644
 --- a/src/server.rs
 +++ b/src/server.rs
-@@ -294,6 +294,37 @@ struct SharedState {
+@@ -294,6 +294,38 @@ struct SharedState {
      job_tx: mpsc::Sender<WorkerJob>,
  }
  
 +/// Qwen4 learned its thinking levels from a system message of its own that comes first
 +/// (`encoding_qwen4.py` in the model folder). Without it, Low thinks as long as any other level.
++/// With thinking off there is no message: the empty thinking block already turns it off, and with
++/// `off` in the message the model wrote broken tool calls.
 +fn add_effort_message(messages: &mut Vec<ChatMessage>, req: &ChatCompletionRequest, model_type: &str) {
-+    if !model_type.starts_with("qwen4") {
++    if !model_type.starts_with("qwen4") || !should_enable_thinking(req) {
 +        return;
 +    }
 +    let level = match req.reasoning_effort.as_deref() {
-+        _ if !should_enable_thinking(req) => "off",
 +        Some("minimal") | Some("low") => "low",
 +        Some("xhigh") | Some("max") => "xhigh",
 +        _ => "high",
@@ -40,7 +41,7 @@ index 190e618..88230db 100644
  fn should_enable_thinking(req: &ChatCompletionRequest) -> bool {
      if let Some(b) = req.enable_thinking {
          return b;
-@@ -1088,7 +1119,8 @@ fn handle_job(
+@@ -1088,7 +1120,8 @@ fn handle_job(
  
      let enable_thinking = tokenizer.prompt_uses_think && should_enable_thinking(&job.req);
      let chat_format = tokenizer.chat_format(model.model_type());
@@ -50,7 +51,7 @@ index 190e618..88230db 100644
      let has_media = media::has_media_parts(&effective_messages);
  
      let (
-@@ -1243,10 +1275,7 @@ fn handle_job(
+@@ -1243,10 +1276,7 @@ fn handle_job(
          .first()
          .is_some_and(|m| m.role == "system")
      {
@@ -62,7 +63,7 @@ index 190e618..88230db 100644
      } else {
          None
      };
-@@ -1783,7 +1812,8 @@ fn admit_generic_slot(
+@@ -1783,7 +1813,8 @@ fn admit_generic_slot(
  
      let enable_thinking = tokenizer.prompt_uses_think && should_enable_thinking(&job.req);
      let chat_format = tokenizer.chat_format(&model.model_type);
@@ -72,7 +73,7 @@ index 190e618..88230db 100644
      let prompt_str = format_chat_prompt_for(
          &effective_messages,
          job.req.tools.as_deref(),
-@@ -1820,10 +1850,7 @@ fn admit_generic_slot(
+@@ -1820,10 +1851,7 @@ fn admit_generic_slot(
          .map(|idx| idx + 1)
          .filter(|&b| b > cached_len && b < prompt_len);
      let first_im_end = if job.req.messages.first().is_some_and(|m| m.role == "system") {
@@ -84,7 +85,7 @@ index 190e618..88230db 100644
      } else {
          None
      };
-@@ -2640,6 +2667,48 @@ mod tests {
+@@ -2640,6 +2668,51 @@ mod tests {
          assert!(should_enable_thinking(&forced));
      }
  
@@ -98,7 +99,6 @@ index 190e618..88230db 100644
 +            .unwrap()
 +        };
 +        for (sent, level) in [
-+            (Some("off"), "off"),
 +            (Some("low"), "low"),
 +            (Some("high"), "high"),
 +            (Some("xhigh"), "xhigh"),
@@ -117,6 +117,10 @@ index 190e618..88230db 100644
 +            add_effort_message(&mut other, &req, "qwen3_5_moe");
 +            assert_eq!(other.len(), 2, "other models keep their prompt");
 +        }
++        let off = req(Some("off"));
++        let mut messages = off.messages.clone();
++        add_effort_message(&mut messages, &off, "qwen4_moe");
++        assert_eq!(messages.len(), 2, "off keeps its prompt");
 +    }
 +
 +    #[test]

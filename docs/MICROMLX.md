@@ -14,7 +14,7 @@ Patch 0005 refuses requests that come from a web page: any request with an `Orig
 
 The model sometimes calls a tool and stops without closing its thinking. Complete calls at the very end of such thinking run instead of being lost and repeated. A call quoted earlier in the thinking, for example from a file, never runs.
 
-Patch 0009 tells Qwen4 its thinking level. The model learned the levels from a first system message of its own, `Reasoning effort is set to low.` (`off`, `low`, `high` or `xhigh`; see `encoding_qwen4.py` in the model folder). Without the patch the engine only switches thinking on or off, so Low, High and Extra high differ only by one sentence of guidance in the app prompt. Other models keep their prompt. The levels do not impose token budgets or guarantee a duration.
+Patch 0009 tells Qwen4 its thinking level. The model learned the levels from a first system message of its own, `Reasoning effort is set to low.` (`low`, `high` or `xhigh`; see `encoding_qwen4.py` in the model folder). Without the patch the engine only switches thinking on or off, so Low, High and Extra high differ only by one sentence of guidance in the app prompt. Other models keep their prompt. The levels do not impose token budgets or guarantee a duration.
 
 Thinking tokens before the first action, for two coding tasks (an expression evaluator and a cron parser) with Mocal's prompt and four tools, stopped at 2,500 by the test:
 
