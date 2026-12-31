@@ -143,6 +143,7 @@ final class AppUpdater: ObservableObject {
     private var installTask: Task<Void, Never>?
 
     func checkOnLaunch() {
+        Self.removeOldStages(in: installTargetURL().deletingLastPathComponent())
         guard ProcessInfo.processInfo.environment["MOCAL_SKIP_UPDATE_CHECK"] == nil else { return }
         check(manual: false)
     }
@@ -192,7 +193,7 @@ final class AppUpdater: ObservableObject {
             defer { installTask = nil }
             let fm = FileManager.default
             let target = installTargetURL()
-            let stage = target.deletingLastPathComponent().appendingPathComponent("MocalUpdate-\(UUID().uuidString)", isDirectory: true)
+            let stage = target.deletingLastPathComponent().appendingPathComponent(Self.stagePrefix + UUID().uuidString, isDirectory: true)
             defer { try? fm.removeItem(at: stage) }
             do {
                 guard let keyURL = Bundle.main.url(forResource: "update", withExtension: "pub"),
@@ -251,11 +252,28 @@ final class AppUpdater: ObservableObject {
                     config.createsNewApplicationInstance = true
                     _ = try await NSWorkspace.shared.openApplication(at: target, configuration: config)
                 }
+                try? fm.removeItem(at: stage)   // terminate exits before the defer above can run
                 AppDelegate.skipQuitConfirmation = true
                 NSApp.terminate(nil)
             } catch {
                 state = .failed(release, error.localizedDescription)
             }
+        }
+    }
+
+    nonisolated static let stagePrefix = "MocalUpdate-"
+
+    /// Updates installed by v0.0.38 or older left their download folder behind. A day old means no update is using it.
+    nonisolated static func removeOldStages(in directory: URL, now: Date = Date()) {
+        let fm = FileManager.default
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey, .contentModificationDateKey]
+        for url in (try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: Array(keys))) ?? [] {
+            guard url.lastPathComponent.hasPrefix(stagePrefix),
+                  UUID(uuidString: String(url.lastPathComponent.dropFirst(stagePrefix.count))) != nil,
+                  let values = try? url.resourceValues(forKeys: keys),
+                  values.isDirectory == true, values.isSymbolicLink != true,
+                  let modified = values.contentModificationDate, now.timeIntervalSince(modified) > 86_400 else { continue }
+            try? fm.removeItem(at: url)
         }
     }
 

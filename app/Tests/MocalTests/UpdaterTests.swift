@@ -72,6 +72,22 @@ final class UpdaterTests: XCTestCase {
         XCTAssertEqual(digest, "092a51988df04d01e0c215cb006ce5628d36e10fed5f74c4871992e25447774c")
     }
 
+    func testOnlyOldUpdateFoldersAreRemoved() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        let stage = AppUpdater.stagePrefix + UUID().uuidString
+        for name in [stage, AppUpdater.stagePrefix + "notes", "Mocal.app"] {
+            try fm.createDirectory(at: root.appendingPathComponent(name), withIntermediateDirectories: true)
+        }
+        let link = AppUpdater.stagePrefix + UUID().uuidString
+        try fm.createSymbolicLink(at: root.appendingPathComponent(link), withDestinationURL: root.appendingPathComponent("Mocal.app"))
+        AppUpdater.removeOldStages(in: root)
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: root.path).count, 4, "a running update keeps its folder")
+        AppUpdater.removeOldStages(in: root, now: Date().addingTimeInterval(90_000))
+        XCTAssertEqual(Set(try fm.contentsOfDirectory(atPath: root.path)), [link, AppUpdater.stagePrefix + "notes", "Mocal.app"])
+    }
+
     func testRunToolDrainsLargeStderrWithoutDeadlock() throws {
         // Writing >64 KiB to stderr would deadlock if the parent waited before reading the pipe.
         try AppUpdater.runTool("/bin/sh", ["-c", "head -c 131072 /dev/zero | tr '\\0' 'x' >&2"])
